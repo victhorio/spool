@@ -32,6 +32,12 @@ Find reports archive-wide `coverage` counts, which are not match counts. A
 repository filter excludes sessions without a known repository, so it doesn't
 cover a project's history exhaustively.
 
+Find and message search share one dedicated read-only Postgres connection.
+They wait at most half a second for it and have a four-second server deadline
+including authentication. PostgreSQL bounds each search statement to three
+seconds, so a statement started late can finish cleaning up after the HTTP
+deadline. Transcript and artifact reads use the ordinary archive read pool.
+
 ## Session references
 
 OpenCode's native session IDs are kept. A reference is the bare native ID, or,

@@ -22,6 +22,8 @@ AUD tag. `serve` enables the reader only when both `ACCESS_ISSUER` and
 
 Archive reads use a separate two-connection pool whose transactions default to
 read-only. That prevents accidental writes; it is not a privilege boundary.
+Agent session and message searches have their own connection, so they cannot
+occupy either of these two connections.
 The reader API also rejects cross-site requests, and when an Access session
 expires, the page reloads to follow Cloudflare's login redirect.
 

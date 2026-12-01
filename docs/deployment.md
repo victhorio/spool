@@ -55,3 +55,21 @@ Spool → Overview), not the machine API application's.
   curl --resolve spool.example.com:443:$IP https://spool.example.com/api/sessions
   ```
 - An agent's `spool_find_sessions` call succeeds from a configured machine.
+
+## Archive read monitoring
+
+`/healthz` checks the write pool for deployment readiness. The service separately
+checks `SELECT 1` through the ordinary read pool every minute, with a two-second
+deadline. In Railway logs, `archive_read_probe_ready` confirms a successful
+startup probe. `archive_read_unavailable` marks three or more consecutive
+failures, and `archive_read_recovered` marks the first success after a failure.
+The probe checks the pool, not Cloudflare Access or individual reader queries;
+verify the session and artifact lists in a signed-in browser after deploying.
+
+To diagnose failed reads, filter Railway deploy logs by `@event:archive_read`
+and look for `@status:>=500`. Search has separate events:
+`archive_search_acquire` (`outcome=busy` is a connection acquisition timeout),
+`archive_search_query` (elapsed time and SQLSTATE), and `archive_search`
+(`deadline_expired=true` is the full HTTP timeout). Use these separately from
+the read-pool signal. They report route templates and operation names without
+search terms or archive content.

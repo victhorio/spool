@@ -22,9 +22,9 @@ use ring::{
     signature::{RSA_PKCS1_SHA256, RsaKeyPair},
 };
 use serde_json::{Value, json};
-use spool_server::{Access, Reader, admin, connect, connect_read, migrate, router};
+use spool_server::{Access, Reader, admin, connect, connect_read, connect_search, migrate, router};
 use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
-use tokio::task::JoinHandle;
+use tokio::{io::AsyncWriteExt, net::TcpStream, task::JoinHandle, time};
 use uuid::Uuid;
 
 const A: Uuid = Uuid::from_u128(1);
@@ -160,10 +160,17 @@ impl Drop for Team {
     }
 }
 
-fn app(pool: &PgPool, read: &PgPool, access: Access, assets: &Assets) -> axum::Router {
+fn app(
+    pool: &PgPool,
+    read: &PgPool,
+    search: &PgPool,
+    access: Access,
+    assets: &Assets,
+) -> axum::Router {
     router(
         pool.clone(),
         read.clone(),
+        search.clone(),
         Some(Reader {
             access,
             assets: assets.0.clone(),
@@ -247,6 +254,7 @@ async fn access_assertions_and_origin_guards() {
     let missing = router(
         pool.clone(),
         pool.clone(),
+        pool.clone(),
         Some(Reader {
             access: team.access(),
             assets: assets.0.join("missing"),
@@ -254,7 +262,7 @@ async fn access_assertions_and_origin_guards() {
     )
     .unwrap_err();
     assert!(missing.to_string().contains("web assets missing"));
-    let (url, task) = serve(app(&pool, &pool, team.access(), &assets)).await;
+    let (url, task) = serve(app(&pool, &pool, &pool, team.access(), &assets)).await;
     let client = team.client();
     for (path, content_type) in [
         ("/", "text/html"),
@@ -480,7 +488,7 @@ async fn access_assertions_and_origin_guards() {
 
     // Without a reachable certificate endpoint, assertions cannot be checked.
     let unreachable = Access::new("http://127.0.0.1:1", AUDIENCE).unwrap();
-    let (url, task) = serve(app(&pool, &pool, unreachable, &assets)).await;
+    let (url, task) = serve(app(&pool, &pool, &pool, unreachable, &assets)).await;
     for _ in 0..2 {
         error(
             client.get(format!("{url}/")).send().await.unwrap(),
@@ -492,7 +500,7 @@ async fn access_assertions_and_origin_guards() {
     task.abort();
     let _ = task.await;
 
-    let (url, task) = serve(router(pool.clone(), pool.clone(), None).unwrap()).await;
+    let (url, task) = serve(router(pool.clone(), pool.clone(), pool.clone(), None).unwrap()).await;
     for path in ["/", "/index.html", "/api/sessions"] {
         let response = client.get(format!("{url}{path}")).send().await.unwrap();
         assert_eq!(
@@ -534,10 +542,11 @@ async fn postgres_browse_contract() {
         .unwrap();
         migrate(&pool).await.unwrap();
         let read = connect_read(database_url.as_str()).await.unwrap();
+        let search = connect_search(database_url.as_str()).unwrap();
         read_only_connections(&read).await;
         let assets = Assets::new();
         let team = Team::start().await;
-        let (url, task) = serve(app(&pool, &read, team.access(), &assets)).await;
+        let (url, task) = serve(app(&pool, &read, &search, team.access(), &assets)).await;
         let client = team.client();
         assert_eq!(
             get(&client, &format!("{url}/api/sessions")).await["sessions"],
@@ -549,6 +558,7 @@ async fn postgres_browse_contract() {
         limits(&client, &url, &pool).await;
         device_login(&client, &url, &pool).await;
         artifacts(&client, &url, &pool).await;
+        search_isolation(&client, &url, &pool, &search).await;
         read.close().await;
         error(
             client
@@ -562,6 +572,7 @@ async fn postgres_browse_contract() {
         .await;
         task.abort();
         let _ = task.await;
+        search.close().await;
         pool.close().await;
     })
     .await;
@@ -595,6 +606,176 @@ async fn read_only_connections(pool: &PgPool) {
             );
         }
     }
+}
+
+async fn search_isolation(client: &Client, url: &str, pool: &PgPool, search: &PgPool) {
+    let token = admin::add_source(pool, "search isolation fixture")
+        .await
+        .unwrap()
+        .token;
+    let find_url = format!("{url}/v1/agent/find");
+    let find = || {
+        client
+            .post(&find_url)
+            .bearer_auth(&token)
+            .json(&json!({"query":"isolation"}))
+    };
+    let read = || {
+        client
+            .post(format!("{url}/v1/agent/read"))
+            .bearer_auth(&token)
+            .json(&json!({"session":"isolation"}))
+    };
+    let snapshot = client
+        .post(format!("{url}/v1/sync/sessions/isolation/snapshot"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "base_revision":null, "format":"opencode.v2",
+            "upstream_version":"fixture", "collector_version":"fixture",
+            "captured_at":"2026-11-09T02:00:00Z", "info":{"id":"isolation"},
+            "message_order":[], "upsert_messages":[],
+            "retrieval":{"version":1,"title":"isolation","repository":null,"activity":1000,"messages":[]}
+        }));
+
+    // Simulate an occupied search slot without locking tables the other calls need.
+    let mut held = search.acquire().await.unwrap();
+    let settings: (String, String) = sqlx::query_as(
+        "SELECT current_setting('default_transaction_read_only'), current_setting('statement_timeout')",
+    )
+    .fetch_one(&mut *held)
+    .await
+    .unwrap();
+    assert_eq!(settings, ("on".into(), "3s".into()));
+    let message_search = client
+        .post(format!("{url}/v1/agent/search"))
+        .bearer_auth(&token)
+        .json(&json!({"session":"isolation","query":"fixture"}));
+    let ordinary = async {
+        let response = snapshot.send().await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::CREATED,
+            "{}",
+            response.text().await.unwrap()
+        );
+        assert!(get(client, &format!("{url}/api/sessions")).await["sessions"].is_array());
+        assert!(get(client, &format!("{url}/api/artifacts")).await["artifacts"].is_array());
+        assert_eq!(
+            get(client, &format!("{url}/api/sessions/isolation")).await["session_id"],
+            "isolation"
+        );
+        assert_eq!(read().send().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(
+            client
+                .get(format!("{url}/healthz"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+    };
+    time::timeout(Duration::from_secs(2), async {
+        let (find, matches, ()) = tokio::join!(find().send(), message_search.send(), ordinary);
+        search_error(find.unwrap(), "search_busy").await;
+        search_error(matches.unwrap(), "search_busy").await;
+    })
+    .await
+    .expect("ordinary reads and search admission should finish while the search slot is occupied");
+    drop(held);
+    assert_eq!(find().send().await.unwrap().status(), StatusCode::OK);
+
+    // An actual search statement is interrupted by Postgres; the same pool must recover.
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE messages IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    search_error(find().send().await.unwrap(), "search_canceled").await;
+    lock.rollback().await.unwrap();
+    assert_eq!(find().send().await.unwrap().status(), StatusCode::OK);
+
+    // Close the client socket while Postgres is doing work for the request.
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE messages IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let host = url.strip_prefix("http://").unwrap();
+    let mut socket = TcpStream::connect(host).await.unwrap();
+    let body = r#"{"query":"isolation"}"#;
+    socket
+        .write_all(
+            format!(
+                "POST /v1/agent/find HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    time::timeout(Duration::from_secs(2), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE \
+                 application_name = 'spool_search' AND datname = current_database() \
+                 AND wait_event_type = 'Lock' AND query LIKE 'WITH ranked AS%')",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if blocked {
+                break;
+            }
+            time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the disconnected request must reach PostgreSQL");
+    drop(socket);
+    time::timeout(Duration::from_secs(5), async {
+        while search.size() != 0 && search.num_idle() == 0 {
+            time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a disconnected search must release the pool slot");
+    lock.rollback().await.unwrap();
+    assert_eq!(find().send().await.unwrap().status(), StatusCode::OK);
+
+    // Authentication is part of the same four-second deadline, even on the write pool.
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE sources IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let response = find()
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .expect("a plugin with a five-second deadline should receive an HTTP error");
+    search_error(response, "search_timeout").await;
+    lock.rollback().await.unwrap();
+    assert_eq!(find().send().await.unwrap().status(), StatusCode::OK);
+
+    // An idle connection may have gone away between requests.
+    let connections_closed: Vec<bool> = sqlx::query_scalar(
+        "SELECT pg_terminate_backend(pid, 1000) FROM pg_stat_activity WHERE \
+         application_name = 'spool_search' AND datname = current_database()",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(connections_closed, [true]);
+    assert_eq!(find().send().await.unwrap().status(), StatusCode::OK);
+}
+
+async fn search_error(response: Response, code: &str) {
+    let status = response.status();
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body, json!({"error":{"code":code}}));
 }
 
 async fn insert_session(pool: &PgPool, source: Uuid, id: &str, info: &str) {

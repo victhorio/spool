@@ -3,7 +3,10 @@ use std::{env, net::IpAddr};
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use serde_json::json;
-use spool_server::{Access, Reader, admin, connect, connect_read, migrate, router};
+use spool_server::{
+    Access, Reader, admin, connect, connect_read, connect_search, migrate, monitor_archive_reads,
+    router,
+};
 use uuid::Uuid;
 
 #[derive(Parser)]
@@ -76,7 +79,8 @@ async fn main() -> anyhow::Result<()> {
         Command::Serve => {
             let enabled = reader.is_some();
             let read = connect_read(&database_url).await?;
-            let app = router(pool.clone(), read.clone(), reader)?;
+            let search = connect_search(&database_url)?;
+            let app = router(pool.clone(), read.clone(), search.clone(), reader)?;
             migrate(&pool).await?;
             let bind: IpAddr = env::var("BIND_ADDR")
                 .unwrap_or_else(|_| "0.0.0.0".into())
@@ -92,10 +96,14 @@ async fn main() -> anyhow::Result<()> {
                 listener.local_addr()?,
                 if enabled { "enabled" } else { "disabled" }
             );
-            axum::serve(listener, app)
+            let monitor = tokio::spawn(monitor_archive_reads(read.clone()));
+            let result = axum::serve(listener, app)
                 .with_graceful_shutdown(shutdown())
-                .await?;
-            read.close().await;
+                .await;
+            monitor.abort();
+            let _ = monitor.await;
+            result?;
+            tokio::join!(read.close(), search.close());
         }
         Command::Migrate => migrate(&pool).await?,
         Command::Source { command } => match command {

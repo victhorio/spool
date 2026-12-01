@@ -182,7 +182,9 @@ async fn private_repository_search_and_bounded_evidence() {
         a.source_id = source;
         let b = admin::add_source(&pool, "synthetic desktop").await.unwrap();
         let read = connect_read(database_url.as_str()).await.unwrap();
-        let (url, task) = serve(router(pool.clone(), read.clone(), None).unwrap()).await;
+        let search = spool_server::connect_search(database_url.as_str()).unwrap();
+        let (url, task) =
+            serve(router(pool.clone(), read.clone(), search.clone(), None).unwrap()).await;
         let harness = Harness {
             pool: pool.clone(),
             client: Client::builder()
@@ -195,6 +197,7 @@ async fn private_repository_search_and_bounded_evidence() {
         exercise(&harness, &a, &b).await;
         aliases_and_compact_cursors(&harness, &a, &b).await;
         task.abort();
+        search.close().await;
         read.close().await;
         pool.close().await;
     })

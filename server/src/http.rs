@@ -1,15 +1,19 @@
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, bail};
 use axum::{
     Router,
-    extract::{Request, State},
+    extract::{MatchedPath, Request, State},
     http::{HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{any, get},
 };
 use sqlx::PgPool;
+use tokio::time::{self, MissedTickBehavior};
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::{
@@ -26,10 +30,20 @@ pub struct Reader {
 }
 
 /// Machines use `/v1/*`, with source tokens except to log in. Without a
-/// `reader`, nothing else is served. `read` serves archive reads and should be
-/// a read-only pool.
-pub fn router(pool: PgPool, read: PgPool, reader: Option<Reader>) -> anyhow::Result<Router> {
+/// `reader`, nothing else is served. `read` and `search` are separate
+/// read-only pools, so machine searches cannot take ordinary reads' connections.
+pub fn router(
+    pool: PgPool,
+    read: PgPool,
+    search: PgPool,
+    reader: Option<Reader>,
+) -> anyhow::Result<Router> {
     let mailbox = delivery::Mailbox::new(pool.clone());
+    let search = retrieval::search_routes()
+        .with_state(search)
+        .method_not_allowed_fallback(method_not_allowed)
+        .route_layer(middleware::from_fn_with_state(pool.clone(), auth::require))
+        .route_layer(middleware::from_fn(search_deadline));
     let machine = Router::new()
         .merge(sync::machine_routes(pool.clone()))
         .merge(retrieval::machine_routes().with_state(read.clone()))
@@ -37,6 +51,7 @@ pub fn router(pool: PgPool, read: PgPool, reader: Option<Reader>) -> anyhow::Res
         .merge(delivery::machine_routes(mailbox.clone()))
         .method_not_allowed_fallback(method_not_allowed)
         .route_layer(middleware::from_fn_with_state(pool.clone(), auth::require))
+        .merge(search)
         .merge(device::machine_routes().with_state(pool.clone()));
     let app = Router::new()
         .route("/healthz", get(health))
@@ -62,6 +77,7 @@ pub fn router(pool: PgPool, read: PgPool, reader: Option<Reader>) -> anyhow::Res
     let reader = Router::new()
         .merge(browse::reader_routes())
         .merge(artifacts::reader_routes())
+        .route_layer(middleware::from_fn(observe_archive_read))
         .with_state(read)
         .merge(device::reader_routes().with_state(pool))
         .merge(delivery::reader_routes().with_state(mailbox))
@@ -95,6 +111,100 @@ async fn health(State(pool): State<PgPool>) -> StatusCode {
     {
         Ok(_) => StatusCode::OK,
         Err(_) => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+async fn search_deadline(request: Request, next: Next) -> Response {
+    let path = request.extensions().get::<MatchedPath>().cloned();
+    let start = Instant::now();
+    let (response, expired) = match time::timeout(Duration::from_secs(4), next.run(request)).await {
+        Ok(response) => (response, false),
+        Err(_) => (
+            ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "search_timeout").into_response(),
+            true,
+        ),
+    };
+    println!(
+        "{}",
+        serde_json::json!({
+            "event": "archive_search", "route": path.as_ref().map(MatchedPath::as_str),
+            "status": response.status().as_u16(), "deadline_expired": expired,
+            "elapsed_ms": start.elapsed().as_millis(),
+        })
+    );
+    response
+}
+
+async fn observe_archive_read(request: Request, next: Next) -> Response {
+    let path = request.extensions().get::<MatchedPath>().cloned();
+    let start = Instant::now();
+    let response = next.run(request).await;
+    println!(
+        "{}",
+        serde_json::json!({
+            "event": "archive_read", "route": path.as_ref().map(MatchedPath::as_str),
+            "status": response.status().as_u16(), "elapsed_ms": start.elapsed().as_millis(),
+        })
+    );
+    response
+}
+
+async fn probe_archive_read(pool: &PgPool) -> Option<&'static str> {
+    let deadline = time::Instant::now() + Duration::from_secs(2);
+    let mut connection = match time::timeout_at(deadline, pool.acquire()).await {
+        Ok(Ok(connection)) => connection,
+        Ok(Err(_)) => return Some("acquire_error"),
+        Err(_) => return Some("acquire_timeout"),
+    };
+    match time::timeout_at(
+        deadline,
+        sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&mut *connection),
+    )
+    .await
+    {
+        Ok(Ok(_)) => None,
+        Ok(Err(_)) => Some("query_error"),
+        Err(_) => {
+            connection.close_on_drop();
+            Some("query_timeout")
+        }
+    }
+}
+
+/// Check the same pool that serves archive reads, independently of HTTP traffic.
+pub async fn monitor_archive_reads(pool: PgPool) {
+    const ALERT_AFTER: u32 = 3;
+    let mut ticks = time::interval(Duration::from_secs(60));
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut failures = 0_u32;
+    let mut first = true;
+    loop {
+        ticks.tick().await;
+        if let Some(reason) = probe_archive_read(&pool).await {
+            failures = failures.saturating_add(1);
+            let event = if failures >= ALERT_AFTER {
+                "archive_read_unavailable"
+            } else {
+                "archive_read_probe_failed"
+            };
+            let outcome = serde_json::json!({
+                "event": event, "reason": reason, "consecutive_failures": failures,
+            });
+            if failures >= ALERT_AFTER {
+                eprintln!("{outcome}");
+            } else {
+                println!("{outcome}");
+            }
+        } else if failures > 0 {
+            println!(
+                "{}",
+                serde_json::json!({"event": "archive_read_recovered", "consecutive_failures": failures})
+            );
+            failures = 0;
+        } else if first {
+            println!(r#"{{"event":"archive_read_probe_ready"}}"#);
+        }
+        first = false;
     }
 }
 
@@ -157,4 +267,26 @@ fn trusted_request(request: &Request) -> bool {
                 matches!(scheme, "http" | "https") && authority.as_bytes() == host.as_bytes()
             })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn archive_probe_reports_a_full_read_pool_then_recovers() {
+        let Ok(url) = std::env::var("SPOOL_TEST_DATABASE_URL") else {
+            eprintln!("archive probe regression skipped: set SPOOL_TEST_DATABASE_URL");
+            return;
+        };
+        let read = crate::connect_read(&url).await.unwrap();
+        assert_eq!(probe_archive_read(&read).await, None);
+
+        let first = read.acquire().await.unwrap();
+        let second = read.acquire().await.unwrap();
+        assert_eq!(probe_archive_read(&read).await, Some("acquire_timeout"));
+        drop((first, second));
+        assert_eq!(probe_archive_read(&read).await, None);
+        read.close().await;
+    }
 }

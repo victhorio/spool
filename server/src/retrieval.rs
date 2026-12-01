@@ -1,3 +1,5 @@
+use std::{future::Future, time::Instant};
+
 use axum::{
     Json, Router,
     extract::{Request, State},
@@ -8,11 +10,11 @@ use chrono::{DateTime, Utc};
 use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{FromRow, PgPool, Postgres, QueryBuilder};
+use sqlx::{Connection, FromRow, PgPool, Postgres, QueryBuilder, pool::PoolConnection};
 use uuid::Uuid;
 
 use crate::{
-    PAGE_BYTES, consistent_read,
+    CONSISTENT_READ, PAGE_BYTES, consistent_read,
     delivery::{self, Status},
     error::ApiError,
     page,
@@ -27,10 +29,65 @@ const MAX_POSITION: i32 = 100_000;
 const MAX_BODY: usize = 16 * 1024;
 
 pub(crate) fn machine_routes() -> Router<PgPool> {
+    Router::new().route("/v1/agent/read", post(read))
+}
+
+pub(crate) fn search_routes() -> Router<PgPool> {
     Router::new()
         .route("/v1/agent/find", post(find))
         .route("/v1/agent/search", post(search))
-        .route("/v1/agent/read", post(read))
+}
+
+async fn search_connection(
+    pool: &PgPool,
+    operation: &'static str,
+) -> Result<PoolConnection<Postgres>, ApiError> {
+    let start = Instant::now();
+    let result = pool.acquire().await;
+    let outcome = match &result {
+        Ok(_) => "ok",
+        Err(sqlx::Error::PoolTimedOut) => "busy",
+        Err(_) => "error",
+    };
+    println!(
+        "{}",
+        json!({
+            "event": "archive_search_acquire", "operation": operation, "outcome": outcome,
+            "elapsed_ms": start.elapsed().as_millis(),
+        })
+    );
+    result.map_err(|error| match error {
+        sqlx::Error::PoolTimedOut => ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "search_busy"),
+        error => ApiError::database(operation)(error),
+    })
+}
+
+async fn search_query<T>(
+    operation: &'static str,
+    query: impl Future<Output = Result<T, sqlx::Error>>,
+) -> Result<T, ApiError> {
+    let start = Instant::now();
+    let result = query.await;
+    let sqlstate = result
+        .as_ref()
+        .err()
+        .and_then(sqlx::Error::as_database_error)
+        .and_then(|error| error.code());
+    let canceled = sqlstate.as_deref() == Some("57014");
+    println!(
+        "{}",
+        json!({
+            "event": "archive_search_query", "operation": operation, "ok": result.is_ok(),
+            "sqlstate": sqlstate, "elapsed_ms": start.elapsed().as_millis(),
+        })
+    );
+    result.map_err(|error| {
+        if canceled {
+            ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "search_canceled")
+        } else {
+            ApiError::database(operation)(error)
+        }
+    })
 }
 
 /// A tool call: its arguments, or a cursor that continues an earlier result.
@@ -132,16 +189,15 @@ struct Coverage {
     unassigned_repository_sessions: i64,
 }
 
-async fn coverage(pool: &PgPool) -> Result<Coverage, ApiError> {
-    sqlx::query_as(
+async fn coverage(connection: &mut sqlx::PgConnection) -> Result<Coverage, ApiError> {
+    let query = sqlx::query_as(
         "SELECT count(*) AS total_sessions, \
          count(retrieval_title) AS indexed_sessions, \
          count(*) FILTER (WHERE repository IS NULL) AS unassigned_repository_sessions \
          FROM sessions WHERE deleted_at IS NULL",
     )
-    .fetch_one(pool)
-    .await
-    .map_err(ApiError::database("retrieval.coverage"))
+    .fetch_one(connection);
+    search_query("retrieval.coverage", query).await
 }
 
 #[derive(FromRow)]
@@ -297,15 +353,22 @@ async fn find(State(pool): State<PgPool>, request: Request) -> Result<Json<Value
         sql.push(" ORDER BY m.position DESC LIMIT 1) hit ON true");
     }
     sql.push(ORDER);
-    let coverage = coverage(&pool).await?;
+    let operation = if terms.is_empty() {
+        "retrieval.recent"
+    } else {
+        "retrieval.find"
+    };
+    let mut connection = search_connection(&pool, operation).await?;
+    let coverage = coverage(&mut connection).await?;
+    let rows = search_query(
+        operation,
+        sql.build_query_as::<FindRow>().fetch_all(&mut *connection),
+    )
+    .await?;
+    drop(connection);
     let mut response = json!({"sessions": [], "coverage": coverage, "next_cursor": null});
-    let mut stream = sql.build_query_as::<FindRow>().fetch(&pool);
     let mut last_cursor = None;
-    while let Some(row) = stream
-        .try_next()
-        .await
-        .map_err(ApiError::database("retrieval.find"))?
-    {
+    for row in rows {
         if response["sessions"].as_array().unwrap().len() == limit {
             response["next_cursor"] = json!(last_cursor);
             break;
@@ -460,7 +523,11 @@ async fn search(State(pool): State<PgPool>, request: Request) -> Result<Json<Val
         };
     let terms = request::terms(&query.query)?;
     let limit = usize::from(page::limit(query.limit, 20, 100)?);
-    let mut tx = consistent_read(&pool).await?;
+    let mut connection = search_connection(&pool, "retrieval.search").await?;
+    let mut tx = connection
+        .begin_with(CONSISTENT_READ)
+        .await
+        .map_err(ApiError::database("retrieval.search_begin"))?;
     let state = session(&mut tx, &query.session, source, expected).await?;
     let reference = state.reference();
     let mut sql = QueryBuilder::new(
@@ -477,18 +544,22 @@ async fn search(State(pool): State<PgPool>, request: Request) -> Result<Json<Val
     matches(&mut sql, search_column(query.include_tools), &terms);
     sql.push(" ORDER BY m.position DESC LIMIT ")
         .push_bind(limit as i64 + 1);
+    let rows = search_query(
+        "retrieval.search",
+        sql.build_query_as::<Match>().fetch_all(&mut *tx),
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(ApiError::database("retrieval.commit"))?;
+    drop(connection);
     let mut response = json!({
         "session": reference, "url": reader.link(&reference, None), "revision": state.revision.to_string(),
         "captured_at": state.captured_at, "message_count": state.message_count,
         "matches": [], "next_cursor": null,
     });
-    let mut stream = sql.build_query_as::<Match>().fetch(&mut *tx);
     let mut last_cursor = None;
-    while let Some(row) = stream
-        .try_next()
-        .await
-        .map_err(ApiError::database("retrieval.search"))?
-    {
+    for row in rows {
         if response["matches"].as_array().unwrap().len() == limit {
             response["next_cursor"] = json!(last_cursor);
             break;
@@ -515,10 +586,6 @@ async fn search(State(pool): State<PgPool>, request: Request) -> Result<Json<Val
         last_cursor = Some(cursor);
         response["next_cursor"] = Value::Null;
     }
-    drop(stream);
-    tx.commit()
-        .await
-        .map_err(ApiError::database("retrieval.commit"))?;
     Ok(Json(response))
 }
 
