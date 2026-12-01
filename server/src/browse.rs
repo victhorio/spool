@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use sqlx::{FromRow, PgPool};
+use sqlx::{AssertSqlSafe, FromRow, PgPool};
 use uuid::Uuid;
 
 use crate::{
@@ -204,7 +204,7 @@ async fn sessions(
     // fields. Rank the raw metadata here, retaining only one page of candidates.
     let sql =
         format!("{SESSION_COLUMNS}{LIVE_SESSIONS} AND ($1::uuid IS NULL OR s.source_id = $1)");
-    let mut stream = sqlx::query_as::<_, SessionRow>(&sql)
+    let mut stream = sqlx::query_as::<_, SessionRow>(AssertSqlSafe(sql))
         .bind(query.source)
         .fetch(&pool);
     let mut recent = BTreeMap::new();

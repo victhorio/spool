@@ -23,7 +23,7 @@ use ring::{
 };
 use serde_json::{Value, json};
 use spool_server::{Access, Reader, admin, connect, connect_read, migrate, router};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -516,7 +516,7 @@ async fn postgres_browse_contract() {
     };
     let admin = connect(&database_url).await.unwrap();
     let database = format!("spool_test_{}", Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE DATABASE {database}"))
+    sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {database}")))
         .execute(&admin)
         .await
         .unwrap();
@@ -526,9 +526,9 @@ async fn postgres_browse_contract() {
         let mut database_url = reqwest::Url::parse(&database_url).unwrap();
         database_url.set_path(&work_database);
         let pool = connect(database_url.as_str()).await.unwrap();
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "ALTER DATABASE {work_database} SET plan_cache_mode = force_generic_plan"
-        ))
+        )))
         .execute(&pool)
         .await
         .unwrap();
@@ -565,9 +565,11 @@ async fn postgres_browse_contract() {
         pool.close().await;
     })
     .await;
-    let drop_database = sqlx::query(&format!("DROP DATABASE {database} WITH (FORCE)"))
-        .execute(&admin)
-        .await;
+    let drop_database = sqlx::query(AssertSqlSafe(format!(
+        "DROP DATABASE {database} WITH (FORCE)"
+    )))
+    .execute(&admin)
+    .await;
     admin.close().await;
     drop_database.unwrap();
     result.unwrap();

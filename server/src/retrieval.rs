@@ -77,7 +77,7 @@ struct Read {
     end: Option<i32>,
 }
 
-fn matches(sql: &mut QueryBuilder<'_, Postgres>, column: &str, terms: &[String]) {
+fn matches(sql: &mut QueryBuilder<Postgres>, column: &str, terms: &[String]) {
     sql.push("(");
     for (index, term) in terms.iter().enumerate() {
         if index > 0 {
@@ -90,7 +90,7 @@ fn matches(sql: &mut QueryBuilder<'_, Postgres>, column: &str, terms: &[String])
     sql.push(")");
 }
 
-fn metadata_matches(sql: &mut QueryBuilder<'_, Postgres>, terms: &[String]) {
+fn metadata_matches(sql: &mut QueryBuilder<Postgres>, terms: &[String]) {
     sql.push("(");
     matches(sql, "s.retrieval_title", terms);
     sql.push(" OR ");
@@ -107,7 +107,7 @@ fn search_column(include_tools: bool) -> &'static str {
 }
 
 // Searchable spans map excerpts back to evidence without selecting excluded reasoning or metadata.
-fn passage(sql: &mut QueryBuilder<'_, Postgres>, first_term: &str, include_tools: bool) {
+fn passage(sql: &mut QueryBuilder<Postgres>, first_term: &str, include_tools: bool) {
     sql.push(" CROSS JOIN LATERAL (SELECT span.start + octet_length(left(span.text, hit.start))::bigint AS hit_offset, \
         substring(span.text FROM hit.start + 1 FOR 300) AS hit_excerpt FROM \
         jsonb_array_elements(m.conversation_spans");

@@ -268,7 +268,7 @@ const LOGIN: &str = "SELECT user_code, alias, created_at, expires_at, \
     expires_at <= now() AS expired, approved, source_id FROM device_logins";
 
 async fn find(pool: &PgPool, code: &str) -> Result<Login, ApiError> {
-    sqlx::query_as(&format!("{LOGIN} WHERE user_code = $1"))
+    sqlx::query_as(sqlx::AssertSqlSafe(format!("{LOGIN} WHERE user_code = $1")))
         .bind(code)
         .fetch_optional(pool)
         .await
@@ -287,14 +287,14 @@ async fn show(
 /// Until it does, an approval can still be withdrawn by denying.
 async fn decide(pool: &PgPool, code: &str, approved: bool) -> Result<Json<Value>, ApiError> {
     let code = normalize(code)?;
-    let decided: Option<Login> = sqlx::query_as(&format!(
+    let decided: Option<Login> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH decided AS (UPDATE device_logins SET decided_at = now(), approved = $2, \
          expires_at = CASE WHEN $2 THEN now() + make_interval(secs => $3) ELSE expires_at END \
          WHERE user_code = $1 AND source_id IS NULL AND expires_at > now() \
          AND (decided_at IS NULL OR (approved AND NOT $2)) RETURNING *) \
          {}",
         LOGIN.replace("device_logins", "decided")
-    ))
+    )))
     .bind(&code)
     .bind(approved)
     .bind(LIFETIME_SECONDS)

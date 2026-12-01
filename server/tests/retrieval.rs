@@ -4,7 +4,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use spool_server::{admin, connect, connect_read, migrate, router};
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
 /// The reader URL the plugin sends, so results link to it.
@@ -157,7 +157,7 @@ async fn private_repository_search_and_bounded_evidence() {
     };
     let owner = connect(&database_url).await.unwrap();
     let database = format!("spool_retrieval_{}", Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE DATABASE {database}"))
+    sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {database}")))
         .execute(&owner)
         .await
         .unwrap();
@@ -199,9 +199,11 @@ async fn private_repository_search_and_bounded_evidence() {
         pool.close().await;
     })
     .await;
-    let database_result = sqlx::query(&format!("DROP DATABASE {cleanup_database} WITH (FORCE)"))
-        .execute(&owner)
-        .await;
+    let database_result = sqlx::query(AssertSqlSafe(format!(
+        "DROP DATABASE {cleanup_database} WITH (FORCE)"
+    )))
+    .execute(&owner)
+    .await;
     owner.close().await;
     database_result.unwrap();
     result.unwrap();

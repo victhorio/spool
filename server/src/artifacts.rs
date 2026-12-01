@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{FromRow, PgConnection, PgPool, Postgres, QueryBuilder};
+use sqlx::{AssertSqlSafe, FromRow, PgConnection, PgPool, Postgres, QueryBuilder};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
@@ -145,7 +145,7 @@ impl Row {
 }
 
 async fn row(connection: &mut PgConnection, id: &str) -> Result<Row, ApiError> {
-    sqlx::query_as(&format!("{COLUMNS}{FROM} WHERE a.id = $1"))
+    sqlx::query_as(AssertSqlSafe(format!("{COLUMNS}{FROM} WHERE a.id = $1")))
         .bind(id)
         .fetch_optional(connection)
         .await
@@ -537,9 +537,9 @@ async fn read_text(
         return Err(ApiError::malformed());
     }
     // One character more than a chunk can hold shows whether more follows.
-    let found: Chunk = sqlx::query_as(&format!(
+    let found: Chunk = sqlx::query_as(AssertSqlSafe(format!(
         "{COLUMNS}, substr(a.text_content, $2, $3) AS chunk{FROM} WHERE a.id = $1"
-    ))
+    )))
     .bind(&id)
     .bind(offset as i32 + 1)
     .bind(CHUNK as i32 + 1)

@@ -4,7 +4,7 @@ use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use spool_server::{connect, migrate, router};
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgPool};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
@@ -149,13 +149,13 @@ async fn postgres_http_contract() {
     };
     let admin = connect(&database_url).await.unwrap();
     let database = format!("spool_test_{}", Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE DATABASE {database}"))
+    sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {database}")))
         .execute(&admin)
         .await
         .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(AssertSqlSafe(format!(
         "ALTER DATABASE {database} SET plan_cache_mode = force_generic_plan"
-    ))
+    )))
     .execute(&admin)
     .await
     .unwrap();
@@ -216,10 +216,12 @@ async fn postgres_http_contract() {
     server.abort();
     let _ = server.await;
     pool.close().await;
-    sqlx::query(&format!("DROP DATABASE {database} WITH (FORCE)"))
-        .execute(&admin)
-        .await
-        .unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "DROP DATABASE {database} WITH (FORCE)"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
     admin.close().await;
     result.unwrap();
 }
