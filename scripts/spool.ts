@@ -22,7 +22,7 @@ async function run(): Promise<string> {
   try { archive = await configure({ url: process.env.SPOOL_URL, tokenFile: process.env.SPOOL_TOKEN_FILE }) }
   catch { return toolError("invalid_config", { message: "Set SPOOL_URL and SPOOL_TOKEN_FILE to a Spool URL and a readable source token file." }) }
 
-  if (command !== "send") return requestReader(archive, command, input)
+  if (command !== "send") return requestReader(archive, command, input, { timeoutMs: 15_000 })
   if (!input || typeof input !== "object" || Array.isArray(input)) return toolError("malformed_request")
   const { from, ...message } = input as Record<string, unknown>
   const result = await requestMessage(archive, message, from)

@@ -1,9 +1,11 @@
 # Spool CLI
 
-Run the CLI from a Spool checkout with Bun. The CLI uses the public Spool HTTP
-API and needs no OpenCode installation or dependency install.
+Run the CLI from a Spool checkout with Bun. On a fresh checkout, install the
+locked dependencies. The CLI uses the public Spool HTTP API and runs without
+OpenCode.
 
 ```sh
+bun install --frozen-lockfile
 export SPOOL_URL=https://spool.example.com
 export SPOOL_TOKEN_FILE="$HOME/.config/spool/source.token"
 ```
@@ -20,6 +22,10 @@ A failure exits nonzero and returns `{"error":{"code":"…"}}`, with additional
 fields when available. The explicit `--help` option prints usage.
 
 ## Search and read
+
+`find`, `search` and `read` allow up to 15 seconds for the HTTP request and
+response body. If that deadline expires, the CLI exits nonzero with
+`{"error":{"code":"reader_timeout"}}`.
 
 ```sh
 bun run spool find <<'JSON'
