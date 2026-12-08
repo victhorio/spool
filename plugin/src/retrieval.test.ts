@@ -87,7 +87,7 @@ test("archive transport is bounded, token-authenticated, redirect-free and hides
   } })
   try {
     const archive = { url: server.url.origin, token }
-    const call = (signal?: AbortSignal) => requestReader(archive, "find", { query: "needle" }, signal)
+    const call = (signal?: AbortSignal) => requestReader(archive, "find", { query: "needle" }, { signal })
     expect(await call()).toBe('{"sessions":[],"next_cursor":null}')
     mode = "too-large"
     expect(JSON.parse(await call()).error.code).toBe("response_too_large")

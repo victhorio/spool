@@ -69,12 +69,15 @@ function fromLink(archive: Archive, route: Route, input: unknown): unknown {
   return { ...value, session: link.session, ...(route === "read" && link.index && !("start" in value) && !("end" in value) ? { start: link.index } : {}) }
 }
 
-export async function requestReader(archive: Archive, route: Route, given: unknown, signal?: AbortSignal): Promise<string> {
+/** Callers supplying a deadline receive a distinct error when it expires. */
+export async function requestReader(archive: Archive, route: Route, given: unknown, {
+  signal, timeoutMs,
+}: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<string> {
   const input = fromLink(archive, route, given)
   if (!validInput(route, input)) return toolError("malformed_request")
   try {
     const response = await archiveFetch(archive, `/v1/agent/${route}`, {
-      method: "POST", body: JSON.stringify(input), timeout: 5_000, signal,
+      method: "POST", body: JSON.stringify(input), timeout: timeoutMs ?? 5_000, signal,
       // The reader URL lets results link to the reader within the server's page budget.
       headers: { "content-type": "application/json", accept: "application/json", "spool-reader-url": archive.url },
     })
@@ -88,7 +91,12 @@ export async function requestReader(archive: Archive, route: Route, given: unkno
       return toolError(["session_changed", "not_indexed", "malformed_request", "not_found", "unauthorized"].includes(code) ? code : "reader_unavailable")
     }
     return raw
-  } catch { return toolError("reader_unavailable") }
+  } catch (error) {
+    if (timeoutMs !== undefined && !signal?.aborted && error instanceof DOMException && error.name === "TimeoutError") {
+      return toolError("reader_timeout")
+    }
+    return toolError("reader_unavailable")
+  }
 }
 
 export function retrievalTools(archive: Archive): Tool[] {
@@ -100,6 +108,6 @@ export function retrievalTools(archive: Archive): Tool[] {
       additionalProperties: false,
       properties: { ...definitions[route].properties, cursor: { ...string, maxLength: 8192, description: "`next_cursor` from a previous result, given without other arguments." } },
     },
-    run: (input, context) => requestReader(archive, route, input, context.signal),
+    run: (input, context) => requestReader(archive, route, input, { signal: context.signal }),
   }))
 }

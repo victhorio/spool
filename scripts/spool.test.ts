@@ -10,12 +10,12 @@ async function fixture(run: (
   call: (command: string, input: string, env?: Record<string, string>) => Promise<{ code: number; body: unknown }>,
   url: string,
   requests: { path: string; input: unknown }[],
-) => Promise<void>, reply: (pathname: string, body: Record<string, unknown>, url: string) => Response) {
+) => Promise<void>, reply: (pathname: string, body: Record<string, unknown>, url: string) => Response | Promise<Response>) {
   const directory = await mkdtemp(path.join(tmpdir(), "spool-cli-"))
   const tokenFile = path.join(directory, "source.token")
   const requests: { path: string; input: unknown }[] = []
   const prefix = "/spool"
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request, server) {
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 30, async fetch(request, server) {
     const fullPath = new URL(request.url).pathname
     expect(fullPath.startsWith(prefix + "/")).toBe(true)
     const pathname = fullPath.slice(prefix.length)
@@ -78,6 +78,27 @@ test("CLI finds archived sessions, searches a session, and reads a linked messag
       : Response.json({ session, revision: "3", messages: [{ index: 2, url: `${root}#2`, text: "quartz" }], next_cursor: "fixture-cursor" })
   })
 })
+
+test("CLI retrieval allows a slow response and reports its deadline on a stalled body", async () => {
+  const page = { sessions: [], next_cursor: null }
+  await fixture(async (call, _url, requests) => {
+    const [slow, stalled] = await Promise.all([
+      call("find", '{}'),
+      call("read", '{"session":"ses_stalled"}'),
+    ])
+    expect(slow).toEqual({ code: 0, body: page })
+    expect(stalled).toEqual({ code: 1, body: { error: { code: "reader_timeout" } } })
+    expect(requests.map((request) => request.path).sort()).toEqual(["/v1/agent/find", "/v1/agent/read"])
+  }, async (pathname) => {
+    if (pathname === "/v1/agent/read") {
+      return new Response(new ReadableStream({
+        start(controller) { controller.enqueue(new TextEncoder().encode('{"messages":[')) },
+      }))
+    }
+    await Bun.sleep(6_000)
+    return Response.json(page)
+  })
+}, 30_000)
 
 test("CLI returns machine-readable errors for bad credentials and input", async () => {
   await fixture(async (call, _url, requests) => {
