@@ -8,7 +8,7 @@ import {
   type Transcript,
 } from "./api"
 import { Conversation, title } from "./conversation"
-import { Layout, SpoolMark, plainClick, usePagedList, useSidebar } from "./shell"
+import { ArchiveIcon, Layout, SpoolMark, plainClick, usePagedList, useSidebar } from "./shell"
 
 /** The session archive: recent sessions beside the selected conversation. */
 export function App() {
@@ -92,6 +92,7 @@ export function App() {
             }}
             title={`${title(session)}\n${session.source_label}`}
           >
+            <ArchiveIcon section="sessions" />
             <span className="session-title">{title(session)}</span>
             {session.status === "running" && (
               <span className="running-dot" role="img" aria-label="Running" />
@@ -127,7 +128,7 @@ export function App() {
           </span>
         </>
       }
-      title={selected ? title(selected) : selection ? "Session" : "Archive"}
+      title={selected ? title(selected) : selection ? "Session" : undefined}
     >
       {selection ? (
         <Conversation key={selection} reference={selection} onOpen={open} />

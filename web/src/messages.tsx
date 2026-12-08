@@ -1,7 +1,7 @@
 import { memo, useState, type ReactNode } from "react"
 import DOMPurify from "dompurify"
 import { Marked } from "marked"
-import { object, type Document } from "./api"
+import { object, type Document, type Transcript } from "./api"
 
 const escape = (text: string) =>
   text
@@ -59,17 +59,20 @@ export function Disclosure({
   meta,
   children,
   className = "",
+  keepMounted = false,
 }: {
   label: ReactNode
   meta?: ReactNode
   children: ReactNode
   className?: string
+  /** Keeps fragment targets in the DOM while the disclosure is closed. */
+  keepMounted?: boolean
 }) {
   const [open, setOpen] = useState(false)
   return (
     <details
       className={`disclosure ${className}`}
-      onToggle={(event) => setOpen(event.currentTarget.open)}
+      onToggle={keepMounted ? undefined : (event) => setOpen(event.currentTarget.open)}
     >
       <summary>
         <span className="chevron" aria-hidden="true">
@@ -78,7 +81,7 @@ export function Disclosure({
         <span className="disclosure-label">{label}</span>
         {meta && <span className="disclosure-meta">{meta}</span>}
       </summary>
-      {open && <div className="disclosure-body">{children}</div>}
+      {(open || keepMounted) && <div className="disclosure-body">{children}</div>}
     </details>
   )
 }
@@ -135,6 +138,14 @@ function Tool({ tool }: { tool: Document }) {
       }
       meta={state.status === "error" ? "Failed" : undefined}
     >
+      <ToolDetails state={state} />
+    </Disclosure>
+  )
+}
+
+function ToolDetails({ state }: { state: Document }) {
+  return (
+    <>
       <h4>Input</h4>
       <Code value={state.input} />
       {"error" in state && (
@@ -165,56 +176,8 @@ function Tool({ tool }: { tool: Document }) {
           Status: {typeof state.status === "string" ? state.status : "Unknown"}
         </p>
       )}
-    </Disclosure>
+    </>
   )
-}
-
-function AssistantContent({ content, error }: { content: unknown[]; error?: unknown }) {
-  const parts: ReactNode[] = []
-  for (let index = 0; index < content.length; index++) {
-    const part = content[index]
-    if (object(part) && part.type === "text" && typeof part.text === "string")
-      parts.push(<Markdown key={index} text={part.text} />)
-    else if (object(part) && part.type === "reasoning" && typeof part.text === "string")
-      parts.push(
-        <Disclosure key={index} label="Thinking">
-          <Markdown text={part.text} />
-        </Disclosure>,
-      )
-    else if (object(part) && part.type === "tool") {
-      const tools = [part]
-      let next = content[index + 1]
-      while (object(next) && next.type === "tool") {
-        tools.push(next)
-        index++
-        next = content[index + 1]
-      }
-      const elements = tools.map((tool, index) => (
-        <Tool key={typeof tool.id === "string" ? tool.id : index} tool={tool} />
-      ))
-      parts.push(
-        tools.length > 1 ? (
-          <Disclosure key={index} label={`${tools.length} tool calls`}>
-            {elements}
-          </Disclosure>
-        ) : (
-          <div key={index}>{elements}</div>
-        ),
-      )
-    } else
-      parts.push(
-        <Disclosure key={index} label="Message content">
-          <Code value={part} />
-        </Disclosure>,
-      )
-  }
-  if (error)
-    parts.push(
-      <Disclosure key="error" label="Assistant error" className="failed">
-        <Code value={error} />
-      </Disclosure>,
-    )
-  return <>{parts}</>
 }
 
 type Body = { className: string; children: ReactNode }
@@ -228,45 +191,24 @@ const raw = (message: Document): Body => ({
   ),
 })
 
-function body(message: Document, previous?: Document): Body | null {
+function body(message: Document): Body | null {
   if (message.type === "user") {
     if (typeof message.text !== "string") return raw(message)
     return {
       className: "message user-message",
       children: (
-        <>
-          <div className="message-label">You</div>
-          <div className="user-bubble">
-            <div className="user-text">{message.text}</div>
-            {Array.isArray(message.files) &&
-              message.files.map((file: unknown, index) => <Attachment key={index} value={file} />)}
+        <div className="user-prompt">
+          <div className="message-label" aria-hidden="true">
+            You
           </div>
-        </>
+          <div className="user-text">{message.text}</div>
+          {Array.isArray(message.files) &&
+            message.files.map((file: unknown, index) => <Attachment key={index} value={file} />)}
+        </div>
       ),
     }
   }
-  if (message.type === "assistant") {
-    if (!Array.isArray(message.content)) return raw(message)
-    return {
-      className: `message assistant-message ${previous?.type === "assistant" ? "continuation" : ""}`,
-      children: (
-        <>
-          {previous?.type !== "assistant" && (
-            <div className="message-label">
-              <span className="assistant-mark" aria-hidden="true">
-                ✳
-              </span>
-              Assistant
-              <span className="agent-label">
-                {typeof message.agent === "string" ? message.agent : ""}
-              </span>
-            </div>
-          )}
-          <AssistantContent content={message.content} error={message.error} />
-        </>
-      ),
-    }
-  }
+  if (message.type === "assistant") return raw(message)
   if (message.type === "compaction")
     return {
       className: "message context-message",
@@ -359,33 +301,189 @@ function body(message: Document, previous?: Document): Body | null {
   }
 }
 
-/**
- * One archived message, addressable as `#index` like the agent tools' message indexes.
- * `linked` highlights the message the URL names.
- */
-export const Message = memo(function Message({
+type ArchivedMessage = Transcript["messages"][number]
+type MessageLink = { index: number; linked: boolean; message: ArchivedMessage }
+
+function MessageFrame({
   index,
   linked,
   message,
-  previous,
-}: {
-  index: number
-  linked: boolean
-  message: Document
-  previous?: Document
-}) {
-  const content = body(message, previous)
-  if (!content) return null
+  className = "",
+  children,
+}: MessageLink & { className?: string; children: ReactNode }) {
   return (
     <article
       id={String(index)}
-      className={`${content.className} ${linked ? "linked" : ""}`}
+      className={`message-frame ${className}${linked ? " linked" : ""}`}
       data-message-id={message.id}
+      aria-label={message.type === "user" ? "Your message" : undefined}
     >
       <a className="message-link" href={`#${index}`} aria-label={`Link to message ${index}`}>
         #{index}
       </a>
-      {content.children}
+      {children}
     </article>
   )
+}
+
+const Message = memo(function Message(props: MessageLink) {
+  const content = body(props.message)
+  return content && (
+    <MessageFrame {...props} className={content.className}>
+      {content.children}
+    </MessageFrame>
+  )
+})
+
+type AssistantMessage = ArchivedMessage & { content: unknown[] }
+type AssistantEntry = { index: number; message: AssistantMessage }
+
+function isAssistant(message: ArchivedMessage): message is AssistantMessage {
+  return message.type === "assistant" && Array.isArray(message.content)
+}
+
+function isText(part: unknown): part is { type: "text"; text: string } {
+  return object(part) && part.type === "text" && typeof part.text === "string"
+}
+
+function AssistantTurn({ entries, target }: { entries: AssistantEntry[]; target: number | null }) {
+  const blocks: ReactNode[] = []
+  let activity: ReactNode[] = []
+  let lastActivity = ""
+  let tools = 0
+  let thoughts = 0
+  let failures = 0
+
+  function flush() {
+    if (activity.length === 0) return
+    if (activity.length === 1) {
+      blocks.push(activity[0])
+    } else {
+      const counts: string[] = []
+      if (tools) counts.push(`${tools} tool ${tools === 1 ? "call" : "calls"}`)
+      if (thoughts) counts.push(`${thoughts} ${thoughts === 1 ? "thought" : "thoughts"}`)
+      blocks.push(
+        <Disclosure
+          key={`activity:${lastActivity}`}
+          label={counts.join(" · ")}
+          className={failures ? "activity failed" : "activity"}
+          meta={failures ? `${failures} failed` : undefined}
+          keepMounted
+        >
+          {activity}
+        </Disclosure>,
+      )
+    }
+    activity = []
+    tools = thoughts = failures = 0
+  }
+
+  for (const { message, index } of entries) {
+    const { content } = message
+    // Cite a mixed message from its reply. A tool-only message is cited inside activity.
+    const reply = content.findIndex((part) => isText(part) && part.text.trim() !== "")
+    let hasAnchor = false
+    function append(position: number, child: ReactNode, kind?: "tool" | "thought", failed = false) {
+      const key = `${message.id}:${position}`
+      const citeHere = reply === -1 ? !hasAnchor : reply === position
+      hasAnchor ||= citeHere
+      const row = citeHere ? (
+        <MessageFrame key={`part:${key}`} index={index} linked={index === target} message={message}>
+          {child}
+        </MessageFrame>
+      ) : (
+        <div key={`part:${key}`}>{child}</div>
+      )
+      if (!kind) {
+        flush()
+        blocks.push(row)
+        return
+      }
+      activity.push(row)
+      lastActivity = key
+      if (kind === "tool") tools++
+      else thoughts++
+      if (failed) failures++
+    }
+
+    for (const [position, part] of content.entries()) {
+      if (isText(part)) {
+        if (part.text.trim()) append(position, <Markdown text={part.text} />)
+      } else if (object(part) && part.type === "reasoning" && typeof part.text === "string") {
+        append(
+          position,
+          <Disclosure label="Thinking">
+            <Markdown text={part.text} />
+          </Disclosure>,
+          "thought",
+        )
+      } else if (object(part) && part.type === "tool") {
+        append(position, <Tool tool={part} />, "tool", object(part.state) && part.state.status === "error")
+      } else {
+        append(
+          position,
+          <Disclosure label="Message content">
+            <Code value={part} />
+          </Disclosure>,
+        )
+      }
+    }
+    if (message.error)
+      append(
+        content.length,
+        <Disclosure label="Assistant error" className="failed">
+          <Code value={message.error} />
+        </Disclosure>,
+      )
+    if (!hasAnchor) append(content.length, null)
+  }
+  flush()
+
+  const agent = entries[0]?.message.agent
+  return (
+    <div className="message assistant-turn">
+      <div className="message-label">
+        <span className="assistant-mark" aria-hidden="true">
+          ✳
+        </span>
+        Assistant
+        {typeof agent === "string" && <span className="agent-label">{agent}</span>}
+      </div>
+      {blocks}
+    </div>
+  )
+}
+
+/** Activity can continue across archived assistant messages until the next visible reply. */
+export const TranscriptMessages = memo(function TranscriptMessages({
+  messages,
+  firstIndex,
+  target,
+}: {
+  messages: ArchivedMessage[]
+  firstIndex: number
+  target: number | null
+}) {
+  const rows: ReactNode[] = []
+  let turn: AssistantEntry[] = []
+
+  function flush() {
+    const last = turn.at(-1)
+    if (!last) return
+    // Earlier pages can extend a turn at the front without remounting it.
+    rows.push(<AssistantTurn key={last.message.id} entries={turn} target={target} />)
+    turn = []
+  }
+
+  for (const [offset, message] of messages.entries()) {
+    const index = firstIndex + offset
+    if (isAssistant(message)) {
+      turn.push({ index, message })
+    } else {
+      flush()
+      rows.push(<Message key={message.id} message={message} index={index} linked={target === index} />)
+    }
+  }
+  flush()
+  return <div className="messages">{rows}</div>
 })

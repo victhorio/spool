@@ -19,6 +19,7 @@ export const primaryMessages = [
   ...["git status --short", "git diff --stat"].map((command, index) => ({
     ...assistant(`message-preflight-${index}`, ""),
     content: [
+      { type: "text", text: " \n" },
       {
         type: "tool",
         id: `preflight-${index}`,

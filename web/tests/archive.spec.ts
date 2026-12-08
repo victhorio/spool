@@ -71,7 +71,7 @@ test("links name sessions by ID, open a linked message and resolve shared IDs", 
   ).toBeVisible()
 })
 
-test("read Markdown, reasoning, tool inputs/results and compaction with the keyboard", async ({
+test("read replies and expand grouped activity, tool results and compaction", async ({
   page,
 }) => {
   await page.goto(selection("studio", "ses_reader"))
@@ -82,14 +82,28 @@ test("read Markdown, reasoning, tool inputs/results and compaction with the keyb
   await expect(page.getByText("test result: ok. 12 passed; 0 failed", { exact: true })).toHaveCount(
     0,
   )
+  const activity = page.locator("details.activity")
+  await expect(activity).toHaveCount(1)
+  const summary = activity.locator(":scope > summary")
+  await expect(summary).toContainText("4 tool calls · 1 thought")
+  await expect(activity.getByText("git status --short", { exact: true })).toBeHidden()
   await page.screenshot({ path: path.join(artifacts, "spool-conversation.png") })
+  await summary.focus()
+  await page.keyboard.press("Enter")
+  await expect(activity.getByText("git status --short", { exact: true })).toBeVisible()
+  await expect(activity.locator(".disclosure-body summary")).toHaveText([
+    /git status --short/,
+    /git diff --stat/,
+    /Thinking/,
+    /http\.rs/,
+    /cargo test --workspace/,
+  ])
   const thinking = page.locator("summary").filter({ hasText: /^›Thinking$/ })
   await thinking.focus()
   await page.keyboard.press("Enter")
   await expect(
     page.getByText("Keep the reading experience simple.", { exact: false }),
   ).toBeVisible()
-  await page.locator("summary").filter({ hasText: "2 tool calls" }).click()
   await page.locator("summary").filter({ hasText: "bash" }).click()
   await expect(page.getByText("cargo test --workspace", { exact: true }).last()).toBeVisible()
   await expect(
@@ -102,6 +116,18 @@ test("read Markdown, reasoning, tool inputs/results and compaction with the keyb
     element.scrollTop = 0
   })
   await page.screenshot({ path: path.join(artifacts, "spool-expanded.png") })
+
+  await summary.click()
+  await expect(activity).not.toHaveAttribute("open", "")
+  await page.goto(`${selection("studio", "ses_reader")}#3`)
+  await expect(page.locator('[id="3"]')).toBeInViewport()
+  await expect(page.locator('[id="3"]')).toContainClass("linked")
+  await expect(activity).toHaveAttribute("open", "")
+  await page.goBack()
+  await summary.click()
+  await page.goForward()
+  await expect(page.locator('[id="3"]')).toBeInViewport()
+  await expect(activity).toHaveAttribute("open", "")
 })
 
 test("open at the end and page back in order, keeping the view in place", async ({ page }) => {

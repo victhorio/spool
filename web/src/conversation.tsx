@@ -10,8 +10,7 @@ import {
   type Session,
   type Transcript,
 } from "./api"
-import { Message } from "./messages"
-import { SpoolMark } from "./shell"
+import { TranscriptMessages } from "./messages"
 
 function project(session: Session): string {
   const directory = object(session.info.location) && session.info.location.directory
@@ -99,7 +98,10 @@ export const Conversation = memo(function Conversation({
   }, [path, attempt])
 
   useEffect(() => {
-    const onHashChange = () => setTarget(linkedIndex())
+    const onHashChange = () => {
+      reached.current = null
+      setTarget(linkedIndex())
+    }
     window.addEventListener("hashchange", onHashChange)
     return () => window.removeEventListener("hashchange", onHashChange)
   }, [])
@@ -120,7 +122,10 @@ export const Conversation = memo(function Conversation({
       return
     }
     reached.current = target
-    document.getElementById(String(target))?.scrollIntoView({ block: "start" })
+    const message = document.getElementById(String(target))
+    const activity = message?.closest<HTMLDetailsElement>("details.activity")
+    if (activity) activity.open = true
+    message?.scrollIntoView({ block: "start" })
   }, [transcript, target, error])
 
   async function earlier() {
@@ -215,27 +220,14 @@ export const Conversation = memo(function Conversation({
           </button>
         )}
         {transcript && (
-          <div className="messages">
-            {transcript.messages.map((message, index) => (
-              <Message
-                key={message.id}
-                index={transcript.first_index + index}
-                linked={transcript.first_index + index === target}
-                message={message}
-                previous={transcript.messages[index - 1]}
-              />
-            ))}
-          </div>
+          <TranscriptMessages
+            messages={transcript.messages}
+            firstIndex={transcript.first_index}
+            target={target}
+          />
         )}
         {transcript?.messages.length === 0 && (
           <p className="loading-note">No settled messages in this session yet.</p>
-        )}
-        {transcript && transcript.messages.length > 0 && (
-          <div className="end-mark">
-            <span />
-            <SpoolMark />
-            <span />
-          </div>
         )}
         {transcript && transcript.status !== "offline" && (
           <Composer session={sessionKey(transcript)} />

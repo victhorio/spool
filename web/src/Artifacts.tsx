@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react"
 import { ArchiveError, read, readText, sessionHref, type Artifact, type ArtifactPage } from "./api"
 import { Markdown } from "./messages"
-import { Layout, SpoolMark, plainClick, usePagedList, useSidebar } from "./shell"
+import { ArchiveIcon, Layout, SpoolMark, plainClick, usePagedList, useSidebar } from "./shell"
 
 const kinds: Record<string, string> = {
   "text/markdown": "Markdown",
@@ -67,9 +67,12 @@ export function Artifacts() {
               sidebar.chose()
             }}
           >
-            <span className="session-title">{artifact.title}</span>
-            <span className="artifact-row-meta">
-              {kind(artifact)} · {artifact.source_label}
+            <ArchiveIcon section="artifacts" />
+            <span className="artifact-row-copy">
+              <span className="session-title">{artifact.title}</span>
+              <span className="artifact-row-meta">
+                {kind(artifact)} · {artifact.source_label}
+              </span>
             </span>
           </a>
         )),
@@ -91,7 +94,7 @@ export function Artifacts() {
             : `${list.items.length.toLocaleString()} ${list.more ? "shown" : "artifacts"}`}
         </span>
       }
-      title={selected ? selected.title : selection ? "Artifact" : "Artifacts"}
+      title={selected ? selected.title : selection ? "Artifact" : undefined}
       topbar={<span className="read-only">Read only</span>}
     >
       {selection ? (

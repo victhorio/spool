@@ -34,6 +34,29 @@ function PanelIcon() {
   )
 }
 
+export function ArchiveIcon({ section }: { section: "sessions" | "artifacts" }) {
+  return (
+    <svg
+      className="archive-icon"
+      width="16"
+      height="16"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.25"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      {section === "sessions" ? (
+        <path d="M3.5 2.75h9a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H7l-3.5 2.5v-2.5a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1Z" />
+      ) : (
+        <path d="M4.5 2h4.75l3.25 3.25V13a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1ZM9 2v3.5h3.5M6 8h4M6 10.5h4" />
+      )}
+    </svg>
+  )
+}
+
 const narrow = "(max-width: 720px)"
 
 /** Whether a click on a link is a plain one, which the page handles itself. */
@@ -185,9 +208,11 @@ function ModeSwitch({ current }: { current: "sessions" | "artifacts" }) {
   return (
     <nav className="mode-switch" aria-label="Archive section">
       <a href="/" aria-current={current === "sessions" ? "page" : undefined}>
+        <ArchiveIcon section="sessions" />
         Sessions
       </a>
       <a href="/artifacts" aria-current={current === "artifacts" ? "page" : undefined}>
+        <ArchiveIcon section="artifacts" />
         Artifacts
       </a>
     </nav>
@@ -223,11 +248,12 @@ export function Layout({
   /** Shown when the list has loaded with nothing in it. */
   empty: ReactNode
   footer: ReactNode
-  title: string
+  title?: string
   topbar?: ReactNode
   children: ReactNode
 }) {
   const id = `${section}-sidebar`
+  const sectionName = section === "sessions" ? "Sessions" : "Artifacts"
   return (
     <div className="app">
       {sidebar.open && (
@@ -275,11 +301,12 @@ export function Layout({
               value={search.value}
               onChange={(event) => search.onChange(event.target.value)}
             />
-            <kbd>⌘ K</kbd>
+            <kbd>⌘K</kbd>
           </div>
           {controls}
         </div>
         <nav className="session-list" aria-label={listLabel}>
+          <h2 className="list-caption">{search.value.trim() ? "Search results" : "Recent"}</h2>
           {list.loading && list.items.length === 0 && (
             <p className="sidebar-note" role="status">
               Loading {section}…
@@ -322,7 +349,16 @@ export function Layout({
               <PanelIcon />
             </button>
           )}
-          <span className="topbar-title">{title}</span>
+          <div className="topbar-path">
+            <ArchiveIcon section={section} />
+            {title && (
+              <>
+                <span>{sectionName}</span>
+                <span aria-hidden="true">/</span>
+              </>
+            )}
+            <span className="topbar-title">{title ?? sectionName}</span>
+          </div>
           {topbar}
         </header>
         {children}
