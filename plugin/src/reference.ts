@@ -15,11 +15,14 @@ export function validSession(value: unknown, qualifiedOnly = false): value is st
 
 /** The session reference and message index in a reader link, if `value` is one. */
 export function readerLink(archive: Archive, value: unknown): { session: string; index?: number } | undefined {
-  if (typeof value !== "string" || !value.startsWith(`${archive.url}/sessions/`)) return
+  const prefix = `${archive.url}/sessions/`
+  if (typeof value !== "string" || !value.startsWith(prefix)) return
   try {
     const url = new URL(value)
+    const base = new URL(prefix).pathname
+    if (!url.pathname.startsWith(base)) return
     const index = /^#([1-9][0-9]*)$/.exec(url.hash)?.[1]
-    return { session: url.pathname.slice("/sessions/".length).split("/").map(decodeURIComponent).join("/"), ...(index ? { index: Number(index) } : {}) }
+    return { session: url.pathname.slice(base.length).split("/").map(decodeURIComponent).join("/"), ...(index ? { index: Number(index) } : {}) }
   } catch { return }
 }
 

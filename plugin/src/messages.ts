@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises"
 import type { OpenCodeClient } from "@opencode/client"
-import { type Archive, archiveFetch } from "./archive"
+import { type Archive, archiveFetch, boundedText } from "./archive"
 import { errorCode, log } from "./log"
 import { ambiguous, readerLink, validSession } from "./reference"
 import { type Tool, toolError } from "./tools"
@@ -60,12 +60,13 @@ export async function deliver(archive: Archive, connect: () => Promise<OpenCodeC
   }
 }
 
-/** Sends one message for the tool; the result is JSON text for the model. */
-export async function send(archive: Archive, input: unknown, from: string, signal?: AbortSignal): Promise<string> {
+/** Requests acceptance of one message and returns the archive's delivery ID and target status. */
+export async function requestMessage(archive: Archive, input: unknown, from: unknown, signal?: AbortSignal): Promise<string> {
   const value = input as Record<string, unknown> | undefined
   const session = readerLink(archive, value?.session)?.session ?? value?.session
   const text = value?.text
   if (!value || Object.keys(value).some((key) => key !== "session" && key !== "text") || !validSession(session) ||
+      typeof from !== "string" || !from || from.includes("\0") || Buffer.byteLength(from) > 512 ||
       typeof text !== "string" || !text.trim() || text.includes("\0") || Buffer.byteLength(text) > 64 * 1024) {
     return toolError("malformed_request")
   }
@@ -74,12 +75,24 @@ export async function send(archive: Archive, input: unknown, from: string, signa
       method: "POST", headers: { "content-type": "application/json", accept: "application/json" },
       body: JSON.stringify({ session, text, from }), timeout: 10_000, signal,
     })
-    const parsed = await response.json() as { status?: string; error?: { code?: string } }
-    if (response.ok) return JSON.stringify({ sent: true, status: parsed.status })
+    const raw = await boundedText(response, 24 * 1024)
+    if (raw === undefined) return toolError("archive_unavailable")
+    const parsed = JSON.parse(raw) as { id?: string; status?: string; error?: { code?: string } }
+    if (response.ok) {
+      if (typeof parsed.id !== "string" || !parsed.id || (parsed.status !== "idle" && parsed.status !== "running")) return toolError("archive_unavailable")
+      return JSON.stringify({ id: parsed.id, status: parsed.status })
+    }
     const code = parsed.error?.code
     if (code === "ambiguous_session") return ambiguous(response.status, parsed.error!, "archive_unavailable")
     return toolError(typeof code === "string" && passed.includes(code) ? code : "archive_unavailable")
   } catch { return toolError("archive_unavailable") }
+}
+
+/** Keep the tool's response shape for OpenCode agents. */
+export async function send(archive: Archive, input: unknown, from: string, signal?: AbortSignal): Promise<string> {
+  const result = await requestMessage(archive, input, from, signal)
+  const parsed = JSON.parse(result)
+  return parsed.error ? result : JSON.stringify({ sent: true, status: parsed.status })
 }
 
 export function messageTools(archive: Archive): Tool[] {

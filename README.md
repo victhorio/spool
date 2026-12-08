@@ -47,5 +47,7 @@ One Rust service and one PostgreSQL database. No model calls.
 
    It prints a code; approve it in the reader, and capture starts.
 
+Shell clients can search, read and send messages with the [Spool CLI](docs/cli.md).
+
 More in [client setup](docs/client-setup.md) and
 [local development](docs/development.md).

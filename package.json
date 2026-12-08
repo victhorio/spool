@@ -4,6 +4,7 @@
   "type": "module",
   "workspaces": ["plugin", "web"],
   "scripts": {
+    "spool": "bun scripts/spool.ts",
     "typecheck": "tsc --noEmit",
     "install-plugin": "bun scripts/install-plugin.ts",
     "web:build": "bun run --cwd web build",
