@@ -140,7 +140,7 @@ export function ArtifactShare({ artifact }: { artifact: Artifact }) {
                 </span>
                 <div>
                   <strong>{link ? "Anyone with the link" : "Private"}</strong>
-                  {!link && <p>Anyone with the link can view this artifact.</p>}
+                  {!link && <p>{artifact.type === "text/html" ? "Includes embedded images." : "Anyone with the link can view this artifact."}</p>}
                 </div>
               </div>
               {link && (

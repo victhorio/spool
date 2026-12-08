@@ -1,4 +1,4 @@
-use std::{net::IpAddr, sync::Arc};
+use std::{net::IpAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, ensure};
 use axum::{
@@ -10,8 +10,11 @@ use axum::{
     routing::get,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
-use tokio::sync::Semaphore;
+use sqlx::{FromRow, PgPool};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time,
+};
 use tower::{ServiceExt, service_fn};
 use uuid::Uuid;
 
@@ -21,19 +24,37 @@ use crate::{
     request::{self, Path},
 };
 
+mod images;
+use images::ImageLinks;
+
 /// Raw shares use a hostname that never serves the reader or machine API.
 #[derive(Clone)]
 pub struct ShareOrigin {
     url: String,
     host: String,
+    reader_url: Option<String>,
 }
 
 impl ShareOrigin {
     pub fn new(value: &str) -> anyhow::Result<Self> {
-        let url = reqwest::Url::parse(value).context("PUBLIC_SHARE_ORIGIN must be a URL")?;
+        Self::parse(value).context("invalid PUBLIC_SHARE_ORIGIN")
+    }
+
+    pub fn with_reader(mut self, value: &str) -> anyhow::Result<Self> {
+        let reader = Self::parse(value).context("invalid PUBLIC_SHARE_READER_ORIGIN")?;
+        ensure!(
+            self.host != reader.host,
+            "PUBLIC_SHARE_READER_ORIGIN must use a different hostname from PUBLIC_SHARE_ORIGIN"
+        );
+        self.reader_url = Some(reader.url);
+        Ok(self)
+    }
+
+    fn parse(value: &str) -> anyhow::Result<Self> {
+        let url = reqwest::Url::parse(value)?;
         let host = url
             .host_str()
-            .context("PUBLIC_SHARE_ORIGIN needs a host")?
+            .context("origin needs a host")?
             .trim_end_matches('.');
         let loopback = host == "localhost"
             || host
@@ -48,11 +69,12 @@ impl ShareOrigin {
                 && url.fragment().is_none()
                 && url.username().is_empty()
                 && url.password().is_none(),
-            "PUBLIC_SHARE_ORIGIN must be an HTTPS origin (HTTP is allowed on loopback)"
+            "expected an HTTPS origin (HTTP is allowed on loopback)"
         );
         Ok(Self {
             url: url.origin().ascii_serialization(),
             host: host.to_owned(),
+            reader_url: None,
         })
     }
 
@@ -67,10 +89,12 @@ impl ShareOrigin {
 pub(crate) fn on_public_host(private: Router, read: PgPool, origin: ShareOrigin) -> Router {
     let public = Router::new()
         .route("/a/{token}", get(raw))
+        .route("/a/{token}/image/{id}/{proof}", get(image))
         .fallback(|| async { ApiError::not_found() })
         .with_state(Public {
             read,
             permit: Arc::new(Semaphore::new(1)),
+            origin: origin.clone(),
         })
         .layer(middleware::from_fn(public_headers));
     Router::new().fallback_service(service_fn(move |request: Request| {
@@ -109,6 +133,27 @@ pub(crate) fn on_public_host(private: Router, read: PgPool, origin: ShareOrigin)
 struct Public {
     read: PgPool,
     permit: Arc<Semaphore>,
+    origin: ShareOrigin,
+}
+
+impl Public {
+    async fn permit(&self) -> Result<OwnedSemaphorePermit, ApiError> {
+        // An HTML page can load several images concurrently. Queue briefly
+        // without taking both of the archive read connections.
+        time::timeout(Duration::from_secs(5), self.permit.clone().acquire_owned())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "busy"))
+    }
+}
+
+#[derive(FromRow)]
+struct SharedBody {
+    #[sqlx(flatten)]
+    body: Body,
+    revision: i64,
+    secret: Uuid,
 }
 
 async fn raw(
@@ -116,18 +161,74 @@ async fn raw(
     Path(token): Path<String>,
 ) -> Result<Response, ApiError> {
     let token = token.parse::<Uuid>().map_err(|_| ApiError::not_found())?;
-    // Public requests cannot occupy both of the archive read connections.
-    let _permit = public
-        .permit
-        .try_acquire()
-        .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "busy"))?;
-    let body: Body = sqlx::query_as(
-        "SELECT media_type, text_content, binary_content FROM artifacts WHERE share_token = $1",
+    let permit = public.permit().await?;
+    let SharedBody {
+        mut body,
+        revision,
+        secret,
+    } = sqlx::query_as(
+        "SELECT media_type, text_content, binary_content, revision, secret \
+         FROM artifacts CROSS JOIN artifact_share_key WHERE share_token = $1",
     )
     .bind(token)
     .fetch_optional(&public.read)
     .await
     .map_err(ApiError::database("artifact.share.raw"))?
+    .ok_or_else(ApiError::not_found)?;
+    if body.media_type == "text/html"
+        && let Some(html) = &mut body.text_content
+        && html.contains("/artifacts/")
+    {
+        let original = std::mem::take(html);
+        let origin = public.origin.clone();
+        // Large HTML documents should not block the async HTTP workers.
+        *html = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            ImageLinks::new(secret, token, revision)
+                .rewrite(&original, &origin)
+                .unwrap_or(original)
+        })
+        .await
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal"))?;
+    }
+    body.response()
+}
+
+async fn image(
+    State(public): State<Public>,
+    Path((token, id, proof)): Path<(String, String, String)>,
+) -> Result<Response, ApiError> {
+    let token = token.parse::<Uuid>().map_err(|_| ApiError::not_found())?;
+    let id = artifact_id(id).map_err(|_| ApiError::not_found())?;
+    if proof.len() != images::PROOF_LEN {
+        return Err(ApiError::not_found());
+    }
+    let _permit = public.permit().await?;
+    let mut connection = public
+        .read
+        .acquire()
+        .await
+        .map_err(ApiError::database("artifact.share.image"))?;
+    let (revision, secret) = sqlx::query_as(
+        "SELECT revision, secret FROM artifacts CROSS JOIN artifact_share_key \
+         WHERE share_token = $1 AND media_type = 'text/html'",
+    )
+    .bind(token)
+    .fetch_optional(&mut *connection)
+    .await
+    .map_err(ApiError::database("artifact.share.image"))?
+    .ok_or_else(ApiError::not_found)?;
+    if !ImageLinks::new(secret, token, revision).verify(&id, &proof) {
+        return Err(ApiError::not_found());
+    }
+    let body: Body = sqlx::query_as(
+        "SELECT media_type, text_content, binary_content FROM artifacts \
+         WHERE id = $1 AND media_type LIKE 'image/%'",
+    )
+    .bind(id)
+    .fetch_optional(&mut *connection)
+    .await
+    .map_err(ApiError::database("artifact.share.image"))?
     .ok_or_else(ApiError::not_found)?;
     body.response()
 }

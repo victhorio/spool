@@ -39,7 +39,12 @@ link. Anyone with that URL can open the latest raw content without signing in.
 Creating a link twice returns the same UUID; revoking it or purging the artifact
 invalidates it. Creating another link after revocation uses a new UUID.
 
-The URL gives access only to the selected artifact. Private artifact links and
-embeds still require access; use self-contained HTML or public assets for
-reports that must render in full for guests. Shared HTML can run scripts in an
-isolated browser origin. Shared Markdown opens as raw text, like **Open raw**.
+Shared HTML includes the Spool images referenced by `img` and `picture`,
+including `srcset`. A link directly to an embedded image works too. These
+images use URLs scoped to the report's share and revision; removing an image
+from the report or revoking the share invalidates its old URL. Other private
+artifact links still require sign-in. Use public assets or self-contained HTML
+for resources loaded by scripts or CSS.
+
+Shared HTML can run scripts in an isolated browser origin. Shared Markdown
+opens as raw text, like **Open raw**.

@@ -48,6 +48,7 @@ try {
   const address = await stack.compose("port", "db", "5432")
   const log = path.join(root, "serve.log")
   access = await startAccess()
+  const readerOrigin = "https://reader.spool.example.test"
   browser = Bun.spawn([path.join(repository, "target/debug/spool-server"), "serve"], {
     cwd: repository,
     env: {
@@ -58,6 +59,7 @@ try {
       PORT: "0",
       ASSETS_DIR: path.join(repository, "web/dist"),
       PUBLIC_SHARE_ORIGIN: shareRelay.origin,
+      PUBLIC_SHARE_READER_ORIGIN: readerOrigin,
     },
     stdout: "ignore",
     stderr: Bun.file(log),
@@ -86,6 +88,7 @@ try {
       SPOOL_WEB_URL: url,
       SPOOL_WEB_FIXTURES: JSON.stringify(sources),
       SPOOL_WEB_ACCESS: access.assertion,
+      SPOOL_WEB_READER_ORIGIN: readerOrigin,
       SPOOL_INGEST_URL: stack.url,
     },
     stdin: "ignore",

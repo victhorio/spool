@@ -15,8 +15,8 @@ machine is online. The owner can also manage [public artifact links](artifacts.m
 
 On the reader hostname, Cloudflare Access protects the archive; `/v1/*` uses
 machine authentication and `/healthz` is public at the origin. The optional
-public share hostname serves only raw links. See [deployment](deployment.md).
-Railway's origin can be reached without passing
+public share hostname serves shared artifacts and their embedded images. See
+[deployment](deployment.md). Railway's origin can be reached without passing
 through Cloudflare, so the server verifies the Access assertion itself on every
 reader request, against the team's signing keys, issuer and the application's
 AUD tag. `serve` enables the reader only when both `ACCESS_ISSUER` and

@@ -77,12 +77,22 @@ test("HTML artifacts can load image artifacts and remote resources", async ({ pa
   await expect(page.locator("#result")).toHaveText("true true true")
 })
 
-test("share a raw artifact from the reader, copy its URL and revoke guest access", async ({ page, request, browser }) => {
-  const privateImage = await publish(request, "Private image", "image/png", png)
+test("share a report with its images and revoke all access through the link", async ({ page, request, browser }) => {
+  const readerOrigin = process.env.SPOOL_WEB_READER_ORIGIN!
+  const images = await Promise.all(Array.from({ length: 8 }, (_, n) => publish(request, `Report image ${n}`, "image/png", png)))
+  const unrelated = await publish(request, "Unrelated image", "image/png", png)
+  const screenshot = (image: string) => `${readerOrigin}/artifacts/${image}/content`
   const id = await publish(request, "Shared report", "text/html", `<!doctype html>
     <h1>Shared report</h1>
     <p id="result">Waiting</p>
-    <img src="/artifacts/${privateImage}/content" alt="Private image">
+    ${images.map((image, n) => `
+      <a href="${screenshot(image)}" target="_blank"><img src="${screenshot(image)}" alt="Screenshot ${n}"></a>`).join("")}
+    <picture>
+      <source srcset="/artifacts/${images[0]}/content 1x, /artifacts/${images[0]}/content?density=2 2x">
+      <img src="/artifacts/${images[1]}/content" alt="Responsive image">
+    </picture>
+    <a id="unrelated" href="${screenshot(unrelated)}">Unrelated image</a>
+    <a id="other-origin" href="https://other.example/artifacts/${images[0]}/content">Other site</a>
     <script>
       try { localStorage.setItem("probe", "yes"); }
       catch { document.querySelector("#result").textContent = "Running in an isolated origin"; }
@@ -111,7 +121,22 @@ test("share a raw artifact from the reader, copy its URL and revoke guest access
     expect(response?.headers()["cache-control"]).toBe("no-store")
     await expect(raw.getByRole("heading", { name: "Shared report" })).toBeVisible()
     await expect(raw.locator("#result")).toHaveText("Running in an isolated origin")
-    expect(await raw.getByRole("img", { name: "Private image" }).evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(0)
+    await expect.poll(() => raw.locator("img").evaluateAll((elements: HTMLImageElement[]) =>
+      elements.filter((image) => image.naturalWidth === 1).length,
+    )).toBe(9)
+    const imageURL = await raw.getByRole("img", { name: "Screenshot 0", exact: true }).getAttribute("src")
+    expect(imageURL).toMatch(new RegExp(`^${url}/image/${images[0]}/[A-Za-z0-9_-]{43}$`))
+    await expect(raw.getByRole("link", { name: "Screenshot 0", exact: true })).toHaveAttribute("href", imageURL!)
+    const opened = await guest.request.get(imageURL!)
+    expect(opened.status()).toBe(200)
+    expect(opened.headers()["cache-control"]).toBe("no-store")
+    expect(await opened.body()).toEqual(png)
+    const responsive = await raw.getByRole("img", { name: "Responsive image" }).evaluate((image: HTMLImageElement) => image.currentSrc)
+    expect(responsive).toContain(`${url}/image/${images[0]}/`)
+    await expect(raw.locator("#unrelated")).toHaveAttribute("href", screenshot(unrelated))
+    await expect(raw.locator("#other-origin")).toHaveAttribute("href", `https://other.example/artifacts/${images[0]}/content`)
+    expect((await guest.request.get(imageURL!.replace(images[0]!, unrelated))).status()).toBe(404)
+    expect((await guest.request.get(`${new URL(url).origin}/artifacts/${images[0]}/content`)).status()).toBe(404)
 
     await page.reload()
     await share.click()
@@ -122,6 +147,7 @@ test("share a raw artifact from the reader, copy its URL and revoke guest access
     await dialog.getByRole("button", { name: "Revoke link" }).click()
     await expect(dialog.getByText("Private", { exact: true })).toBeVisible()
     expect((await raw.reload())?.status()).toBe(404)
+    expect((await guest.request.get(imageURL!)).status()).toBe(404)
   } finally {
     await guest.close()
   }

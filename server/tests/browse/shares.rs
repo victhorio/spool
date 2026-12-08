@@ -134,16 +134,87 @@ pub(super) async fn contract(owner: &Client, url: &str, pool: &PgPool) {
         .unwrap();
     assert_eq!(alternate_authority.status(), StatusCode::NOT_FOUND);
 
-    let edited = "<!doctype html><h1>Updated report</h1>";
-    let changed = guest
-        .put(format!("{url}/v1/artifacts/{id}?revision=1"))
-        .header("content-type", "text/html")
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#;
+    let image = guest
+        .post(format!("{url}/v1/artifacts?title=Fixture%20image"))
+        .header("content-type", "image/svg+xml")
         .bearer_auth(&source.token)
-        .body(edited)
+        .body(svg)
         .send()
         .await
         .unwrap();
-    assert_eq!(changed.status(), StatusCode::OK);
+    assert_eq!(image.status(), StatusCode::CREATED);
+    let image = image.json::<Value>().await.unwrap();
+    let image_id = image["artifact"]["id"].as_str().unwrap();
+    let with_image = format!(r#"<!doctype html><img src="/artifacts/{image_id}/content">"#);
+    let edited = "<!doctype html><h1>Updated report</h1>";
+    let replace = |id: &str, revision: i64, media_type: &str, content: &str| {
+        guest
+            .put(format!("{url}/v1/artifacts/{id}?revision={revision}"))
+            .header("content-type", media_type)
+            .bearer_auth(&source.token)
+            .body(content.to_owned())
+            .send()
+    };
+    assert_eq!(
+        replace(id, 1, "text/html", &with_image)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let rendered = serve_public(path.clone())
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let (prefix, image_url) = rendered.split_once("src=\"").unwrap();
+    assert_eq!(prefix, "<!doctype html><img ");
+    let image_path = format!(
+        "{url}{}",
+        image_url
+            .strip_prefix(ORIGIN)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+    );
+    let rendered_image = serve_public(image_path.clone()).send().await.unwrap();
+    assert_eq!(rendered_image.status(), StatusCode::OK);
+    assert_eq!(rendered_image.text().await.unwrap(), svg);
+    // An artifact that changes type does not gain a public document URL as an image.
+    assert_eq!(
+        replace(image_id, 1, "text/html", body)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        serve_public(image_path.clone())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        replace(image_id, 2, "image/svg+xml", svg)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        replace(id, 2, "text/html", edited).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        serve_public(image_path).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
     assert_eq!(
         serve_public(path.clone())
             .send()

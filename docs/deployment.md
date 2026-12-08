@@ -54,15 +54,18 @@ works with that coverage.
 
 Set `PUBLIC_SHARE_ORIGIN=https://share.spool.example.com` on the Railway
 service. Spool uses that origin to construct the copied URLs and serves only
-`/a/<uuid>` on its hostname. Keep the original `Host` header intact through the
-proxies and bypass Cloudflare caching for that hostname so revocation takes
-effect on the next request.
+shares and their embedded images on its hostname. Set
+`PUBLIC_SHARE_READER_ORIGIN=https://spool.example.com` so absolute image URLs
+from the private reader work in shared reports. Root-relative Spool image URLs
+work without this variable if the report doesn't set a base URL. Keep the
+original `Host` header intact through the proxies and bypass Cloudflare caching
+for the share hostname so revocation takes effect on the next request.
 
 After enabling, create a link for a synthetic artifact. In a signed-out browser
-verify that the link opens the raw content, `/api/sessions` and
-`/artifacts/<id>/content` on the share hostname return 404, and the link
-returns 404 after revocation. The share hostname is distinct so scriptable
-artifact content never runs on the reader's origin.
+verify that the report and its embedded images load, `/api/sessions` and
+`/artifacts/<id>/content` on the share hostname return 404, and the report and
+image links return 404 after revocation. The share hostname is distinct so
+scriptable artifact content never runs on the reader's origin.
 
 ## Verify after deploying
 

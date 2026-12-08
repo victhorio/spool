@@ -149,7 +149,14 @@ async fn main() -> anyhow::Result<()> {
 
 fn reader() -> anyhow::Result<Option<Reader>> {
     let share_origin = match env::var("PUBLIC_SHARE_ORIGIN") {
-        Ok(value) => Some(ShareOrigin::new(&value)?),
+        Ok(value) => {
+            let origin = ShareOrigin::new(&value)?;
+            Some(match env::var("PUBLIC_SHARE_READER_ORIGIN") {
+                Ok(reader) => origin.with_reader(&reader)?,
+                Err(env::VarError::NotPresent) => origin,
+                Err(error) => return Err(error).context("PUBLIC_SHARE_READER_ORIGIN"),
+            })
+        }
         Err(env::VarError::NotPresent) => None,
         Err(error) => return Err(error).context("PUBLIC_SHARE_ORIGIN"),
     };
