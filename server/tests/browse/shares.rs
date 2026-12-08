@@ -1,0 +1,196 @@
+use reqwest::{Client, StatusCode};
+use serde_json::{Value, json};
+use spool_server::{ShareOrigin, admin};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+pub(super) const ORIGIN: &str = "https://share.spool.example.com";
+const HOST: &str = "share.spool.example.com";
+
+#[test]
+fn share_origin_configuration() {
+    ShareOrigin::new(ORIGIN).unwrap();
+    ShareOrigin::new("http://localhost:5174").unwrap();
+    ShareOrigin::new("http://[::1]:5174").unwrap();
+    for invalid in [
+        "http://share.spool.example.com",
+        "https://share.spool.example.com/a",
+        "https://share.spool.example.com/?token=123",
+        "https://share.spool.example.com/#fragment",
+        "https://user:password@share.spool.example.com",
+    ] {
+        assert!(ShareOrigin::new(invalid).is_err(), "{invalid}");
+    }
+}
+
+pub(super) async fn contract(owner: &Client, url: &str, pool: &PgPool) {
+    let guest = Client::new();
+    let source = admin::add_source(pool, "sharing fixture").await.unwrap();
+    let body = "<!doctype html><title>Report</title><h1>Synthetic report</h1>";
+    let created = guest
+        .post(format!("{url}/v1/artifacts?title=Report"))
+        .header("content-type", "text/html")
+        .bearer_auth(&source.token)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let artifact = created.json::<Value>().await.unwrap()["artifact"].clone();
+    let id = artifact["id"].as_str().unwrap();
+    let endpoint = format!("{url}/api/artifacts/{id}/share");
+    let detail = format!("{url}/api/artifacts/{id}");
+    let state = owner.get(&endpoint).send().await.unwrap();
+    assert_eq!(state.headers()["cache-control"], "no-store");
+    assert_eq!(state.json::<Value>().await.unwrap(), json!({"share":null}));
+
+    for method in [
+        reqwest::Method::GET,
+        reqwest::Method::PUT,
+        reqwest::Method::DELETE,
+    ] {
+        let denied = guest
+            .request(method, &endpoint)
+            .bearer_auth(&source.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    }
+    let cross_site = owner
+        .put(&endpoint)
+        .header("origin", ORIGIN)
+        .header("sec-fetch-site", "same-site")
+        .send()
+        .await
+        .unwrap();
+    super::error(cross_site, StatusCode::FORBIDDEN, "forbidden_origin").await;
+
+    let create = || async {
+        let response = owner.put(&endpoint).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response.json::<Value>().await.unwrap()["share"].clone()
+    };
+    let (link, retry) = tokio::join!(create(), create());
+    assert_eq!(link, retry);
+    let token = link["token"].as_str().unwrap();
+    assert_eq!(token.parse::<Uuid>().unwrap().get_version_num(), 4);
+    assert_eq!(link["url"], format!("{ORIGIN}/a/{token}"));
+    let shown = owner
+        .get(detail)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(shown, json!({"artifact":artifact,"sharing":true}));
+
+    let path = format!("{url}/a/{token}");
+    let serve_public = |path: String| guest.get(path).header("host", HOST);
+    let raw = serve_public(path.clone()).send().await.unwrap();
+    assert_eq!(raw.status(), StatusCode::OK);
+    assert_eq!(raw.headers()["content-type"], "text/html; charset=utf-8");
+    assert_eq!(raw.headers()["cache-control"], "no-store");
+    assert_eq!(raw.headers()["referrer-policy"], "no-referrer");
+    assert_eq!(raw.headers()["x-content-type-options"], "nosniff");
+    assert!(
+        raw.headers()["x-robots-tag"]
+            .to_str()
+            .unwrap()
+            .contains("noindex")
+    );
+    let csp = raw.headers()["content-security-policy"].to_str().unwrap();
+    assert!(csp.contains("sandbox allow-scripts") && !csp.contains("allow-same-origin"));
+    assert_eq!(raw.text().await.unwrap(), body);
+    let wrong_host = guest
+        .get(&path)
+        .header("x-forwarded-host", HOST)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_host.status(), StatusCode::FORBIDDEN);
+    for path in [
+        "/".to_owned(),
+        "/api/sessions".to_owned(),
+        format!("/api/artifacts/{id}/share"),
+        format!("/artifacts/{id}/content"),
+        "/v1/artifacts".to_owned(),
+        format!("/a/{id}"),
+    ] {
+        let response = owner
+            .get(format!("{url}{path}"))
+            .header("host", HOST)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+    let alternate_authority = owner
+        .get(&endpoint)
+        .header("host", "SHARE.SPOOL.EXAMPLE.COM.:8443")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alternate_authority.status(), StatusCode::NOT_FOUND);
+
+    let edited = "<!doctype html><h1>Updated report</h1>";
+    let changed = guest
+        .put(format!("{url}/v1/artifacts/{id}?revision=1"))
+        .header("content-type", "text/html")
+        .bearer_auth(&source.token)
+        .body(edited)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(changed.status(), StatusCode::OK);
+    assert_eq!(
+        serve_public(path.clone())
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        edited
+    );
+    let revoke = |token: &str| owner.delete(&endpoint).json(&json!({"token":token}));
+    for _ in 0..2 {
+        assert_eq!(
+            revoke(token)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap(),
+            json!({"share":null})
+        );
+    }
+    let gone = serve_public(path).send().await.unwrap();
+    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+    assert_eq!(gone.headers()["cache-control"], "no-store");
+
+    let next = create().await;
+    assert_ne!(next["token"], token);
+    super::error(
+        revoke(token).send().await.unwrap(),
+        StatusCode::CONFLICT,
+        "share_changed",
+    )
+    .await;
+    let next_path = format!("{url}/a/{}", next["token"].as_str().unwrap());
+    assert_eq!(
+        serve_public(next_path.clone())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    admin::purge_artifact(pool, id).await.unwrap();
+    assert_eq!(
+        serve_public(next_path).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+}

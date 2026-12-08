@@ -41,6 +41,29 @@ On the Railway service, `ACCESS_ISSUER` is `https://example.cloudflareaccess.com
 and `ACCESS_AUD` is the Spool application's AUD tag (Access → Applications →
 Spool → Overview), not the machine API application's.
 
+## Public artifact links
+
+Sharing is off until `PUBLIC_SHARE_ORIGIN` is set. To enable it, add a separate
+Railway custom domain such as `share.spool.example.com` to the same service.
+Add its proxied CNAME and Railway verification TXT record in Cloudflare, and
+leave that hostname outside the reader's Access application. Keep the reader
+hostname and its Access policies as before. Verify that Cloudflare presents a
+valid certificate for the share hostname: Universal SSL ordinarily covers only
+first-level subdomains of the zone. A name such as `share-spool.example.com`
+works with that coverage.
+
+Set `PUBLIC_SHARE_ORIGIN=https://share.spool.example.com` on the Railway
+service. Spool uses that origin to construct the copied URLs and serves only
+`/a/<uuid>` on its hostname. Keep the original `Host` header intact through the
+proxies and bypass Cloudflare caching for that hostname so revocation takes
+effect on the next request.
+
+After enabling, create a link for a synthetic artifact. In a signed-out browser
+verify that the link opens the raw content, `/api/sessions` and
+`/artifacts/<id>/content` on the share hostname return 404, and the link
+returns 404 after revocation. The share hostname is distinct so scriptable
+artifact content never runs on the reader's origin.
+
 ## Verify after deploying
 
 - In a browser, `https://spool.example.com` asks for GitHub login, then shows the

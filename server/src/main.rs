@@ -4,8 +4,8 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use spool_server::{
-    Access, Reader, admin, connect, connect_read, connect_search, migrate, monitor_archive_reads,
-    router,
+    Access, Reader, ShareOrigin, admin, connect, connect_read, connect_search, migrate,
+    monitor_archive_reads, router,
 };
 use uuid::Uuid;
 
@@ -148,13 +148,22 @@ async fn main() -> anyhow::Result<()> {
 }
 
 fn reader() -> anyhow::Result<Option<Reader>> {
+    let share_origin = match env::var("PUBLIC_SHARE_ORIGIN") {
+        Ok(value) => Some(ShareOrigin::new(&value)?),
+        Err(env::VarError::NotPresent) => None,
+        Err(error) => return Err(error).context("PUBLIC_SHARE_ORIGIN"),
+    };
     let access = match (env::var("ACCESS_ISSUER"), env::var("ACCESS_AUD")) {
         (Ok(issuer), Ok(audience)) => Access::new(&issuer, &audience)?,
-        (Err(_), Err(_)) => return Ok(None),
+        (Err(_), Err(_)) if share_origin.is_none() => return Ok(None),
+        (Err(_), Err(_)) => {
+            anyhow::bail!("PUBLIC_SHARE_ORIGIN requires the Access-protected reader")
+        }
         _ => anyhow::bail!("set both ACCESS_ISSUER and ACCESS_AUD, or neither"),
     };
     Ok(Some(Reader {
         access,
+        share_origin,
         assets: env::var("ASSETS_DIR")
             .unwrap_or_else(|_| "web/dist".into())
             .into(),

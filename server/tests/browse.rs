@@ -22,10 +22,15 @@ use ring::{
     signature::{RSA_PKCS1_SHA256, RsaKeyPair},
 };
 use serde_json::{Value, json};
-use spool_server::{Access, Reader, admin, connect, connect_read, connect_search, migrate, router};
+use spool_server::{
+    Access, Reader, ShareOrigin, admin, connect, connect_read, connect_search, migrate, router,
+};
 use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use tokio::{io::AsyncWriteExt, net::TcpStream, task::JoinHandle, time};
 use uuid::Uuid;
+
+#[path = "browse/shares.rs"]
+mod shares;
 
 const A: Uuid = Uuid::from_u128(1);
 const B: Uuid = Uuid::from_u128(2);
@@ -174,6 +179,7 @@ fn app(
         Some(Reader {
             access,
             assets: assets.0.clone(),
+            share_origin: None,
         }),
     )
     .unwrap()
@@ -258,6 +264,7 @@ async fn access_assertions_and_origin_guards() {
         Some(Reader {
             access: team.access(),
             assets: assets.0.join("missing"),
+            share_origin: None,
         }),
     )
     .unwrap_err();
@@ -287,6 +294,7 @@ async fn access_assertions_and_origin_guards() {
         "/favicon.ico",
         "/assets/missing.js",
         "/assets/%2e%2e%2fprivate.txt",
+        "/api/artifacts/art_abcdefghijkm/share",
     ] {
         let response = client.get(format!("{url}{path}")).send().await.unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
@@ -546,7 +554,20 @@ async fn postgres_browse_contract() {
         read_only_connections(&read).await;
         let assets = Assets::new();
         let team = Team::start().await;
-        let (url, task) = serve(app(&pool, &read, &search, team.access(), &assets)).await;
+        let (url, task) = serve(
+            router(
+                pool.clone(),
+                read.clone(),
+                search.clone(),
+                Some(Reader {
+                    access: team.access(),
+                    assets: assets.0.clone(),
+                    share_origin: Some(ShareOrigin::new(shares::ORIGIN).unwrap()),
+                }),
+            )
+            .unwrap(),
+        )
+        .await;
         let client = team.client();
         assert_eq!(
             get(&client, &format!("{url}/api/sessions")).await["sessions"],
@@ -558,6 +579,7 @@ async fn postgres_browse_contract() {
         limits(&client, &url, &pool).await;
         device_login(&client, &url, &pool).await;
         artifacts(&client, &url, &pool).await;
+        shares::contract(&client, &url, &pool).await;
         search_isolation(&client, &url, &pool, &search).await;
         read.close().await;
         error(

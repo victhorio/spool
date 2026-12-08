@@ -9,12 +9,14 @@ Reasoning, tools, system context and compaction summaries are collapsible.
 Archived HTML is inert, remote images aren't loaded, and Markdown is sanitized.
 The reader also lists [artifacts](artifacts.md), approves [device
 logins](ingestion.md#device-login), and [messages](messages.md) sessions whose
-machine is online. Those last two are its only writes.
+machine is online. The owner can also manage [public artifact links](artifacts.md#public-links).
 
 ## Access
 
-Cloudflare Access protects every route except `/v1/*`; see
-[deployment](deployment.md). Railway's origin can be reached without passing
+On the reader hostname, Cloudflare Access protects the archive; `/v1/*` uses
+machine authentication and `/healthz` is public at the origin. The optional
+public share hostname serves only raw links. See [deployment](deployment.md).
+Railway's origin can be reached without passing
 through Cloudflare, so the server verifies the Access assertion itself on every
 reader request, against the team's signing keys, issuer and the application's
 AUD tag. `serve` enables the reader only when both `ACCESS_ISSUER` and

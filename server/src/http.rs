@@ -18,7 +18,11 @@ use tower_http::services::{ServeDir, ServeFile};
 
 use crate::{
     access::{self, Access},
-    artifacts, auth, browse, delivery, device,
+    artifacts::{
+        self,
+        shares::{self, ShareOrigin},
+    },
+    auth, browse, delivery, device,
     error::ApiError,
     retrieval, sync,
 };
@@ -27,6 +31,7 @@ use crate::{
 pub struct Reader {
     pub access: Access,
     pub assets: PathBuf,
+    pub share_origin: Option<ShareOrigin>,
 }
 
 /// Machines use `/v1/*`, with source tokens except to log in. Without a
@@ -60,7 +65,12 @@ pub fn router(
         .route("/v1", any(not_found))
         .route("/v1/{*rest}", any(not_found))
         .method_not_allowed_fallback(method_not_allowed);
-    let Some(Reader { access, assets }) = reader else {
+    let Some(Reader {
+        access,
+        assets,
+        share_origin,
+    }) = reader
+    else {
         return Ok(app.fallback(not_found));
     };
     let index = assets.join("index.html");
@@ -74,12 +84,12 @@ pub fn router(
         bail!("web assets invalid: {} must be a file", index.display());
     }
     // Archive reads use the read-only pool; device approval and sending messages write.
-    let reader = Router::new()
+    let mut reader = Router::new()
         .merge(browse::reader_routes())
-        .merge(artifacts::reader_routes())
+        .merge(artifacts::reader_routes(share_origin.is_some()))
         .route_layer(middleware::from_fn(observe_archive_read))
-        .with_state(read)
-        .merge(device::reader_routes().with_state(pool))
+        .with_state(read.clone())
+        .merge(device::reader_routes().with_state(pool.clone()))
         .merge(delivery::reader_routes().with_state(mailbox))
         .route_service("/", ServeFile::new(index.clone()))
         .route_service("/sessions/{*reference}", ServeFile::new(index.clone()))
@@ -89,11 +99,19 @@ pub fn router(
         .route_service("/index.html", ServeFile::new(index))
         .nest_service("/assets", ServeDir::new(assets.join("assets")))
         .route_service("/favicon.ico", ServeFile::new(assets.join("favicon.ico")))
-        .fallback(not_found)
+        .fallback(not_found);
+    if let Some(origin) = &share_origin {
+        reader = reader.merge(shares::owner_routes(read.clone(), pool, origin.clone()));
+    }
+    let reader = reader
         .method_not_allowed_fallback(method_not_allowed)
         .layer(middleware::from_fn_with_state(access, access::require))
         .layer(middleware::from_fn(privacy));
-    Ok(app.fallback_service(reader))
+    let private = app.fallback_service(reader);
+    Ok(match share_origin {
+        Some(origin) => shares::on_public_host(private, read, origin),
+        None => private,
+    })
 }
 
 async fn not_found() -> ApiError {

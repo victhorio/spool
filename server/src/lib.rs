@@ -23,6 +23,7 @@ use sqlx::{
 };
 
 pub use access::Access;
+pub use artifacts::shares::ShareOrigin;
 pub use http::{Reader, monitor_archive_reads, router};
 
 use error::ApiError;

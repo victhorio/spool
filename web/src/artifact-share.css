@@ -1,0 +1,201 @@
+.artifact-share-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: -3px 0 7px;
+}
+.artifact-share-heading .conversation-project {
+  margin: 0;
+}
+.share-control,
+.share-primary,
+.share-revoke {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 11px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--paper);
+  font-size: 13px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.share-control:hover {
+  background: var(--hover);
+}
+.share-control svg,
+.share-close svg,
+.share-access svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+.share-dialog {
+  width: min(452px, calc(100% - 32px));
+  max-height: calc(100dvh - 32px);
+  padding: 0;
+  color: var(--ink);
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: 0 16px 48px #1e1d1a27, 0 3px 10px #1e1d1a13;
+}
+.share-dialog::backdrop {
+  background: #24211c38;
+}
+.share-dialog-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 20px 20px 0;
+}
+.share-dialog-heading h2 {
+  margin: 0 0 4px;
+  font-size: 19px;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+}
+.share-dialog-heading p,
+.share-dialog-body p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.share-dialog-heading .share-close {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  margin: -4px -5px 0 0;
+}
+.share-dialog-body {
+  display: grid;
+  gap: 10px;
+  padding: 16px 20px 12px;
+}
+.share-access {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--block);
+  font-size: 13px;
+}
+.share-access strong {
+  font-weight: 650;
+}
+.share-access-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 7px;
+  background: var(--hover);
+  color: var(--muted);
+}
+.share-access-icon.public {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.share-link {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+}
+.share-link:hover {
+  background: var(--block);
+}
+.share-url {
+  flex: 1;
+  min-width: 0;
+  padding-inline: 9px;
+  overflow: hidden;
+  font: 12px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.share-copy-action {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 78px;
+  align-self: stretch;
+  border-inline-start: 1px solid var(--line);
+  border-radius: 0 5px 5px 0;
+  color: var(--accent);
+  background: var(--accent-soft);
+  font-size: 12px;
+  font-weight: 600;
+}
+.share-copy-action svg,
+.share-open svg {
+  width: 14px;
+  height: 14px;
+}
+.share-copy-status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.share-dialog-body .share-error {
+  color: var(--error);
+}
+.share-dialog-footer {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+  padding: 0 20px 16px;
+}
+.share-primary {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--paper);
+}
+.share-primary.destructive {
+  background: var(--error);
+}
+.share-primary:hover {
+  filter: brightness(0.92);
+}
+.share-primary[aria-disabled="true"] {
+  opacity: 0.65;
+  cursor: wait;
+}
+.share-revoke {
+  margin-right: auto;
+  border-color: transparent;
+  color: var(--error);
+  padding: 0 5px;
+}
+.share-revoke:hover {
+  background: var(--block);
+}
+.share-open {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 13px;
+  text-decoration: none;
+}
+.share-open:hover {
+  text-decoration: underline;
+}

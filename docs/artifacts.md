@@ -4,7 +4,7 @@ An artifact is a document an agent publishes to Spool for a person to read: a
 plan, report, chart or image. The agent gets back a stable link, such as
 `https://spool.example.com/artifacts/art_k3x9m2p7q4wd`, that opens it in the
 reader. Agents write and revise artifacts through the plugin's `spool_*_artifact`
-tools; people only read them. The bundled `publishing-artifacts` skill tells
+tools. The bundled `publishing-artifacts` skill tells
 agents when to publish. Artifacts are separate from archived sessions, with
 their own list and search.
 
@@ -30,3 +30,16 @@ permissions, and any source token can then read it.
 
 `spool-server artifact purge <id>` deletes an artifact; purging a session also
 deletes the artifacts it created.
+
+## Public links
+
+When the [public hostname](deployment.md#public-artifact-links) is configured,
+the owner can use **Share** on an artifact to create, copy, or revoke one public
+link. Anyone with that URL can open the latest raw content without signing in.
+Creating a link twice returns the same UUID; revoking it or purging the artifact
+invalidates it. Creating another link after revocation uses a new UUID.
+
+The URL gives access only to the selected artifact. Private artifact links and
+embeds still require access; use self-contained HTML or public assets for
+reports that must render in full for guests. Shared HTML can run scripts in an
+isolated browser origin. Shared Markdown opens as raw text, like **Open raw**.

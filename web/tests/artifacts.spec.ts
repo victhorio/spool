@@ -76,3 +76,53 @@ test("HTML artifacts can load image artifacts and remote resources", async ({ pa
   await page.goto(`/artifacts/${probe}/content`)
   await expect(page.locator("#result")).toHaveText("true true true")
 })
+
+test("share a raw artifact from the reader, copy its URL and revoke guest access", async ({ page, request, browser }) => {
+  const privateImage = await publish(request, "Private image", "image/png", png)
+  const id = await publish(request, "Shared report", "text/html", `<!doctype html>
+    <h1>Shared report</h1>
+    <p id="result">Waiting</p>
+    <img src="/artifacts/${privateImage}/content" alt="Private image">
+    <script>
+      try { localStorage.setItem("probe", "yes"); }
+      catch { document.querySelector("#result").textContent = "Running in an isolated origin"; }
+    </script>`)
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"])
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto(`/artifacts/${id}`)
+  const share = page.getByRole("button", { name: "Share", exact: true })
+  const dialog = page.getByRole("dialog")
+  await share.click()
+  await expect(dialog.getByText("Private", { exact: true })).toBeVisible()
+  await dialog.getByRole("button", { name: "Create public link" }).click()
+  const copy = dialog.getByRole("button", { name: "Copy link" })
+  await copy.locator(".share-url").click()
+  await expect(copy.getByText("Copied", { exact: true })).toBeVisible()
+  const url = await page.evaluate(() => navigator.clipboard.readText())
+  expect(url).toMatch(/^http:\/\/localhost:\d+\/a\/[a-f0-9-]{36}$/)
+  await expect(dialog.getByRole("link", { name: "Open link" })).toHaveAttribute("href", url)
+  await dialog.screenshot({ path: path.join(screenshots, "spool-artifact-share.png") })
+
+  const guest = await browser.newContext({ extraHTTPHeaders: {} })
+  try {
+    const raw = await guest.newPage()
+    const response = await raw.goto(url)
+    expect(response?.status()).toBe(200)
+    expect(response?.headers()["cache-control"]).toBe("no-store")
+    await expect(raw.getByRole("heading", { name: "Shared report" })).toBeVisible()
+    await expect(raw.locator("#result")).toHaveText("Running in an isolated origin")
+    expect(await raw.getByRole("img", { name: "Private image" }).evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(0)
+
+    await page.reload()
+    await share.click()
+    await expect(dialog.getByRole("link", { name: "Open link" })).toHaveAttribute("href", url)
+    await dialog.getByRole("button", { name: "Revoke link" }).click()
+    await dialog.getByRole("button", { name: "Keep link" }).click()
+    await dialog.getByRole("button", { name: "Revoke link" }).click()
+    await dialog.getByRole("button", { name: "Revoke link" }).click()
+    await expect(dialog.getByText("Private", { exact: true })).toBeVisible()
+    expect((await raw.reload())?.status()).toBe(404)
+  } finally {
+    await guest.close()
+  }
+})

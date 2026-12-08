@@ -17,11 +17,11 @@ OpenCode's public exports, not its private SQLite schema, define what Spool
 archives. SDK dependencies are pinned for reproducible builds, not to restrict
 the host's OpenCode version.
 
-One public service hosts everything: `/v1/*` is for machines with source tokens,
-`/healthz` needs no credentials, and every other route is the reader behind
-Cloudflare Access, which the server verifies itself. The backend must not depend
-on a user's computer staying online. Railway is the initial host, not a reason
-to build a provider abstraction: keep the service ordinary Rust and Postgres.
+One service hosts the machine API (`/v1/*`), the unauthenticated `/healthz`,
+and the reader behind Cloudflare Access, which the server verifies itself.
+The optional public share hostname serves only raw artifacts by share UUID.
+The backend must not depend on a user's computer staying online. Railway is
+the initial host; keep the service ordinary Rust and Postgres.
 
 Pushing to `main` deploys production. Each machine keeps running the plugin
 commit it installed until `bun run install-plugin` runs there again, so server

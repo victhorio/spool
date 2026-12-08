@@ -1,5 +1,7 @@
 //! Artifacts: documents agents publish for people to read. See docs/artifacts.md.
 
+pub(crate) mod shares;
+
 use std::{sync::Arc, time::Duration};
 
 use axum::{
@@ -65,10 +67,13 @@ pub(crate) fn machine_routes(write: PgPool, read: PgPool) -> Router {
 }
 
 /// Reader routes, behind Cloudflare Access; `read` should be the read-only pool.
-pub(crate) fn reader_routes() -> Router<PgPool> {
+pub(crate) fn reader_routes(sharing: bool) -> Router<PgPool> {
     Router::new()
         .route("/api/artifacts", get(reader_list))
-        .route("/api/artifacts/{id}", get(reader_show))
+        .route(
+            "/api/artifacts/{id}",
+            get(reader_show).layer(Extension(sharing)),
+        )
         .route("/artifacts/{id}/content", get(content))
 }
 
@@ -697,6 +702,7 @@ async fn reader_list(
 async fn reader_show(
     State(pool): State<PgPool>,
     Path(id): Path<String>,
+    Extension(sharing): Extension<bool>,
 ) -> Result<Json<Value>, ApiError> {
     let id = artifact_id(id)?;
     let mut connection = pool
@@ -704,7 +710,7 @@ async fn reader_show(
         .await
         .map_err(ApiError::database("artifact.show"))?;
     Ok(Json(
-        json!({"artifact": row(&mut connection, &id).await?.json()}),
+        json!({"artifact": row(&mut connection, &id).await?.json(), "sharing": sharing}),
     ))
 }
 
@@ -726,36 +732,37 @@ async fn content(State(pool): State<PgPool>, Path(id): Path<String>) -> Result<R
     .await
     .map_err(ApiError::database("artifact.content"))?
     .ok_or_else(ApiError::not_found)?;
-    let content_type = match body.media_type.as_str() {
-        "text/html" => "text/html; charset=utf-8",
-        "image/svg+xml" => "image/svg+xml; charset=utf-8",
-        // Markdown is rendered by the reader; raw, it is shown as text.
-        "text/markdown" | "text/plain" => "text/plain; charset=utf-8",
-        "image/png" => "image/png",
-        "image/jpeg" => "image/jpeg",
-        "image/gif" => "image/gif",
-        _ => "image/webp",
-    };
-    let bytes: Vec<u8> = match (body.text_content, body.binary_content) {
-        (Some(text), _) => text.into_bytes(),
-        (None, Some(bytes)) => bytes,
-        (None, None) => return Err(ApiError::not_found()),
-    };
-    Ok((
-        [
-            (header::CONTENT_TYPE, HeaderValue::from_static(content_type)),
-            (
-                header::CONTENT_SECURITY_POLICY,
-                HeaderValue::from_static(CONTENT_POLICY),
-            ),
-            (
-                header::X_FRAME_OPTIONS,
-                HeaderValue::from_static("SAMEORIGIN"),
-            ),
-        ],
-        bytes,
-    )
-        .into_response())
+    let mut response = body.response()?;
+    response.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CONTENT_POLICY),
+    );
+    response.headers_mut().insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("SAMEORIGIN"),
+    );
+    Ok(response)
+}
+
+impl Body {
+    fn response(self) -> Result<Response, ApiError> {
+        let content_type = match self.media_type.as_str() {
+            "text/html" => "text/html; charset=utf-8",
+            "image/svg+xml" => "image/svg+xml; charset=utf-8",
+            // Markdown is rendered by the reader; raw, it is shown as text.
+            "text/markdown" | "text/plain" => "text/plain; charset=utf-8",
+            "image/png" => "image/png",
+            "image/jpeg" => "image/jpeg",
+            "image/gif" => "image/gif",
+            _ => "image/webp",
+        };
+        let bytes = match (self.text_content, self.binary_content) {
+            (Some(text), _) => text.into_bytes(),
+            (None, Some(bytes)) => bytes,
+            (None, None) => return Err(ApiError::not_found()),
+        };
+        Ok(([(header::CONTENT_TYPE, content_type)], bytes).into_response())
+    }
 }
 
 #[cfg(test)]

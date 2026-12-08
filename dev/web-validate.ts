@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises"
 import path from "node:path"
 import { startAccess } from "./access"
 import { command, waitFor } from "./command"
+import { startShareRelay } from "./share-relay"
 import { LocalStack, type Source } from "./stack"
 import { envelope, fixtures } from "../web/tests/fixtures"
 
@@ -12,6 +13,7 @@ await mkdir(local, { recursive: true })
 const root = await mkdtemp(path.join(local, "web-validate-"))
 const stack = new LocalStack(root)
 const releaseSignals = stack.handleSignals()
+const shareRelay = startShareRelay()
 let browser: Bun.Subprocess | undefined
 let access: Awaited<ReturnType<typeof startAccess>> | undefined
 let tests: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined
@@ -55,6 +57,7 @@ try {
       BIND_ADDR: "127.0.0.1",
       PORT: "0",
       ASSETS_DIR: path.join(repository, "web/dist"),
+      PUBLIC_SHARE_ORIGIN: shareRelay.origin,
     },
     stdout: "ignore",
     stderr: Bun.file(log),
@@ -71,6 +74,7 @@ try {
     30_000,
     stack.signal,
   )
+  shareRelay.forwardTo(url)
   const unauthenticated = await fetch(`${url}/api/sessions`, { signal: stack.signal })
   assert.equal(unauthenticated.status, 403, "the reader must require an Access assertion")
   console.log(`Testing the built frontend against real Rust HTTP, synthetic Access and isolated PostgreSQL: ${url}`)
@@ -110,6 +114,7 @@ try {
     await browser.exited
   }
   await access?.stop()
+  await shareRelay.stop()
   try {
     await stack.down(true)
   } finally {

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react"
 import { ArchiveError, read, readText, sessionHref, type Artifact, type ArtifactPage } from "./api"
+import { ArtifactShare } from "./ArtifactShare"
 import { Markdown } from "./messages"
 import { ArchiveIcon, Layout, SpoolMark, plainClick, usePagedList, useSidebar } from "./shell"
 
@@ -95,7 +96,7 @@ export function Artifacts() {
         </span>
       }
       title={selected ? selected.title : selection ? "Artifact" : undefined}
-      topbar={<span className="read-only">Read only</span>}
+      topbar={!selection && <span className="read-only">Read only</span>}
     >
       {selection ? (
         <ArtifactView key={selection} id={selection} />
@@ -110,8 +111,10 @@ export function Artifacts() {
   )
 }
 
+type ArtifactDetail = { artifact: Artifact; sharing: boolean }
+
 function ArtifactView({ id }: { id: string }) {
-  const [artifact, setArtifact] = useState<Artifact>()
+  const [detail, setDetail] = useState<ArtifactDetail>()
   const [text, setText] = useState<string>()
   const [error, setError] = useState("")
   const [attempt, setAttempt] = useState(0)
@@ -119,16 +122,17 @@ function ArtifactView({ id }: { id: string }) {
 
   useEffect(() => {
     const controller = new AbortController()
-    setArtifact(undefined)
+    setDetail(undefined)
     setText(undefined)
     setError("")
     void (async () => {
-      const { artifact } = await read<{ artifact: Artifact }>(`/api/artifacts/${id}`, controller.signal)
+      const detail = await read<ArtifactDetail>(`/api/artifacts/${id}`, controller.signal)
+      const { artifact } = detail
       if ((artifact.type === "text/markdown" || artifact.type === "text/plain") && artifact.size <= renderLimit) {
         const body = await readText(content, controller.signal)
         if (!controller.signal.aborted) setText(body)
       }
-      if (!controller.signal.aborted) setArtifact(artifact)
+      if (!controller.signal.aborted) setDetail(detail)
     })().catch((error: unknown) => {
       if (!controller.signal.aborted)
         setError(
@@ -152,7 +156,7 @@ function ArtifactView({ id }: { id: string }) {
       </div>
     )
   }
-  if (!artifact) {
+  if (!detail) {
     return (
       <div className="conversation">
         <p className="loading-note" role="status">
@@ -161,12 +165,19 @@ function ArtifactView({ id }: { id: string }) {
       </div>
     )
   }
+  const { artifact, sharing } = detail
   const html = artifact.type === "text/html"
+  const mediaType = <p className="conversation-project">{kind(artifact)}</p>
   return (
     <div className={`conversation-scroll ${html ? "artifact-page-scroll" : ""}`}>
       <article className={`conversation artifact ${html ? "artifact-wide" : ""}`} aria-label="Artifact">
         <div className="conversation-heading">
-          <p className="conversation-project">{kind(artifact)}</p>
+          {sharing ? (
+            <div className="artifact-share-heading">
+              {mediaType}
+              <ArtifactShare artifact={artifact} />
+            </div>
+          ) : mediaType}
           <h1>{artifact.title}</h1>
           <div className="conversation-meta">
             <span>{artifact.source_label}</span>
