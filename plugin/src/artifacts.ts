@@ -124,8 +124,8 @@ async function body(input: Input): Promise<{ bytes: Uint8Array<ArrayBuffer> | st
 }
 
 function present(archive: Archive, artifact: Input): Input {
-  const { id, title, type, revision, size, source, session, created_at, updated_at } = artifact
-  return { id, title, type, revision, size, source, session, created_at, updated_at, url: `${archive.url}/artifacts/${id}`, content_url: `${archive.url}/artifacts/${id}/content` }
+  const { id, title, type, revision, has_public_link, size, source, session, created_at, updated_at } = artifact
+  return { id, title, type, revision, has_public_link, size, source, session, created_at, updated_at, url: `${archive.url}/artifacts/${id}`, content_url: `${archive.url}/artifacts/${id}/content` }
 }
 
 async function call(archive: Archive, route: string, init: RequestInit, timeout: number, signal?: AbortSignal): Promise<Input> {

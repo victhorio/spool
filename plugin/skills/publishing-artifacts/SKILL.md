@@ -1,12 +1,12 @@
 ---
 name: publishing-artifacts
-description: Use when the user asks for an artifact or to revise one, or when a result is a document they will come back to or share, such as a report, analysis or design to review.
+description: Use to create or revise a Spool artifact, or for a finished document the user will revisit or share when they haven't chosen another destination or format.
 ---
 
 # Publishing artifacts
 
-Publish without being asked only for a finished document the user will come back to or share, such as a report, an analysis, or a substantial design or proposal to review. Status, progress, validation results and short plans belong in chat, the PR or the commit, which already keep them. Afterwards, give the user the link with a one-line summary rather than repeating the content in chat.
+Keep progress, routine validation and short plans in the conversation. For finished documents, give the user the artifact link and a brief summary.
 
-Put one deliverable in one artifact. Markdown suits most documents; use HTML only when the content needs interaction or layout Markdown can't give. An image can't be inlined, so publish one as its own artifact only when it's worth seeing, and embed it with its `content_url`.
+Markdown suits most documents. Use HTML when layout or interaction matters. Publish images separately and embed them with their `content_url`.
 
-To revise a document, update the same artifact so its link stays the same, preferring `spool_edit_artifact` for small changes. Revise it when its content changes, not to record the work's progress.
+Revise an existing artifact in place to preserve its link. If `has_public_link` is true, anyone with that link can see the latest revision. Keep changes appropriate for that audience.

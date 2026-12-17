@@ -56,6 +56,8 @@ JSON
 from the configured URL. For an `ambiguous_session` error, choose the right
 reference from `error.candidates`. To continue any retrieval page, call the
 same command with only `{"cursor":"…"}` using the returned `next_cursor`.
+To jump to a match inside a long message, pass its `read_cursor` as the
+only `cursor` argument to `read`.
 See [Agent retrieval](retrieval.md) for matching and pagination rules.
 
 ## Send one message

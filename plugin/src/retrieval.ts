@@ -6,21 +6,25 @@ type Route = "find" | "search" | "read"
 const maximumBytes = 24 * 1024
 const string = { type: "string", minLength: 1 }
 const session = { ...string, maxLength: 2048, description: "Session reference or Spool link, such as `ses_…`, `work-m5/ses_…` or `https://…/sessions/ses_…#12`. A link's `#12` is message 12." }
-const revision = { ...string, maxLength: 19, pattern: "^[0-9]+$" }
-const query = { ...string, maxLength: 512, description: "Case-insensitive words, all of which must occur in one title or message; at most 16." }
-const boolean = { type: "boolean" }
+const revision = { ...string, maxLength: 19, pattern: "^[0-9]+$", description: "Revision from a previous result. Returns `session_changed` if the session has changed." }
+const query = { ...string, maxLength: 512, description: "Up to 16 case-insensitive literal terms, all in one message." }
+const include_tools = { type: "boolean", description: "Search tool calls and output in addition to user and assistant text." }
 const integer = (maximum?: number, defaultValue?: number) => ({ type: "integer", minimum: 1, ...(maximum ? { maximum } : {}), ...(defaultValue ? { default: defaultValue } : {}) })
 const definitions = {
   find: {
     name: "find_sessions",
-    description: "Find archived sessions across all machines and repositories. Returns each session's reference, link, title, `status` (`running`, `idle` or `offline`, for its machine) and a matching snippet.",
-    properties: { query, repository: { ...string, description: "Limit to one repository, as a normalized host/path such as `github.com/owner/repo`." }, include_tools: boolean, limit: integer(50, 10) },
+    description: "Find archived sessions across machines. Returns references, links, titles, status (`running`, `idle` or `offline`) and matching excerpts when available. `coverage` counts sessions across the whole archive.",
+    properties: {
+      query: { ...query, description: "Up to 16 case-insensitive literal terms, all in one title, session ID or message." },
+      repository: { ...string, description: "Normalized host/path such as `github.com/owner/repo`. Excludes sessions with unknown repository." },
+      include_tools, limit: integer(50, 10),
+    },
     required: [],
   },
   search: {
     name: "search_messages",
-    description: "Find messages in one session that match `query`. Returns message indexes, links and excerpts. Searches user and assistant text; `include_tools` adds tool calls and output. Reasoning and attachments are never searched.",
-    properties: { session, query, revision, include_tools: boolean, limit: integer(100, 20) },
+    description: "Find messages in one session that match `query`. Returns message indexes, links and excerpts. Reasoning and attachments are never searched.",
+    properties: { session, query, revision, include_tools, limit: integer(100, 20) },
     required: ["session", "query"],
   },
   read: {
@@ -106,7 +110,12 @@ export function retrievalTools(archive: Archive): Tool[] {
     input: {
       type: "object",
       additionalProperties: false,
-      properties: { ...definitions[route].properties, cursor: { ...string, maxLength: 8192, description: "`next_cursor` from a previous result, given without other arguments." } },
+      properties: {
+        ...definitions[route].properties,
+        cursor: { ...string, maxLength: 8192, description: route === "read"
+          ? "A match's `read_cursor` to jump to the evidence, or `next_cursor` to continue reading. Supply it alone."
+          : "`next_cursor` from a previous result, given without other arguments." },
+      },
     },
     run: (input, context) => requestReader(archive, route, input, { signal: context.signal }),
   }))

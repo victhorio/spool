@@ -23,7 +23,9 @@ next poll after prompting the session. A message OpenCode rejects, such as for a
 deleted session, is dropped and logged without holding up the others. Messages
 not collected within ten minutes are dropped, so a machine that comes back
 later doesn't act on stale instructions. Sending confirms only that Spool
-accepted the message.
+accepted the message. If the plugin or CLI returns `send_outcome_unknown`,
+Spool may already have accepted the request. Check the target session before
+retrying to avoid sending the same prompt twice.
 
 A message from another agent starts with a `<spool>` line naming the sending
 session and machine; the owner's text is prompted unchanged.

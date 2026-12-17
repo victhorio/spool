@@ -36,6 +36,8 @@ deletes the artifacts it created.
 When the [public hostname](deployment.md#public-artifact-links) is configured,
 the owner can use **Share** on an artifact to create, copy, or revoke one public
 link. Anyone with that URL can open the latest raw content without signing in.
+Artifact metadata reports `has_public_link` without exposing the link itself.
+This flag covers direct links only. An image can also appear in shared HTML.
 Creating a link twice returns the same UUID; revoking it or purging the artifact
 invalidates it. Creating another link after revocation uses a new UUID.
 

@@ -74,7 +74,7 @@ test("edits, renames, find and read use their routes; errors keep their details"
     Response.json({ error: { code: "edit_not_found", edit: 1 } }, { status: 422 }),
     Response.json({ error: { code: "revision_conflict", current_revision: "4" } }, { status: 409 }),
     Response.json({ artifacts: [artifact], next_cursor: "next" }),
-    Response.json({ artifact, text: "# Plan", offset: 0, next_offset: null }),
+    Response.json({ artifact: { ...artifact, has_public_link: true }, text: "# Plan", offset: 0, next_offset: null }),
     Response.json({ error: { code: "internal_detail" } }, { status: 500 }),
     Response.json({ error: { code: "busy" } }, { status: 503 }),
   ]
@@ -93,6 +93,7 @@ test("edits, renames, find and read use their routes; errors keep their details"
     expect(found.artifacts[0].source_id).toBeUndefined()
     expect(seen[2]!.search).toBe("?query=plan&limit=5")
     const read = JSON.parse(await runArtifact(archive, "read", { id: artifact.id, offset: 0 }))
+    expect(read.artifact.has_public_link).toBe(true)
     expect(read).toMatchObject({ text: "# Plan", offset: 0, next_offset: null })
     expect(seen[3]!.search).toBe("?offset=0")
     expect(JSON.parse(await runArtifact(archive, "read", { id: artifact.id }))).toEqual({ error: { code: "archive_unavailable" } })

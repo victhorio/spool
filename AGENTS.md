@@ -31,9 +31,10 @@ changes that plugins depend on must deploy first.
 Efficiency is part of the project's appeal: avoid unnecessary work, copies and
 allocations, and use measured workloads to guide more involved optimizations.
 
-Use synthetic sessions for fixtures. Never commit real conversations or
-credentials or use installed agent state for tests. Validation must not call live
-models.
+Use synthetic sessions and an isolated Spool archive for tests. Keep personal
+agent state out of the sandbox. Never commit real conversations or credentials.
+Use live models to evaluate agent behavior and scripted models for repeatable
+integration checks.
 
 ## Docs
 
@@ -44,13 +45,15 @@ models.
 - [Browser](docs/browser.md): the reader and its access boundary.
 - [Artifacts](docs/artifacts.md): documents agents publish for people to read.
 - [Messages](docs/messages.md): messaging sessions on online machines.
+- [CLI](docs/cli.md): searching, reading and messaging without OpenCode.
 - [Development](docs/development.md): the isolated local stack and validation.
 - [Deployment](docs/deployment.md): production on Railway and Cloudflare.
 - [Client setup](docs/client-setup.md): installing the plugin on a machine.
 
 ## Checks
 
-Run from the repository root:
+Run the checks relevant to the change from the repository root. See
+[Development](docs/development.md#validation) for what each suite exercises.
 
 ```sh
 cargo fmt --all -- --check

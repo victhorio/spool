@@ -112,6 +112,7 @@ struct Row {
     source_label: String,
     session_id: Option<String>,
     session_shared: bool,
+    has_public_link: bool,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -120,7 +121,7 @@ const COLUMNS: &str = concat!(
     "SELECT a.id, a.title, a.media_type, a.revision, a.size, a.source_id, \
      s.alias AS source_alias, s.label AS source_label, a.session_id, ",
     reference::shared!("a"),
-    " AS session_shared, a.created_at, a.updated_at"
+    " AS session_shared, a.share_token IS NOT NULL AS has_public_link, a.created_at, a.updated_at"
 );
 const FROM: &str = " FROM artifacts a JOIN sources s ON s.id = a.source_id";
 
@@ -135,6 +136,7 @@ impl Row {
             "title": self.title,
             "type": self.media_type,
             "revision": self.revision.to_string(),
+            "has_public_link": self.has_public_link,
             "size": self.size,
             "source": source,
             "source_id": self.source_id,

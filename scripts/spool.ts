@@ -25,9 +25,7 @@ async function run(): Promise<string> {
   if (command !== "send") return requestReader(archive, command, input, { timeoutMs: 15_000 })
   if (!input || typeof input !== "object" || Array.isArray(input)) return toolError("malformed_request")
   const { from, ...message } = input as Record<string, unknown>
-  const result = await requestMessage(archive, message, from)
-  if (JSON.parse(result).error?.code === "archive_unavailable") return toolError("send_outcome_unknown")
-  return result
+  return requestMessage(archive, message, from)
 }
 
 if (process.argv.length === 3 && process.argv[2] === "--help") {

@@ -37,6 +37,7 @@ pub(super) async fn contract(owner: &Client, url: &str, pool: &PgPool) {
         .unwrap();
     assert_eq!(created.status(), StatusCode::CREATED);
     let artifact = created.json::<Value>().await.unwrap()["artifact"].clone();
+    assert_eq!(artifact["has_public_link"], false);
     let id = artifact["id"].as_str().unwrap();
     let endpoint = format!("{url}/api/artifacts/{id}/share");
     let detail = format!("{url}/api/artifacts/{id}");
@@ -84,7 +85,9 @@ pub(super) async fn contract(owner: &Client, url: &str, pool: &PgPool) {
         .json::<Value>()
         .await
         .unwrap();
-    assert_eq!(shown, json!({"artifact":artifact,"sharing":true}));
+    let mut expected = json!({"artifact":artifact,"sharing":true});
+    expected["artifact"]["has_public_link"] = json!(true);
+    assert_eq!(shown, expected);
 
     let path = format!("{url}/a/{token}");
     let serve_public = |path: String| guest.get(path).header("host", HOST);
