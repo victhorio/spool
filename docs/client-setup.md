@@ -40,6 +40,30 @@ loaded Locations share one collector, which rejects a differing configuration
 until every Location has reloaded, so coordinate a restart rather than
 interrupting active sessions.
 
+## Optional Antigravity CLI sync
+
+This uploads **existing and future local CLI conversations**, including tool
+arguments and output, to the same archive. Anyone with a valid Spool token can
+read them. Deploy the server with `antigravity.v1` support first, then choose
+a separate permanent alias for this machine's Antigravity store:
+
+```sh
+bun run install-plugin --antigravity work-laptop-agy
+```
+
+Approve the device code once. The installer saves the new token in
+`~/.config/spool/antigravity.token` and sets `antigravity.sourceAlias` and
+`antigravity.tokenFile` in the plugin options. Later plugin upgrades keep
+this setting. `--dry-run` previews it without logging in.
+
+Run `agy` normally. While OpenCode has the plugin loaded on the same machine,
+it [scans saved logs](ingestion.md#antigravity-cli) every two minutes and
+catches up on startup. Find a conversation by its first prompt in the reader
+or by its UUID with `spool_find_sessions`. Antigravity sessions are read-only.
+
+`bun run install-plugin --no-antigravity` stops collection and keeps the
+token and archived sessions. Use the same alias to re-enable it.
+
 ## Verify
 
 This read-only probe checks network and token, sending the token from its file

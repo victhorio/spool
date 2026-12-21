@@ -10,6 +10,11 @@ export class SyncError extends Error {
   constructor(readonly code: string, readonly retryable = true, readonly revision?: string | null) { super(code) }
 }
 
+/** This failure affects the entire source, even if discovered during one capture. */
+export class SourceError extends SyncError {
+  constructor(code: string) { super(code, false) }
+}
+
 /** A loggable code for any failure, which never includes its message. */
 export function errorCode(error: unknown): string {
   if (error instanceof SyncError) return error.code

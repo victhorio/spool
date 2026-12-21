@@ -7,7 +7,7 @@ interface Result { status: number; body: { error?: { code?: string } } & Record<
 const messages: Record<string, (alias: string) => string> = {
   access_denied: () => "the login was denied in the browser",
   expired_token: () => "the code expired before it was approved; run the installer again",
-  source_alias_conflict: (alias) => `the source alias ${alias} is already taken; choose another with --source-alias`,
+  source_alias_conflict: (alias) => `the source alias ${alias} is already taken; choose another alias`,
   login_pending: (alias) => `another login for ${alias} is waiting for approval; finish or deny it first`,
   too_many_pending: () => "too many logins are waiting for approval; try again in a few minutes",
   malformed_request: (alias) => `the server rejected the request; check that ${alias} matches ^[a-z][a-z0-9-]{0,31}$`,

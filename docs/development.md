@@ -35,7 +35,8 @@ conflicts, lost acknowledgements, outages and purge, using a local fault proxy
 rather than mocks. It also runs the Rust tests against that database. Only its
 missed-event fixture writes OpenCode's private SQLite directly, to simulate an
 edit without events. Failed or interrupted runs keep logs under the printed
-`.local/` path.
+`.local/` path. Synthetic Antigravity logs exercise backfill, sparse updates,
+rejected truncations and rewrites, rewinds, search and read-only delivery.
 
 The Rust PostgreSQL tests run only when `SPOOL_TEST_DATABASE_URL` points at a
 disposable PostgreSQL superuser; each test creates and drops its own database.

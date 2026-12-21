@@ -2,16 +2,24 @@ import { readFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import path from "node:path"
 
-export interface Config {
+export interface SourceConfig {
   url: string
   token: string
   sourceID: string
   cachePrefix: string
+  repositoryRemote?: string
+  sourceAlias?: string
+}
+
+export interface Config extends SourceConfig {
   serviceFile?: string
   opencodeUrl?: string
   opencodePassword?: string
-  repositoryRemote?: string
-  sourceAlias?: string
+  antigravity?: SourceConfig
+}
+
+export function validUUID(value: unknown): value is string {
+  return typeof value === "string" && value.length === 36 && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(value)
 }
 
 export function validSourceAlias(value: unknown): value is string {
@@ -36,6 +44,25 @@ function url(value: unknown, name: string): string {
   return parsed.toString().replace(/\/$/, "")
 }
 
+export function antigravityOptions(value: unknown, primary: { sourceAlias?: unknown; tokenFile?: unknown }) {
+  if (!value || typeof value !== "object" || !("sourceAlias" in value) || !validSourceAlias(value.sourceAlias) ||
+      !("tokenFile" in value) || Object.keys(value).some(key => key !== "tokenFile" && key !== "sourceAlias")) {
+    throw new Error("Spool antigravity requires sourceAlias and tokenFile")
+  }
+  const tokenFile = filename(value.tokenFile, "antigravity.tokenFile")
+  if (value.sourceAlias === primary.sourceAlias || (primary.tokenFile && tokenFile === filename(primary.tokenFile, "tokenFile"))) {
+    throw new Error("Antigravity needs a separate source alias and token file")
+  }
+  return { sourceAlias: value.sourceAlias, tokenFile }
+}
+
+export async function configureAntigravity(primary: SourceConfig, value: unknown): Promise<SourceConfig> {
+  const options = antigravityOptions(value, primary)
+  const source = await configure({ ...options, url: primary.url, repositoryRemote: primary.repositoryRemote })
+  if (source.sourceID === primary.sourceID) throw new Error("Antigravity needs a separate Spool source")
+  return source
+}
+
 export async function configure(options: Record<string, unknown>): Promise<Config> {
   const allowed = new Set(["url", "tokenFile", "serviceFile", "opencodeUrl", "opencodePasswordFile", "repositoryRemote", "sourceAlias"])
   for (const key of Object.keys(options)) if (!allowed.has(key)) throw new Error(`Unknown Spool option: ${key}`)
@@ -49,11 +76,11 @@ export async function configure(options: Record<string, unknown>): Promise<Confi
   }
   const destination = url(options.url, "url")
   const token = (await readFile(filename(options.tokenFile, "tokenFile"), "utf8")).trim()
-  const match = /^spool_v1\.([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.([A-Za-z0-9_-]{43})$/.exec(token)
-  if (!match) throw new Error("Spool tokenFile does not contain a valid source token")
+  const match = /^spool_v1\.([0-9a-f-]+)\.[A-Za-z0-9_-]{43}$/.exec(token)
+  if (!validUUID(match?.[1])) throw new Error("Spool tokenFile does not contain a valid source token")
   if (options.serviceFile !== undefined && options.opencodeUrl !== undefined) throw new Error("Choose either serviceFile or opencodeUrl")
   if ((options.opencodeUrl === undefined) !== (options.opencodePasswordFile === undefined)) throw new Error("opencodeUrl and opencodePasswordFile must be supplied together")
-  const sourceID = match[1]!
+  const sourceID = match[1]
   return {
     url: destination,
     token,

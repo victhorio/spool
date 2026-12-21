@@ -40,8 +40,8 @@ deadline. Transcript and artifact reads use the ordinary archive read pool.
 
 ## Session references
 
-OpenCode's native session IDs are kept. A reference is the bare native ID, or,
-when another live source archives the same ID, one qualified by the source's
+Spool keeps OpenCode session IDs and Antigravity conversation UUIDs. When
+several live sources archive the same ID, qualify it with the source's
 alias or UUID, such as `work-m5/ses_…`. Results always use the shortest
 reference, and the reader's links use the same references. A bare ID that
 matches several sources returns `ambiguous_session` with qualified candidates,

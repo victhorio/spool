@@ -15,7 +15,8 @@
 
 Agent sessions pile up on whichever laptop they ran on, then vanish. Spool
 captures them from [OpenCode](https://opencode.ai) as they happen and keeps
-them on a server you run.
+them on a server you run. The same plugin can also
+[archive Antigravity CLI conversations](docs/client-setup.md#optional-antigravity-cli-sync).
 
 - **Archive.** Sessions from all your machines, grouped by repository, kept
   even after they're deleted locally.
@@ -24,7 +25,7 @@ them on a server you run.
 - **Read.** A quiet web reader, with links straight to a single message.
 - **Publish.** Agents hand you plans, reports and charts as artifacts with
   stable links, instead of walls of chat.
-- **Steer.** Message any session on an online machine, from the reader or
+- **Steer.** Message an OpenCode session on an online machine, from the reader or
   from another agent.
 
 ## How it fits together

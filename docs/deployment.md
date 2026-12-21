@@ -67,6 +67,23 @@ verify that the report and its embedded images load, `/api/sessions` and
 image links return 404 after revocation. The share hostname is distinct so
 scriptable artifact content never runs on the reader's origin.
 
+## Antigravity rollout and recovery (migration 9)
+
+Deploy the server before enabling collection on any machine. Keep a recovery
+build of the previous release with `server/migrations/0009_antigravity.sql`
+and the OpenCode-only status check in `server/src/delivery.rs` from this
+release. You can deploy those two changes first and retain that Railway
+deployment for rollback. Check `/healthz` and an existing OpenCode session
+before proceeding.
+
+Once migration 9 runs, the original binary fails SQLx's migration check at
+startup. To roll back ingestion, deploy the recovery build against the same
+database. Leave the migration history and archive intact. Check that OpenCode
+still captures updates and that existing Antigravity sessions open without a
+message composer. The recovery build rejects new `antigravity.v1` uploads.
+After restoring the updated server, run `/spool-repair` on each opted-in
+machine to catch up.
+
 ## Verify after deploying
 
 - In a browser, `https://spool.example.com` asks for GitHub login, then shows the

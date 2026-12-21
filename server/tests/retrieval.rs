@@ -488,7 +488,8 @@ async fn exercise(h: &Harness, a: &admin::Credential, b: &admin::Credential) {
         )
         .await;
     }
-    let forged = format!("{}A", &h.token[..h.token.len() - 1]);
+    let suffix = if h.token.ends_with('A') { 'E' } else { 'A' };
+    let forged = format!("{}{suffix}", &h.token[..h.token.len() - 1]);
     for token in [None, Some(forged.as_str())] {
         let mut request = h.client.post(format!("{}/v1/agent/find", h.url));
         if let Some(token) = token {

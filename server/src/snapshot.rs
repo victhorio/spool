@@ -119,6 +119,8 @@ struct Envelope {
     info: Box<RawValue>,
     #[serde(deserialize_with = "bounded_list")]
     message_order: Vec<String>,
+    #[serde(default, deserialize_with = "bounded_list")]
+    rewinds: Vec<String>,
     #[serde(deserialize_with = "bounded_list")]
     upsert_messages: Vec<Box<RawValue>>,
     #[serde(default, deserialize_with = "retrieval_value")]
@@ -212,7 +214,7 @@ impl Snapshot {
         check_size(body)?;
         let mut envelope: Envelope = request::object(body)?;
         if !valid_id(session_id)
-            || envelope.format != "opencode.v2"
+            || !matches!(envelope.format.as_str(), "opencode.v2" | "antigravity.v1")
             || [&envelope.upstream_version, &envelope.collector_version]
                 .iter()
                 .any(|value| value.is_empty() || value.len() > 256 || value.contains('\0'))
@@ -305,6 +307,7 @@ impl Snapshot {
 #[derive(FromRow)]
 struct SessionRow {
     revision: i64,
+    format: String,
     deleted_at: Option<DateTime<Utc>>,
     info_hash: Option<Vec<u8>>,
 }
@@ -380,7 +383,7 @@ pub(crate) async fn accept(
         sqlx::query(
             "INSERT INTO sessions \
              (source_id, session_id, revision, format, info, info_hash, upstream_version, collector_version, captured_at) \
-             VALUES ($1, $2, 1, 'opencode.v2', $3::json, $4, $5, $6, $7) \
+             VALUES ($1, $2, 1, $8, $3::json, $4, $5, $6, $7) \
              ON CONFLICT (source_id, session_id) DO NOTHING",
         )
         .bind(source)
@@ -390,6 +393,7 @@ pub(crate) async fn accept(
         .bind(&envelope.upstream_version)
         .bind(&envelope.collector_version)
         .bind(envelope.captured_at)
+        .bind(&envelope.format)
         .execute(&mut *tx)
         .await.map_err(ApiError::database("snapshot.create"))?
         .rows_affected() == 1
@@ -397,7 +401,7 @@ pub(crate) async fn accept(
         false
     };
     let current: Option<SessionRow> = sqlx::query_as(
-        "SELECT revision, deleted_at, info_hash FROM sessions \
+        "SELECT revision, format, deleted_at, info_hash FROM sessions \
          WHERE source_id = $1 AND session_id = $2 FOR UPDATE",
     )
     .bind(source)
@@ -410,6 +414,9 @@ pub(crate) async fn accept(
     };
     if current.deleted_at.is_some() {
         return Err(ApiError::new(StatusCode::GONE, "session_deleted"));
+    }
+    if current.format != envelope.format {
+        return Err(ApiError::manifest());
     }
     if !created && snapshot.base != Some(current.revision) {
         return Err(ApiError::conflict(Some(current.revision)));
@@ -449,16 +456,30 @@ pub(crate) async fn accept(
     let mut changed = created
         || current.info_hash.as_ref() != Some(&snapshot.info_hash)
         || existing.len() != envelope.message_order.len();
+    // A log rewrite can stop at a perfectly valid earlier turn. Preserve the
+    // archived prefix unless the first difference is a replacement user step.
+    let mut preserve_prefix = envelope.format == "antigravity.v1";
     for (position, id) in envelope.message_order.iter().enumerate() {
-        let position = i32::try_from(position).map_err(|_| ApiError::manifest())?;
+        let in_prefix = preserve_prefix && position < rows.len();
         let old = existing.remove(id.as_str());
         let supplied = snapshot.messages.get(id);
         if old.is_none() && supplied.is_none() {
             return Err(ApiError::manifest());
         }
-        if let Some(message) = supplied
-            && old.is_none_or(|old| old.payload_hash != message.hash)
-        {
+        let replacement = supplied.filter(|new| old.is_none_or(|old| old.payload_hash != new.hash));
+        let position = i32::try_from(position).map_err(|_| ApiError::manifest())?;
+        if in_prefix && (replacement.is_some() || old.is_none_or(|row| row.position != position)) {
+            if replacement.is_none()
+                || !envelope.rewinds.contains(id)
+                || projections
+                    .get(id.as_str())
+                    .is_none_or(|p| p.role != "user")
+            {
+                return Err(ApiError::manifest());
+            }
+            preserve_prefix = false;
+        }
+        if let Some(message) = replacement {
             ids.push(id.as_str());
             positions.push(position);
             payloads.push(message.payload.get());
@@ -474,6 +495,9 @@ pub(crate) async fn accept(
     // Resolve every manifest reference before any destructive write. The deferred
     // position constraint permits swaps without temporary positions or rewrites.
     if !existing.is_empty() {
+        if preserve_prefix {
+            return Err(ApiError::manifest());
+        }
         let removed: Vec<_> = existing.into_keys().collect();
         sqlx::query(
             "DELETE FROM messages USING unnest($3::text[]) AS removed(id) \

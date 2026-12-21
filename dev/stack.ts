@@ -83,12 +83,12 @@ export class LocalStack {
     return source
   }
 
-  async openCode(label: string, source: Source, url = this.url) {
+  async openCode(label: string, source: Source, url = this.url, antigravity?: { tokenFile: string; sourceAlias: string }) {
     const tokenFile = path.join(this.root, `${label}.token`)
     await Bun.write(tokenFile, source.token)
     await chmod(tokenFile, 0o600)
     this.plugin ??= packPlugin(this.root)
-    const host = await startOpenCode(path.join(this.root, `opencode-${label}`), await this.plugin, { url, tokenFile }, this.signal)
+    const host = await startOpenCode(path.join(this.root, `opencode-${label}`), await this.plugin, { url, tokenFile, antigravity }, this.signal)
     this.hosts.push(host)
     return host
   }

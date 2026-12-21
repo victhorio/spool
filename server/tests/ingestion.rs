@@ -853,7 +853,10 @@ async fn validation_and_raw_json(h: &Harness) {
     }
     let mut array_info = good.clone();
     array_info["info"] = json!(["valid"]);
+    let mut changed_format = good.clone();
+    changed_format["format"] = json!("antigravity.v1");
     let invalids = [
+        changed_format,
         array_info,
         snapshot("valid", Some("1"), &["old"], json!([["old"]])),
         snapshot("wrong", Some("1"), &["old"], json!([])),

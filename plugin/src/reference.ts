@@ -1,5 +1,5 @@
 import type { Archive } from "./archive"
-import { validSourceAlias } from "./config"
+import { validSourceAlias, validUUID } from "./config"
 import { toolError } from "./tools"
 
 /** A session reference: a native ID, or one qualified by a source alias or UUID; `qualifiedOnly` requires the qualifier. */
@@ -9,7 +9,7 @@ export function validSession(value: unknown, qualifiedOnly = false): value is st
   if (slash < 0) return !qualifiedOnly && Buffer.byteLength(value) <= 512
   const source = value.slice(0, slash)
   const id = value.slice(slash + 1)
-  return (validSourceAlias(source) || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.exec(source)?.[0] === source) &&
+  return (validSourceAlias(source) || validUUID(source)) &&
     !!id && Buffer.byteLength(id) <= 512
 }
 

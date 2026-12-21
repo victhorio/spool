@@ -290,8 +290,8 @@ test.each([429, 503])("source registration retries HTTP %s once and stays regist
     while (!lists && Date.now() < deadline) await Bun.sleep(10)
     expect(lists).toBe(1)
     expect(registrations).toBe(2)
-    // Delivery connects at once; each capture failure drops the connection.
-    expect(connections).toBe(3)
+    // Delivery connects at once; capture reconnects only after inventory succeeds.
+    expect(connections).toBe(2)
     detach = collector.attach({ ...ctx })
     collector.repair()
     await Bun.sleep(100)
@@ -332,7 +332,7 @@ test.each(["source_alias_conflict", "source_alias_mismatch", "unknown_conflict",
     await Bun.sleep(600)
     expect(calls).toBe(1)
     expect(logs.mock.calls.map(([line]) => JSON.parse(String(line))).filter((line) => line.event !== "connected")).toEqual([
-      { component: "spool", event: "sync_failed", operation: "source_register", code: code === "source_alias_conflict" || code === "source_alias_mismatch" ? code : "http_409" },
+      { component: "spool", event: "sync_failed", operation: "source_register", format: "opencode.v2", code: code === "source_alias_conflict" || code === "source_alias_mismatch" ? code : "http_409" },
       { component: "spool", event: "disabled_until_reload" },
     ])
   } finally {

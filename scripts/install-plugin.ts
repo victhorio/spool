@@ -1,7 +1,7 @@
 // Points the global OpenCode configuration at this checkout's commit of the Spool
 // plugin, pinned by full hash. OpenCode installs the package itself, so the checkout
 // is not used after this. Usage: bun run install-plugin [--url …] [--token-file …]
-// [--source-alias …] [--dry-run]. Existing Spool options are kept unless overridden.
+// [--source-alias …] [--antigravity ALIAS | --no-antigravity] [--dry-run].
 // Without a token file, it logs the machine in: the owner approves it in the reader.
 
 import { existsSync } from "node:fs"
@@ -11,6 +11,7 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { parseArgs } from "node:util"
 import { DeviceLoginError, deviceLogin } from "./device-login"
+import { antigravityOptions, configure, configureAntigravity, validSourceAlias } from "../plugin/src/config"
 
 type Entry = string | { package: string; options?: Record<string, unknown> }
 
@@ -20,6 +21,8 @@ const { values: flags } = parseArgs({
     url: { type: "string" },
     "token-file": { type: "string" },
     "source-alias": { type: "string" },
+    antigravity: { type: "string" },
+    "no-antigravity": { type: "boolean" },
     "dry-run": { type: "boolean" },
   },
 })
@@ -83,15 +86,40 @@ const url = URL.parse(options.url)
 if (!url || !(url.protocol === "https:" || (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))) {
   fail(`url must be an HTTPS URL: ${options.url}`)
 }
+const server = url.toString().replace(/\/$/, "")
 options.tokenFile ??= "~/.config/spool/source.token"
 if (typeof options.tokenFile !== "string") fail("tokenFile must be a path")
-const tokenFile = expand(options.tokenFile)
-if (!path.isAbsolute(tokenFile)) fail(`token file must be an absolute path or start with ~/: ${options.tokenFile}`)
-if (!existsSync(tokenFile)) {
-  const alias = options.sourceAlias
-  if (typeof alias !== "string") fail(`${options.tokenFile} does not exist; pass --source-alias to log this machine in`)
-  if (flags["dry-run"]) console.log(`Would log in as ${alias} and save the token to ${options.tokenFile}`)
-  else await login(url.toString().replace(/\/$/, ""), alias, tokenFile)
+if (flags["no-antigravity"]) {
+  if (flags.antigravity !== undefined) fail("choose --antigravity or --no-antigravity")
+  delete options.antigravity
+}
+const alias = flags.antigravity
+if (alias !== undefined) {
+  options.antigravity ??= { sourceAlias: alias, tokenFile: "~/.config/spool/antigravity.token" }
+}
+const { antigravity, ...primary } = options
+let agy
+try {
+  if (antigravity !== undefined) agy = antigravityOptions(antigravity, { sourceAlias: options.sourceAlias, tokenFile: options.tokenFile })
+} catch (error) { fail((error as Error).message) }
+if (agy && alias !== undefined && agy.sourceAlias !== alias) fail("Antigravity source aliases are permanent; use the existing alias")
+
+async function ensureToken(file: string, alias: unknown): Promise<void> {
+  if (!path.isAbsolute(expand(file))) fail("token file must be an absolute path or start with ~/")
+  if (existsSync(expand(file))) return
+  if (!validSourceAlias(alias)) fail(`${file} does not exist; pass --source-alias to log this machine in`)
+  if (flags["dry-run"]) console.log(`Would log in as ${alias} and save the token to ${file}`)
+  else await login(server, alias, expand(file))
+}
+
+await ensureToken(options.tokenFile, options.sourceAlias)
+if (agy && alias !== undefined) {
+  console.log("Antigravity sync includes existing and future CLI conversations and tool output on this machine.")
+  await ensureToken(agy.tokenFile, agy.sourceAlias)
+  if (!flags["dry-run"]) {
+    try { await configureAntigravity(await configure(primary), agy) }
+    catch (error) { fail((error as Error).message) }
+  }
 }
 
 // The token file is created before the login, so the token, which the server
@@ -115,9 +143,9 @@ async function login(server: string, alias: string, file: string): Promise<void>
     await handle.close()
   } catch (error) {
     const source = token.split(".")[1]
-    fail(`logged in as source ${source}, but could not save the token (${error}); have an operator run \`spool-server source rotate ${source}\` and save the new token to ${options.tokenFile}`)
+    fail(`logged in as source ${source}, but could not save the token (${error}); have an operator run \`spool-server source rotate ${source}\` and save the new token to ${file}`)
   }
-  console.log(`Logged in; saved the token to ${options.tokenFile}`)
+  console.log(`Logged in; saved the token to ${file}`)
 }
 
 const entry = { package: spec, options }

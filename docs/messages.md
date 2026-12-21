@@ -1,10 +1,10 @@
 # Messages
 
 The owner, from the reader, and agents, with `spool_send_message`, can send a
-message to a session whose machine is online. It arrives in that session as a
+message to an OpenCode session whose machine is online. It arrives in that session as a
 prompt, as if typed there: it steers the agent if it is running, and starts it
-if idle. Any source token may message any session, as it may read the whole
-archive.
+if idle. Any source token may send a message. Antigravity sessions always
+appear offline and reject delivery, even if their source polls.
 
 ## Online and running
 

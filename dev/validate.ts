@@ -6,6 +6,8 @@ import { isDeepStrictEqual } from "node:util"
 import { command, waitFor } from "./command"
 import { activate, mutateWithoutEvent, seed, type Host } from "./fixtures"
 import { LocalStack, type Source } from "./stack"
+import { conversation, conversationLog, logSteps } from "./antigravity"
+import { requestReader } from "../plugin/src/retrieval"
 
 interface Envelope {
   base_revision: string | null
@@ -33,7 +35,7 @@ const proxy = Bun.serve({
   hostname: "127.0.0.1", port: 0,
   async fetch(request) {
     const url = new URL(request.url)
-    const body = request.method === "POST" ? await request.text() : undefined
+    const body = request.method === "GET" ? undefined : await request.text()
     const envelope: Envelope | undefined = body && url.pathname.endsWith("/snapshot") ? JSON.parse(body) : undefined
     if (envelope && intercept) await intercept(envelope, request)
     // Message polls wait up to 25 seconds for a message.
@@ -81,7 +83,14 @@ function pass(name: string) { passed.push(name); console.log(`PASS ${name}`) }
 try {
   await stack.up()
   const source = await stack.source("primary")
-  let host = await stack.openCode("primary", source, proxy.url.origin)
+  const agy = await stack.source("antigravity")
+  const tokenFile = path.join(root, "antigravity.token")
+  await Bun.write(tokenFile, agy.token, { mode: 0o600 })
+  let host = await stack.openCode("primary", source, proxy.url.origin, { tokenFile, sourceAlias: "lab-agy" })
+  const data = path.join(host.root, "home/.gemini/antigravity-cli")
+  const file = path.join(data, "brain", conversation, ".system_generated/logs/transcript_full.jsonl")
+  await Bun.write(file, conversationLog)
+  await Bun.write(path.join(data, "history.jsonl"), JSON.stringify({ conversationId: conversation, workspace: path.join(host.root, "project-b") }) + "\n")
   await activate(host)
   await activate(host, "project-b")
   const id = "ses_spool_primary"
@@ -91,6 +100,62 @@ try {
   const pluginLog = await Bun.file(path.join(host.root, "opencode.log")).text()
   assert.equal(pluginLog.split('"event":"connected"').length - 1, 1, "two active Locations must share one collector")
   pass("real plugin exports ordered structured messages, inline attachment, tool results, Unicode and NUL")
+
+  const captured = await waitFor("Antigravity backfill", () => archived(agy, conversation), 15_000, stack.signal)
+  assert.equal(captured.messages.length, 3)
+  assert.equal((captured.info as { location: { directory: string } }).location.directory, path.join(host.root, "project-b"))
+  assert(!JSON.stringify(captured).includes("hidden-"))
+  assert.equal(await archived(source, conversation), undefined)
+  assert.equal(await stack.sql(`SELECT format FROM sessions WHERE session_id='${conversation}'`), "antigravity.v1")
+  assert.equal(await stack.sql(`SELECT polled_at IS NULL FROM sources WHERE id='${agy.source_id}'`), "t")
+  const archive = { url: stack.url, token: source.token }
+  const find = async (query: string, include_tools = false) => JSON.parse(await requestReader(archive, "find", { query, include_tools })).sessions
+  assert.equal((await find("liftoff"))[0].session, conversation)
+  assert.equal((await find("launchWindow")).length, 0)
+  assert.equal((await find("launchWindow", true))[0].session, conversation)
+  const read = JSON.parse(await requestReader(archive, "read", { session: conversation, start: 1, end: 3 }))
+  assert.match(read.messages[1].text, /read_file[\s\S]*launchWindow[\s\S]*run_command[\s\S]*Orbital tests passed/)
+  const update = conversationLog + logSteps(
+    { step_index: 5, type: "USER_INPUT", source: "USER_EXPLICIT", content: "<USER_REQUEST>Confirm telemetry</USER_REQUEST>" },
+    { step_index: 6, type: "PLANNER_RESPONSE", content: "Telemetry confirmed." },
+  )
+  await Bun.write(file, update)
+  await host.client.session.command({ sessionID: id, name: "spool-repair", text: "" })
+  await waitFor("Antigravity update", async () => (await find("Telemetry confirmed")).length === 1 || undefined, 15_000, stack.signal)
+  assert.equal((await archived(agy, conversation))?.messages.length, 5)
+  assert.deepEqual(records.filter(r => r.session === conversation).map(r => r.supplied), [3, 2])
+  // Even an accidental poll with this source must never make an Antigravity session messageable.
+  await stack.sql(`UPDATE sources SET polled_at = now() WHERE id='${agy.source_id}'`)
+  assert.equal((await find("liftoff"))[0].status, "offline")
+  const sent = await fetch(`${stack.url}/v1/messages`, { method: "POST",
+    headers: { authorization: `Bearer ${source.token}`, "content-type": "application/json" },
+    body: JSON.stringify({ from: id, session: conversation, text: "Must not deliver" }) })
+  assert.equal(sent.status, 409)
+  assert.deepEqual(await sent.json(), { error: { code: "session_offline" } })
+  pass("Antigravity source backfills, updates sparsely, supports search and read, and rejects delivery")
+
+  const complete = await archived(agy, conversation)
+  const repairLog = async (text: string, expected: number) => {
+    const start = records.length
+    await Bun.write(file, text)
+    await host.client.session.command({ sessionID: id, name: "spool-repair", text: "" })
+    const upload = await waitFor("Antigravity repair", async () =>
+      records.slice(start).find(r => r.session === conversation), 15_000, stack.signal)
+    assert.equal(upload.status, expected)
+  }
+  // Even a syntactically complete earlier turn must not erase subsequent turns.
+  await repairLog(conversationLog, 422)
+  await repairLog(update.replace("Check the launch sequence", "Compacted summary"), 422)
+  assert.deepEqual(await archived(agy, conversation), complete)
+  const branch = update + logSteps(
+    { step_index: 1, type: "USER_INPUT", content: "Postpone launch" },
+    { step_index: 2, type: "PLANNER_RESPONSE", content: "Rescheduled." },
+  )
+  await repairLog(branch, 200)
+  assert.equal((await archived(agy, conversation))?.messages.length, 3)
+  assert.equal((await find("Telemetry confirmed")).length, 0)
+  assert.equal((await find("Rescheduled"))[0].session, conversation)
+  pass("Antigravity retains the full archive across truncation and compaction, accepts an explicit rewind")
 
   const metadataStart = records.length
   await host.client.session.update({ sessionID: id, metadata: { fixture: { updated: true } } })
@@ -151,11 +216,9 @@ try {
   assert.equal((await converged(host, source, idB)).messages.length, 1, "committed undo removes exported tail")
   pass("staged undo retains its tail; committed undo replaces the archive with the truncated transcript")
 
-  let competitor = false
   const recordStart = records.length
   intercept = async (body, request) => {
-    if (body.info.id !== id || competitor) return
-    competitor = true
+    if (body.info.id !== id) return
     intercept = undefined
     const response = await fetch(`${stack.url}/v1/sync/sessions/${id}/snapshot`, {
       method: "POST", headers: request.headers, body: JSON.stringify(body),
@@ -165,10 +228,11 @@ try {
     mutateWithoutEvent(host, id, "Fresh export after conflict, not rebased old capture")
   }
   await host.client.session.update({ sessionID: id, title: "Trigger competing acceptance" })
-  await waitFor("conflicting acceptance", async () => competitor ? true : undefined, 30_000, stack.signal)
+  // A database read can see the competing commit before the proxy records the retry.
+  await waitFor("fresh upload after conflict", async () => records.slice(recordStart).find(record =>
+    record.session === id && record.status === 200 && record.supplied === 3), 30_000, stack.signal)
   await converged(host, source, id)
   assert(records.slice(recordStart).some((record) => record.session === id && record.status === 409))
-  assert(records.slice(recordStart).some((record) => record.session === id && record.status === 200 && record.supplied === 3))
   pass("a real revision conflict discards the stale capture and re-exports fresh source data")
 
   const lostStart = records.length

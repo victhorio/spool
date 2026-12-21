@@ -1,6 +1,7 @@
 import { Plugin } from "@opencode/plugin"
 import { Collector } from "./collector"
-import { configure } from "./config"
+import { configureAntigravity, configure } from "./config"
+import { log } from "./log"
 import { registerTools } from "./register"
 
 // OpenCode re-evaluates local modules per Location; the registry must outlive imports.
@@ -11,7 +12,12 @@ const collectors = shared[registry] ??= new Map<string, Collector>()
 export default Plugin.define({
   id: "spool",
   async setup(ctx) {
-    const config = await configure(ctx.options)
+    const { antigravity, ...options } = ctx.options
+    const config = await configure(options)
+    if (antigravity !== undefined) {
+      try { config.antigravity = await configureAntigravity(config, antigravity) }
+      catch { log("antigravity_disabled_until_reload", { code: "invalid_config_or_token" }) }
+    }
     const key = config.cachePrefix
     let collector = collectors.get(key)
     if (!collector || collector.closed) {

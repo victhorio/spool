@@ -1,4 +1,8 @@
-import type { SessionTransferData } from "@opencode/client"
+/** Fields shared by native OpenCode exports and normalized Antigravity transcripts. */
+export interface Transcript {
+  info: { id: string; title?: string; location: { directory?: string }; time: { updated: number } }
+  messages: { id: string }[]
+}
 
 export interface RetrievalMessage {
   id: string
@@ -113,7 +117,7 @@ export function projectMessage(value: unknown): RetrievalMessage {
   }
 }
 
-export function projectRetrieval(transcript: SessionTransferData, upserts: SessionTransferData["messages"], repository: string | null): Retrieval {
+export function projectRetrieval(transcript: Transcript, upserts: Transcript["messages"], repository: string | null): Retrieval {
   const activity = transcript.info.time.updated
   return {
     version: 1,
