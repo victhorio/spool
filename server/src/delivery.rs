@@ -27,7 +27,7 @@ use crate::{
 /// the machine polled within the last minute, then `running` or `idle`.
 macro_rules! status {
     () => {
-        "CASE WHEN sources.polled_at > now() - interval '60 seconds' THEN \
+        "CASE WHEN s.format = 'opencode.v2' AND sources.polled_at > now() - interval '60 seconds' THEN \
          CASE WHEN s.session_id = ANY(sources.running) THEN 'running' ELSE 'idle' END \
          ELSE 'offline' END"
     };
