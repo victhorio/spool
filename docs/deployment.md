@@ -8,12 +8,39 @@ migrations at startup, then serves on `PORT` (default 8080); Railway checks
 `DATABASE_URL`, and `ACCESS_ISSUER` and `ACCESS_AUD` for the reader; without
 those two it serves only the machine API.
 
-Message polls wait in the server process, so it must run as a single instance.
+Delivery polls wait in the server process, so it must run as a single instance.
 Operator commands run the same binary with direct database access.
 
 Spool keeps sessions after they are deleted locally, so it may hold their only
 copy. Railway backs up the PostgreSQL volume daily, kept 6 days, and weekly,
-kept 27 days. Purged content therefore stays in backups for up to 27 days.
+kept 27 days. Purged and expired content can remain in backups for up to 27 days.
+
+## Artifact library and remote sessions
+
+Stop old writers before migration 10. It queues existing documents for
+image indexing; subsequent writes rely on the new server to update the
+index. Migration 11 moves presence out of `sources` and drops the old
+polling columns. The previous server binary cannot run against this schema.
+
+1. Before pushing to `main`, prepare a recovery build with both migrations
+   and the new indexing, presence and delivery code. Pause new messages and let
+   online machines collect pending messages. Stop the previous server before
+   migration; allow a brief interruption.
+2. Deploy the server. Check the reader, an existing public report with images
+   and message delivery to a machine still running the previous plugin.
+3. Keep the previous plugins running until pre-migration messages have been
+   acknowledged or reached their ten-minute deadline. They may already have
+   been prompted, so the new protocol won't replay them. Check the target
+   session before resending anything.
+4. Update the plugin on both machines. Allow [remote starts](client-setup.md#allow-remote-opencode-starts)
+   on trusted destinations. Check discovery from the sending machine.
+
+[Artifact expiration](artifacts.md#retention) runs automatically after
+reference backfill, even on a server without a reader. Existing documents get
+60 days of grace from migration 10. Verify reader access so the owner can
+open and favorite new documents before the first 48 hours elapse.
+`spool-server artifact sweep --dry-run` previews the next batch. Expiration
+keeps private metadata at the original link.
 
 ## Cloudflare and Railway
 

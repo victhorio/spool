@@ -9,7 +9,7 @@ import { bundledSkill } from "./skills"
 export async function registerTools(ctx: Plugin.Context, archive: Archive): Promise<void> {
   const skills = await Promise.all(["searching-sessions", "publishing-artifacts"].map(bundledSkill))
   await ctx.tool.transform((tools) => {
-    tools.namespace({ name: "spool", description: "Search coding-agent sessions, message sessions on machines that are online, and publish documents for the user to read." })
+    tools.namespace({ name: "spool", description: "Search archived sessions, message and start OpenCode sessions on online machines, and publish artifacts." })
     for (const tool of [...retrievalTools(archive), ...artifactTools(archive), ...messageTools(archive)]) {
       tools.add({
         name: tool.name,

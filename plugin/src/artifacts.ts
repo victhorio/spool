@@ -61,7 +61,7 @@ export const definitions = {
   },
   read: {
     name: "read_artifact",
-    description: "Read an artifact's metadata and, for text types, up to 8 KiB of its content starting at `offset`. Returns `next_offset` for the rest, or null at the end.",
+    description: "Read an artifact's metadata and, for text types, up to 8 KiB of its content starting at `offset`. Returns `next_offset` for the rest, or null at the end. Expired artifacts return metadata with `expired_at` and no content.",
     properties: { id, offset: { type: "integer", minimum: 0, maximum: maximumSize } },
     required: ["id"],
   },
@@ -124,8 +124,12 @@ async function body(input: Input): Promise<{ bytes: Uint8Array<ArrayBuffer> | st
 }
 
 function present(archive: Archive, artifact: Input): Input {
-  const { id, title, type, revision, has_public_link, size, source, session, created_at, updated_at } = artifact
-  return { id, title, type, revision, has_public_link, size, source, session, created_at, updated_at, url: `${archive.url}/artifacts/${id}`, content_url: `${archive.url}/artifacts/${id}/content` }
+  const { id, title, type, revision, has_public_link, size, source, source_id, source_label, session, created_at, updated_at, expired_at } = artifact
+  const url = `${archive.url}/artifacts/${id}`
+  return {
+    id, title, type, revision, has_public_link, size, source, session, created_at, updated_at, url,
+    ...(typeof expired_at === "string" ? { expired_at, source_id, source_label } : { content_url: `${url}/content` }),
+  }
 }
 
 async function call(archive: Archive, route: string, init: RequestInit, timeout: number, signal?: AbortSignal): Promise<Input> {

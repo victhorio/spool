@@ -1,7 +1,7 @@
 // Points the global OpenCode configuration at this checkout's commit of the Spool
 // plugin, pinned by full hash. OpenCode installs the package itself, so the checkout
 // is not used after this. Usage: bun run install-plugin [--url …] [--token-file …]
-// [--source-alias …] [--antigravity ALIAS | --no-antigravity] [--dry-run].
+// [--source-alias …] [--antigravity ALIAS | --no-antigravity] [--allow-remote-starts] [--dry-run].
 // Without a token file, it logs the machine in: the owner approves it in the reader.
 
 import { existsSync } from "node:fs"
@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url"
 import { parseArgs } from "node:util"
 import { DeviceLoginError, deviceLogin } from "./device-login"
 import { antigravityOptions, configure, configureAntigravity, validSourceAlias } from "../plugin/src/config"
+import { remoteStartMarker, remoteStartsEnabled } from "../plugin/src/remote-starts"
 
 type Entry = string | { package: string; options?: Record<string, unknown> }
 
@@ -23,6 +24,7 @@ const { values: flags } = parseArgs({
     "source-alias": { type: "string" },
     antigravity: { type: "string" },
     "no-antigravity": { type: "boolean" },
+    "allow-remote-starts": { type: "boolean" },
     "dry-run": { type: "boolean" },
   },
 })
@@ -155,6 +157,7 @@ next.splice(index < 0 ? next.length : index, 0, entry)
 config.plugins = next
 for (const item of previous) console.log(`Replacing ${JSON.stringify(item)}`)
 console.log(`${flags["dry-run"] ? "Would write" : "Writing"} ${JSON.stringify(entry, null, 2)}\nto ${file}`)
+if (flags["dry-run"] && flags["allow-remote-starts"]) console.log(`Would enable remote starts by creating ${remoteStartMarker()}`)
 if (flags["dry-run"]) process.exit(0)
 
 // Replace atomically: OpenCode watches this file and reloads on change. A symlinked
@@ -168,5 +171,16 @@ try {
   await rename(temporary, target)
 } finally {
   await rm(temporary, { force: true })
+}
+if (flags["allow-remote-starts"]) {
+  const marker = remoteStartMarker()
+  await mkdir(path.dirname(marker), { recursive: true, mode: 0o700 })
+  try {
+    await writeFile(marker, "", { flag: "wx", mode: 0o600 })
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+    if (!await remoteStartsEnabled()) fail(`${marker} must be a regular file`)
+  }
+  console.log(`Remote starts enabled. Any valid Spool source can start in a directory accessible to this user. Remove ${marker} to disable.`)
 }
 console.log("OpenCode installs the package in the background and reloads the plugin; `opencode plugin list` shows it once loaded.")

@@ -22,13 +22,29 @@ pub(crate) fn valid_alias(alias: &str) -> bool {
 }
 
 pub(crate) struct Reference<'a> {
-    qualifier: Option<Qualifier<'a>>,
+    qualifier: Option<SourceName<'a>>,
     id: &'a str,
 }
 
-enum Qualifier<'a> {
-    Source(Uuid),
+#[derive(Clone, Copy)]
+pub(crate) enum SourceName<'a> {
+    Id(Uuid),
     Alias(&'a str),
+}
+
+impl<'a> SourceName<'a> {
+    pub(crate) fn parse(name: &'a str) -> Result<Self, ApiError> {
+        if valid_alias(name) {
+            return Ok(Self::Alias(name));
+        }
+        if name.len() == 36 {
+            return name
+                .parse()
+                .map(Self::Id)
+                .map_err(|_| ApiError::malformed());
+        }
+        Err(ApiError::malformed())
+    }
 }
 
 /// Archived sessions that were not purged, as `s`, with their source as `sources`.
@@ -50,14 +66,7 @@ impl<'a> Reference<'a> {
         if !valid_id(id) {
             return Err(ApiError::malformed());
         }
-        let qualifier = match qualifier {
-            None => None,
-            Some(source) if source.len() == 36 => Some(Qualifier::Source(
-                source.parse().map_err(|_| ApiError::malformed())?,
-            )),
-            Some(alias) if valid_alias(alias) => Some(Qualifier::Alias(alias)),
-            Some(_) => return Err(ApiError::malformed()),
-        };
+        let qualifier = qualifier.map(SourceName::parse).transpose()?;
         Ok(Self { qualifier, id })
     }
 
@@ -67,7 +76,7 @@ impl<'a> Reference<'a> {
             return Err(ApiError::malformed());
         }
         Ok(Self {
-            qualifier: Some(Qualifier::Source(source)),
+            qualifier: Some(SourceName::Id(source)),
             id,
         })
     }
@@ -82,13 +91,27 @@ impl<'a> Reference<'a> {
     where
         T: for<'r> FromRow<'r, PgRow> + Named + Send + Unpin,
     {
+        self.resolve_from(columns, LIVE_SESSIONS, executor).await
+    }
+
+    /// Resolve against an alternate address book with the same aliases as
+    /// `LIVE_SESSIONS` and an existing WHERE clause.
+    pub(crate) async fn resolve_from<T>(
+        &self,
+        columns: &str,
+        relation: &str,
+        executor: impl PgExecutor<'_>,
+    ) -> Result<T, ApiError>
+    where
+        T: for<'r> FromRow<'r, PgRow> + Named + Send + Unpin,
+    {
         let mut sql = QueryBuilder::<Postgres>::new(columns);
-        sql.push(LIVE_SESSIONS)
+        sql.push(relation)
             .push(" AND s.session_id = ")
             .push_bind(self.id);
         match self.qualifier {
-            Some(Qualifier::Source(source)) => sql.push(" AND s.source_id = ").push_bind(source),
-            Some(Qualifier::Alias(alias)) => sql.push(" AND sources.alias = ").push_bind(alias),
+            Some(SourceName::Id(source)) => sql.push(" AND s.source_id = ").push_bind(source),
+            Some(SourceName::Alias(alias)) => sql.push(" AND sources.alias = ").push_bind(alias),
             None => &mut sql,
         };
         // One row more than the candidates listed shows whether there are more.

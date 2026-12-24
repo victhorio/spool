@@ -124,12 +124,14 @@ export function usePagedList<Page extends { next_cursor: string | null }, Item>(
   items,
   key,
   next,
+  load = read<Page>,
 }: {
   path: string
   delay: number
   items: (page: Page) => Item[]
   key: (item: Item) => string
   next: (cursor: string) => string
+  load?: (path: string, signal: AbortSignal) => Promise<Page>
 }) {
   const [loaded, setLoaded] = useState<Item[]>([])
   const [first, setFirst] = useState<Page>()
@@ -139,6 +141,7 @@ export function usePagedList<Page extends { next_cursor: string | null }, Item>(
   const [error, setError] = useState("")
   const [attempt, setAttempt] = useState(0)
   const lifetime = useRef<AbortController | null>(null)
+  const refreshPath = useRef<string | undefined>(undefined)
 
   useEffect(() => {
     const controller = new AbortController()
@@ -146,10 +149,11 @@ export function usePagedList<Page extends { next_cursor: string | null }, Item>(
     setLoading(true)
     setLoadingMore(false)
     setError("")
-    setLoaded([])
+    if (refreshPath.current !== path) setLoaded([])
+    refreshPath.current = undefined
     setCursor(null)
     const timer = setTimeout(() => {
-      void read<Page>(path, controller.signal)
+      void load(path, controller.signal)
         .then((page) => {
           if (controller.signal.aborted) return
           setLoaded(items(page))
@@ -167,7 +171,7 @@ export function usePagedList<Page extends { next_cursor: string | null }, Item>(
       clearTimeout(timer)
       controller.abort()
     }
-  }, [path, attempt])
+  }, [path, attempt, load])
 
   async function more() {
     if (!cursor || loadingMore) return
@@ -175,7 +179,7 @@ export function usePagedList<Page extends { next_cursor: string | null }, Item>(
     setError("")
     const signal = lifetime.current!.signal
     try {
-      const page = await read<Page>(next(cursor), signal)
+      const page = await load(next(cursor), signal)
       if (signal.aborted) return
       setLoaded((current) => {
         const merged = new Map(current.map((item) => [key(item), item]))
@@ -198,6 +202,11 @@ export function usePagedList<Page extends { next_cursor: string | null }, Item>(
     loading,
     loadingMore,
     error,
+    /** Refresh the same view without removing rows while the request is in flight. */
+    reload: () => {
+      refreshPath.current = path
+      setAttempt((value) => value + 1)
+    },
     /** Retries whatever failed: the next page, or the first. */
     retry: () => (cursor ? void more() : setAttempt((value) => value + 1)),
   }
@@ -306,7 +315,9 @@ export function Layout({
           {controls}
         </div>
         <nav className="session-list" aria-label={listLabel}>
-          <h2 className="list-caption">{search.value.trim() ? "Search results" : "Recent"}</h2>
+          {(section === "sessions" || search.value.trim()) && (
+            <h2 className="list-caption">{search.value.trim() ? "Search results" : "Recent"}</h2>
+          )}
           {list.loading && list.items.length === 0 && (
             <p className="sidebar-note" role="status">
               Loading {section}…

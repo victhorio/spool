@@ -37,7 +37,7 @@ const errors: Record<Action["method"], string> = {
   DELETE: "Couldn’t revoke the link. Try again.",
 }
 
-export function ArtifactShare({ artifact }: { artifact: Artifact }) {
+export function ArtifactShare({ artifact, onChange }: { artifact: Artifact; onChange: (shared: boolean) => void }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const titleID = useId()
   const [link, setLink] = useState<Link | null>()
@@ -60,6 +60,7 @@ export function ArtifactShare({ artifact }: { artifact: Artifact }) {
       const { share }: { share: Link | null } = await response.json()
       setLink(share)
       setConfirmRevoke(false)
+      if (method !== "GET") onChange(share !== null)
     } catch (error) {
       if (error instanceof ArchiveError && error.code === "share_changed") {
         setLink(undefined)

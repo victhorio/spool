@@ -184,6 +184,7 @@ test("public transform registration exposes exactly the spool tools and packaged
   expect(tools.map((tool) => `${tool.options?.namespace}_${tool.name}`)).toEqual([
     "spool_find_sessions", "spool_search_messages", "spool_read_messages", "spool_create_artifact", "spool_update_artifact",
     "spool_edit_artifact", "spool_find_artifacts", "spool_read_artifact", "spool_send_message",
+    "spool_list_machines", "spool_start_session", "spool_delivery_status",
   ])
   for (const tool of tools) {
     expect(tool.options?.codemode).toBe(false)

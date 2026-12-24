@@ -52,7 +52,11 @@ pub fn router(
     let machine = Router::new()
         .merge(sync::machine_routes(pool.clone()))
         .merge(retrieval::machine_routes().with_state(read.clone()))
-        .merge(artifacts::machine_routes(pool.clone(), read.clone()))
+        .merge(artifacts::content::machine_routes(
+            pool.clone(),
+            read.clone(),
+        ))
+        .merge(artifacts::library::machine_routes().with_state(read.clone()))
         .merge(delivery::machine_routes(mailbox.clone()))
         .method_not_allowed_fallback(method_not_allowed)
         .route_layer(middleware::from_fn_with_state(pool.clone(), auth::require))
@@ -83,12 +87,14 @@ pub fn router(
     if !metadata.is_file() {
         bail!("web assets invalid: {} must be a file", index.display());
     }
-    // Archive reads use the read-only pool; device approval and sending messages write.
+    // Keep reader activity writes separate from the read-only archive pool.
     let mut reader = Router::new()
         .merge(browse::reader_routes())
-        .merge(artifacts::reader_routes(share_origin.is_some()))
+        .merge(artifacts::library::reader_routes(share_origin.is_some()))
+        .merge(artifacts::content::reader_routes())
         .route_layer(middleware::from_fn(observe_archive_read))
         .with_state(read.clone())
+        .merge(artifacts::library::owner_routes(pool.clone()))
         .merge(device::reader_routes().with_state(pool.clone()))
         .merge(delivery::reader_routes().with_state(mailbox))
         .route_service("/", ServeFile::new(index.clone()))

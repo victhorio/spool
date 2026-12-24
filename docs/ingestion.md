@@ -24,6 +24,9 @@ A token is `spool_v1.<source-uuid>.<secret>`; only the secret's SHA-256 is
 stored. Any valid token may read the whole archive, but cannot administer it.
 Operator commands (`spool-server source add|rotate|revoke`, `session purge`,
 `artifact purge`) use direct database access, not a public endpoint.
+Revoking a source cancels pending messages and starts to and from that
+source and clears their payloads. Work already offered to a plugin may
+have run; its receipt reports `uncertain` until the receipt expires.
 
 A source may have an alias such as `work-m5`, which names it in session
 references. Aliases are globally unique and permanent: they cannot be renamed,
@@ -111,4 +114,8 @@ history still present in the log is available for initial backfill.
 
 `spool-server session purge <source-uuid> <session-id>` deletes a session's
 content and the artifacts it created, leaving a tombstone that rejects future
-uploads with 410. Backups and WAL keep old content until they expire.
+uploads with 410. It also cancels pending deliveries sent by or addressed to
+that session and clears their prompt text. Spool keeps short-lived receipts
+so retrying the same request cannot submit it again. Work already handed to
+an OpenCode plugin cannot be recalled. Backups and WAL keep old content until
+they expire.

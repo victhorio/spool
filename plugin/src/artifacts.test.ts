@@ -128,3 +128,24 @@ test("malformed inputs never reach the server", async () => {
     expect([operation, input, result.error.code]).toEqual([operation, input, "malformed_request"])
   }
 })
+
+test("an expired artifact's original link and provenance remain readable", async () => {
+  const expired_at = "2026-12-24T00:00:00Z"
+  await withServer(
+    ({ path }) => path.endsWith(artifact.id)
+      ? Response.json({ artifact: { ...artifact, expired_at }, text: null, offset: 0, next_offset: null })
+      : Response.json({ error: { code: "not_found" } }, { status: 404 }),
+    async (url) => {
+      const archive = { url, token: "spool_v1.synthetic" }
+      const result = JSON.parse(await runArtifact(archive, "read", { id: artifact.id }))
+      expect(result.artifact).toMatchObject({
+        expired_at, source_id: artifact.source_id, source_label: artifact.source_label,
+        session: artifact.session, url: `${url}/artifacts/${artifact.id}`,
+      })
+      expect(result.artifact.content_url).toBeUndefined()
+      expect(result.text).toBeNull()
+      const unknown = JSON.parse(await runArtifact(archive, "read", { id: "art_zzzzzzzzzzzz" }))
+      expect(unknown.error.code).toBe("not_found")
+    },
+  )
+})

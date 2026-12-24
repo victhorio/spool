@@ -23,19 +23,23 @@ them on a server you run. The same plugin can also
 - **Recall.** Agents search and read past sessions with native tools, so
   "what did we decide last week?" has an answer.
 - **Read.** A quiet web reader, with links straight to a single message.
-- **Publish.** Agents hand you plans, reports and charts as artifacts with
-  stable links, instead of walls of chat.
-- **Steer.** Message an OpenCode session on an online machine, from the reader or
-  from another agent.
+- **Keep.** Agents publish plans, reports and charts to your [artifact
+  library](docs/artifacts.md). Star anything you want to keep. Unopened
+  documents expire after 48 hours, others 60 days after your last visit.
+  Favorites and documents with public links stay available.
+- **Steer.** Send a message to a running or idle session from the reader or
+  another agent. Agents can also [start a session](docs/messages.md) on
+  another online machine that accepts remote starts.
 
 ## How it fits together
 
 ```text
-OpenCode + plugin ──▶ Spool server ──▶ reader
+OpenCode + plugin ◀─▶ Spool server ◀─▶ reader
   (each machine)     Rust · Postgres   (your browser)
 ```
 
-One Rust service and one PostgreSQL database. No model calls.
+One Rust service and one PostgreSQL database. The plugin connects out to
+Spool. Model calls and tool execution stay in OpenCode on the target machine.
 
 ## Get started
 

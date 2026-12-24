@@ -39,7 +39,7 @@ const proxy = Bun.serve({
     const envelope: Envelope | undefined = body && url.pathname.endsWith("/snapshot") ? JSON.parse(body) : undefined
     if (envelope && intercept) await intercept(envelope, request)
     // Message polls wait up to 25 seconds for a message.
-    const timeout = url.pathname === "/v1/poll" ? 60_000 : 5_000
+    const timeout = url.pathname === "/v1/delivery/poll" ? 60_000 : 5_000
     const response = await fetch(`${stack.url}${url.pathname}${url.search}`, {
       method: request.method, headers: request.headers, body, redirect: "error", signal: AbortSignal.timeout(timeout),
     }).catch(() => Response.json({ error: { code: "injected_outage" } }, { status: 503 }))
@@ -107,7 +107,7 @@ try {
   assert(!JSON.stringify(captured).includes("hidden-"))
   assert.equal(await archived(source, conversation), undefined)
   assert.equal(await stack.sql(`SELECT format FROM sessions WHERE session_id='${conversation}'`), "antigravity.v1")
-  assert.equal(await stack.sql(`SELECT polled_at IS NULL FROM sources WHERE id='${agy.source_id}'`), "t")
+  assert.equal(await stack.sql(`SELECT count(*) FROM machine_presence WHERE source_id='${agy.source_id}'`), "0")
   const archive = { url: stack.url, token: source.token }
   const find = async (query: string, include_tools = false) => JSON.parse(await requestReader(archive, "find", { query, include_tools })).sessions
   assert.equal((await find("liftoff"))[0].session, conversation)
@@ -125,7 +125,7 @@ try {
   assert.equal((await archived(agy, conversation))?.messages.length, 5)
   assert.deepEqual(records.filter(r => r.session === conversation).map(r => r.supplied), [3, 2])
   // Even an accidental poll with this source must never make an Antigravity session messageable.
-  await stack.sql(`UPDATE sources SET polled_at = now() WHERE id='${agy.source_id}'`)
+  await stack.sql(`INSERT INTO machine_presence (source_id, protocol) VALUES ('${agy.source_id}', 1)`)
   assert.equal((await find("liftoff"))[0].status, "offline")
   const sent = await fetch(`${stack.url}/v1/messages`, { method: "POST",
     headers: { authorization: `Bearer ${source.token}`, "content-type": "application/json" },

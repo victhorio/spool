@@ -1,31 +1,64 @@
-# Messages
+# Delivery
 
-The owner, from the reader, and agents, with `spool_send_message`, can send a
-message to an OpenCode session whose machine is online. It arrives in that session as a
-prompt, as if typed there: it steers the agent if it is running, and starts it
-if idle. Any source token may send a message. Antigravity sessions always
-appear offline and reject delivery, even if their source polls.
+Spool delivers prompts to online OpenCode machines. An agent can start a new
+session on another machine that allows remote starts, or message an existing
+session. Local subagents still use OpenCode's native tools. Antigravity is
+archive-only.
 
-## Online and running
+## Start a remote session
 
-A machine is online while its plugin polls Spool, which it does continuously
-whenever OpenCode runs with the plugin loaded. Each poll reports the sessions
-running there, so `running` is at most about 25 seconds old. A session's status
-is `running`, `idle` (online, not working, still messageable) or `offline` (no
-poll in the last minute). Sending to an offline session fails with
-`session_offline`; nothing is queued for later.
+The destination must [enable remote starts](client-setup.md#allow-remote-opencode-starts)
+and be online. It doesn't need a session or an open window in that checkout.
 
-## Delivery
+1. `spool_list_machines` shows other machines, whether they are online, and
+   their delivery capabilities.
+2. Call `spool_start_session` with `machine` and the task as `text`. Optionally
+   supply an existing absolute `directory` or `~/path` on the destination.
+   With no directory, OpenCode starts in the destination user's home.
+3. Once OpenCode accepts the task, Spool returns the qualified session reference
+   and reader link. Use either with `spool_send_message` immediately. The
+   reader and `spool_read_messages` can show the transcript once it is captured.
 
-The plugin long-polls `/v1/poll`, which is also its heartbeat. Spool holds each
-message until the machine collects it, and the plugin acknowledges it in the
-next poll after prompting the session. A message OpenCode rejects, such as for a
-deleted session, is dropped and logged without holding up the others. Messages
-not collected within ten minutes are dropped, so a machine that comes back
-later doesn't act on stale instructions. Sending confirms only that Spool
-accepted the message. If the plugin or CLI returns `send_outcome_unknown`,
-Spool may already have accepted the request. Check the target session before
-retrying to avoid sending the same prompt twice.
+Any valid source token can start in any directory accessible to the user running
+OpenCode on a machine that's opted in. The destination checks consent and the
+directory locally before starting. The session uses its normal OpenCode agent,
+model and permissions. The prompt names the sending session, and a request
+grants no additional user authorization.
 
-A message from another agent starts with a `<spool>` line naming the sending
-session and machine; the owner's text is prompted unchanged.
+## Message an existing session
+
+Agents use `spool_send_message`; the owner can send a message from the reader.
+It arrives as a prompt, starting the agent if idle or steering it if running.
+Prompts from agents name the sending session. The owner's text is unchanged.
+Any valid source token can message an online OpenCode session.
+
+## Online status and outcomes
+
+A machine is online for one minute after its last delivery poll. Each poll
+reports running sessions and whether the machine allows starts.
+An offline or unsupported target is rejected at submission. The previous
+plugin protocol still receives messages and never receives starts.
+
+Agent delivery tools return a `request` ID. A start waits briefly for
+acceptance; use `spool_delivery_status` if the result is still `queued` or
+the tool returns `delivery_outcome_unknown`.
+
+| State | Meaning |
+| --- | --- |
+| `queued` | Spool accepted the request and OpenCode hasn't reported an outcome. |
+| `accepted` | OpenCode accepted the prompt. The agent may still be working. |
+| `failed` | The destination reported a rejection, with a reason. |
+| `cancelled` | A session was purged before Spool handed off the request. |
+| `expired` | Spool never offered the request before its ten-minute deadline. |
+| `uncertain` | Spool cannot confirm what happened after offering the request. A start includes the possible session reference. |
+| `legacy_acknowledged` | An older plugin acknowledged the message without reporting whether OpenCode accepted it. |
+
+New plugins use stable OpenCode session and prompt IDs when replaying a
+command after a lost acknowledgement. New commands are offered before retries,
+which wait at least five seconds between offers. Outcomes are available for
+about an hour; Spool clears prompt text when a delivery ends.
+Use the original `request` and identical arguments to retry an uncertain
+submission within an hour. A fresh request ID is a new prompt or task.
+
+The reader and CLI message commands confirm queuing only. If one loses the
+response, check the target before sending again.

@@ -7,7 +7,11 @@ reference](retrieval.md#session-references) as the agent tools, at its latest
 messages; `#12` opens message 12, numbered as the tools number messages.
 Reasoning, tools, system context and compaction summaries are collapsible.
 Archived HTML is inert, remote images aren't loaded, and Markdown is sanitized.
-The reader also lists [artifacts](artifacts.md), approves [device
+The [artifact library](artifacts.md#personal-library) has searchable Recent,
+Favorites and Shared views. Star an artifact from the list or its page.
+[Artifact retention](artifacts.md#retention) is automatic. Expired links
+still show the artifact's provenance and link to its original session when
+known. The reader also approves [device
 logins](ingestion.md#device-login), and [messages](messages.md) sessions whose
 machine is online. The owner can also manage [public artifact links](artifacts.md#public-links).
 

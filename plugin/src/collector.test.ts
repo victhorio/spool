@@ -21,8 +21,8 @@ interface Upload {
 function delivery(request: Request): Promise<Response> | undefined {
   const pathname = new URL(request.url).pathname
   if (pathname === "/api/session/active") return Promise.resolve(Response.json({ data: {} }))
-  if (pathname === "/v1/poll") return new Promise((resolve) => {
-    request.signal.addEventListener("abort", () => resolve(Response.json({ messages: [] })), { once: true })
+  if (pathname === "/v1/delivery/poll") return new Promise((resolve) => {
+    request.signal.addEventListener("abort", () => resolve(Response.json({ commands: [] })), { once: true })
   })
 }
 

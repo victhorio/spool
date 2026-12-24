@@ -1,13 +1,3 @@
-.artifact-share-heading {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin: -3px 0 7px;
-}
-.artifact-share-heading .conversation-project {
-  margin: 0;
-}
 .share-control,
 .share-primary,
 .share-revoke {

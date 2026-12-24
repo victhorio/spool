@@ -1,12 +1,11 @@
 use std::{collections::HashMap, ops::Range};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use lol_html::{HtmlRewriter, MemorySettings, Settings, element};
 use ring::hmac;
 use uuid::Uuid;
 
 use super::{
-    super::{MAX_SIZE, valid_artifact_id},
+    super::{MAX_SIZE, references::visit_html_attributes, valid_artifact_id},
     ShareOrigin,
 };
 
@@ -54,60 +53,23 @@ impl ImageLinks {
 
     pub(super) fn rewrite(&self, html: &str, origin: &ShareOrigin) -> Option<String> {
         let mut references = Vec::new();
-        let mut has_base = false;
-        let settings = Settings::new()
-            .with_memory_settings(MemorySettings::new().with_max_allowed_memory_usage(MAX_SIZE))
-            .append_element_content_handler(element!(
-                "img[src], img[srcset], picture source[srcset], a[href], base[href]",
-                |element| {
-                    let tag = element.tag_name();
-                    if tag == "base" {
-                        has_base = true;
-                        return Ok(());
-                    }
-                    let names: &[&str] = match tag.as_str() {
-                        "img" => &["src", "srcset"],
-                        "source" => &["srcset"],
-                        _ => &["href"],
-                    };
-                    for &name in names {
-                        let Some(value) = element
-                            .attributes()
-                            .iter()
-                            .find(|attr| attr.name() == name)
-                            .and_then(|attr| attr.value_source_location())
-                            .map(|loc| loc.bytes())
-                        else {
-                            continue;
-                        };
-                        let mut record = |offset: Range<usize>| {
-                            let start = value.start + offset.start;
-                            let candidate = &html[start..value.start + offset.end];
-                            if let Some((id, len, relative)) =
-                                image_reference(candidate, origin.reader_url.as_deref())
-                            {
-                                references.push(Reference {
-                                    id,
-                                    range: start..start + len,
-                                    relative,
-                                    anchor: tag == "a",
-                                });
-                            }
-                        };
-                        let raw = &html[value.clone()];
-                        if name == "srcset" {
-                            srcset_urls(raw, record);
-                        } else {
-                            let start = raw.len() - raw.trim_ascii_start().len();
-                            record(start..start + raw.trim_ascii().len());
-                        }
-                    }
-                    Ok(())
+        let has_base = visit_html_attributes(html, |attribute| {
+            let value = &html[attribute.range.clone()];
+            attribute.urls(value, |range| {
+                let start = attribute.range.start + range.start;
+                if let Some((id, len, relative)) =
+                    image_reference(&value[range], origin.reader_url.as_deref())
+                {
+                    references.push(Reference {
+                        id,
+                        range: start..start + len,
+                        relative,
+                        anchor: attribute.anchor,
+                    });
                 }
-            ));
-        let mut parser = HtmlRewriter::new(settings, |_: &[u8]| {});
-        parser.write(html.as_bytes()).ok()?;
-        parser.end().ok()?;
+            });
+        })
+        .ok()?;
 
         // With an authored base URL, a root-relative path need not refer to Spool.
         references.retain(|reference| !has_base || !reference.relative);
@@ -157,37 +119,6 @@ fn image_reference<'a>(value: &'a str, reader: Option<&str>) -> Option<(&'a str,
     valid_artifact_id(id).then_some((id, url.len(), relative))
 }
 
-// Locate candidate URLs without splitting commas inside data URLs or descriptors.
-fn srcset_urls(value: &str, mut visit: impl FnMut(Range<usize>)) {
-    let mut remaining = value;
-    loop {
-        remaining = remaining.trim_start_matches(|ch: char| ch.is_ascii_whitespace() || ch == ',');
-        if remaining.is_empty() {
-            return;
-        }
-        let start = value.len() - remaining.len();
-        let end = remaining
-            .find(|ch: char| ch.is_ascii_whitespace())
-            .unwrap_or(remaining.len());
-        let (url, descriptors) = remaining.split_at(end);
-        let candidate = url.trim_end_matches(',');
-        visit(start..start + candidate.len());
-        remaining = descriptors;
-        if candidate.len() == url.len() {
-            let mut in_parens = false;
-            let comma = remaining.find(|ch| {
-                match ch {
-                    '(' => in_parens = true,
-                    ')' => in_parens = false,
-                    _ => {}
-                }
-                ch == ',' && !in_parens
-            });
-            remaining = comma.map_or("", |comma| &remaining[comma + 1..]);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,7 +135,9 @@ mod tests {
         let public = links.url(&origin.url, "art_aaaaaaaaaaaa");
         let prefix = format!(
             "<!-- <img src={unused}> --><script>const html = '<img src={unused}>'</script> \
-             <a href={unused}>Other artifact</a><img src=https://other.example.test{image}>"
+             <a href={unused}>Other artifact</a><img src=https://other.example.test{image}> \
+             <img src='/artifacts/art&#95bbbbbbbbbbbb/content'> \
+             <img src='/artifacts/art_bbbbbb\tbbbbbb/content'>"
         );
         let input = format!(
             r#"{prefix}<img srcset="data:image/png;base64,YQ== 1x, {image}?size=2 2x" src={image}>"#

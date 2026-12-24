@@ -4,8 +4,8 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use spool_server::{
-    Access, Reader, ShareOrigin, admin, connect, connect_read, connect_search, migrate,
-    monitor_archive_reads, router,
+    Access, Reader, ShareOrigin, admin, connect, connect_read, connect_search, maintain_artifacts,
+    maintain_deliveries, migrate, monitor_archive_reads, router,
 };
 use uuid::Uuid;
 
@@ -34,7 +34,7 @@ enum Command {
         #[command(subcommand)]
         command: SessionCommand,
     },
-    /// Permanently remove artifacts using direct database access.
+    /// Inspect artifact retention or permanently remove an artifact.
     Artifact {
         #[command(subcommand)]
         command: ArtifactCommand,
@@ -43,7 +43,14 @@ enum Command {
 
 #[derive(Subcommand)]
 enum ArtifactCommand {
-    Purge { id: String },
+    Purge {
+        id: String,
+    },
+    /// Preview the next automatic cleanup batch without deleting anything.
+    Sweep {
+        #[arg(long, required = true)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -96,12 +103,14 @@ async fn main() -> anyhow::Result<()> {
                 listener.local_addr()?,
                 if enabled { "enabled" } else { "disabled" }
             );
-            let monitor = tokio::spawn(monitor_archive_reads(read.clone()));
+            let mut background = tokio::task::JoinSet::new();
+            background.spawn(monitor_archive_reads(read.clone()));
+            background.spawn(maintain_artifacts(pool.clone()));
+            background.spawn(maintain_deliveries(pool.clone()));
             let result = axum::serve(listener, app)
                 .with_graceful_shutdown(shutdown())
                 .await;
-            monitor.abort();
-            let _ = monitor.await;
+            background.shutdown().await;
             result?;
             tokio::join!(read.close(), search.close());
         }
@@ -141,6 +150,14 @@ async fn main() -> anyhow::Result<()> {
         } => {
             admin::purge_artifact(&pool, &id).await?;
             println!("{}", json!({"id": id, "deleted": true}));
+        }
+        Command::Artifact {
+            command: ArtifactCommand::Sweep { dry_run: _ },
+        } => {
+            println!(
+                "{}",
+                serde_json::to_string(&admin::preview_artifact_retention(&pool).await?)?
+            );
         }
     }
     pool.close().await;

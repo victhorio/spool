@@ -4,8 +4,8 @@ import { Service } from "@opencode/client/service"
 import type { Plugin } from "@opencode/plugin"
 import { Antigravity } from "./antigravity"
 import type { Config } from "./config"
+import { deliver } from "./delivery"
 import { SourceError, SyncError, errorCode, log } from "./log"
-import { deliver } from "./messages"
 import { digest, Sync } from "./sync"
 
 export class Collector {
@@ -47,7 +47,7 @@ export class Collector {
     this.running ??= Promise.all([
       this.opencode.run(),
       this.antigravity?.run(),
-      deliver(this.config, () => this.connect(), this.lifetime.signal),
+      deliver(this.config, () => this.connect(), this.lifetime.signal, (id) => this.opencode.mark(id, false)),
     ]).then(() => {})
     return async () => {
       events.abort()

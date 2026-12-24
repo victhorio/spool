@@ -6,7 +6,9 @@ const { Model, Plugin, Provider } = await import(sdk) as typeof import("../../pl
 export const providerID = "spool-retrieval-fixture"
 export const toolNames = ["spool_find_sessions", "spool_search_messages", "spool_read_messages",
   "spool_create_artifact", "spool_update_artifact", "spool_edit_artifact", "spool_find_artifacts", "spool_read_artifact",
-  "spool_send_message"]
+  "spool_send_message", "spool_list_machines", "spool_start_session", "spool_delivery_status"]
+export const remoteTask = "Perform the synthetic remote delivery task."
+export const remoteFollowUp = "Continue the synthetic task with this follow-up."
 
 export default Plugin.define({
   id: "spool-retrieval-fixture",
@@ -15,7 +17,7 @@ export default Plugin.define({
     await ctx.provider.transform((providers) => {
       providers.add({
         info: { ...Provider.Info.empty(provider), activation: "enabled", package: "aisdk:spool-retrieval-fixture" },
-        models: ["scripted", "availability"].map((id) => Model.Info.default(provider, Model.ID.make(id))),
+        models: ["scripted", "availability", "delivery"].map((id) => Model.Info.default(provider, Model.ID.make(id))),
       })
     })
     await ctx.aisdk.hook("sdk", (event) => {
@@ -59,6 +61,19 @@ export default Plugin.define({
           }
           const events = (() => {
             if (event.model.id === "availability") return text(JSON.stringify({ tools: available }))
+            if (event.model.id === "delivery") {
+              if (!results.length) return call("spool_list_machines", {})
+              const found = JSON.parse(resultText("spool_list_machines"))
+              const destination = found.machines.find((machine: { capabilities: string[] }) => machine.capabilities.includes("start"))
+              assert.ok(destination, "No opted-in machine")
+              if (results.length === 1) return call("spool_start_session", { machine: destination.machine, directory: "~/checkout-link", text: remoteTask })
+              const started = JSON.parse(resultText("spool_start_session"))
+              assert.equal(started.state, "accepted", JSON.stringify(started))
+              if (results.length === 2) return call("spool_send_message", { session: started.url, text: remoteFollowUp })
+              const sent = JSON.parse(resultText("spool_send_message"))
+              assert.ok(["queued", "accepted"].includes(sent.state), JSON.stringify(sent))
+              return text(JSON.stringify({ started, sent }))
+            }
             for (const name of ["skill", ...toolNames]) assert.ok(available.includes(name), `${name} missing from General model context`)
             if (!results.some((part) => part.toolName === "skill")) return call("skill", { id: "spool.searching-sessions" })
             assert.match(resultText("skill"), /instructions for that session, not for this one/)

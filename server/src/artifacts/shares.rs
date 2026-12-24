@@ -18,7 +18,7 @@ use tokio::{
 use tower::{ServiceExt, service_fn};
 use uuid::Uuid;
 
-use super::{Body, artifact_id};
+use super::{artifact_id, content::Body};
 use crate::{
     error::ApiError,
     request::{self, Path},

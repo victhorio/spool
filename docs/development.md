@@ -44,7 +44,9 @@ disposable PostgreSQL superuser; each test creates and drops its own database.
 `bun run retrieval:validate` checks repository capture with real Git checkouts,
 worktrees and clones, and runs the actual General agent loop through skill
 loading and the retrieval tools with a scripted model. It verifies schemas,
-permissions and evidence delivery, not a model's choices.
+permissions and evidence delivery. Two isolated OpenCode hosts exercise
+remote starts, immediate follow-ups and replay after a lost acknowledgement
+and restart. The script controls the model's choices.
 
 `bun run web:validate` builds the reader and runs Playwright in installed Google
 Chrome, with a disposable profile, against a synthetic archive and a synthetic

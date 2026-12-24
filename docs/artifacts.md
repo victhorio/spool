@@ -19,6 +19,47 @@ on, so a concurrent change fails with `revision_conflict` instead of being lost.
 Any source may update any artifact, and there is no agent delete. The artifacts
 a source created count against its 1 GiB quota, whoever updates them later.
 
+## Personal library
+
+**Recent** shows the latest published and updated artifacts. Images embedded
+in other artifacts stay out of the unfiltered list unless favorited or shared.
+Standalone images still appear, and a title search or direct link can find any
+image. **Favorites** and **Shared** each have their own search. Use the star
+beside an artifact or on its page to keep it in Favorites, independently of
+whether it has a public link.
+
+## Retention
+
+A never-opened artifact is eligible to expire 48 hours after publication.
+Opening its page in the signed-in reader keeps it for 60 days from its latest
+visit. A visit counts when the artifact page is visible and has loaded
+successfully; raw links, embedded images, public links, and agent reads don't
+count. Visits and favorites don't change the artifact's revision or its position
+in Recent.
+
+Artifacts already in Spool when the library migration runs get 60 days of
+grace without being marked opened. Favorites and artifacts with active public
+links don't expire. Images referenced by surviving artifacts remain available
+for as long as their documents need them, even when an image has never been
+opened directly. Markdown image references and HTML image attributes,
+including `srcset`, are indexed. The service also conservatively retains
+literal artifact IDs in Markdown, HTML and SVG, including HTML CSS or scripts.
+That index never grants public access.
+
+When an artifact expires, Spool removes its content and its quota usage. The
+original private link still shows its title, source, creation and expiration
+dates, and a link to its originating session when known. Agent reads at that
+ID return metadata with `expired_at` and no content; an unknown ID still
+returns `not_found`. Expired artifacts don't appear in library or agent search
+results. They can't be updated, shared or restored.
+
+Spool indexes existing image references on startup in bounded batches. Once
+the index is ready, it checks once a minute and expires up to 100 eligible
+artifacts per pass. Run `spool-server artifact sweep --dry-run` to inspect the
+next batch without changing the archive. If it reports `references_pending`,
+cleanup is waiting for the index. An aged image may become eligible on a later
+pass after its last referring document expires.
+
 ## Trust
 
 Artifacts come from the owner's own agents, which already act with the owner's
@@ -28,8 +69,11 @@ forbids framing by other sites. Creating an artifact from a `path` reads the
 file with the OpenCode process's own access, outside OpenCode's file
 permissions, and any source token can then read it.
 
-`spool-server artifact purge <id>` deletes an artifact; purging a session also
-deletes the artifacts it created.
+`spool-server artifact purge <id>` permanently removes a live or expired
+artifact, including its identity and provenance. Purging a session also
+permanently removes the artifacts it created. These explicit operations
+bypass grace periods, favorites, shares, and image reference protection.
+They can invalidate links and break images in surviving documents.
 
 ## Public links
 

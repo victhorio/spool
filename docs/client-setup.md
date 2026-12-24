@@ -64,6 +64,26 @@ or by its UUID with `spool_find_sessions`. Antigravity sessions are read-only.
 `bun run install-plugin --no-antigravity` stops collection and keeps the
 token and archived sessions. Use the same alias to re-enable it.
 
+## Allow remote OpenCode starts
+
+On the destination, run the installer as the user running OpenCode:
+
+```sh
+bun run install-plugin --allow-remote-starts
+```
+
+On first install, also supply the usual URL and source alias. The flag creates
+`~/.config/spool/allow-remote-starts`, which persists across upgrades. Remove
+that file to disable starts. The plugin checks it before advertising support
+and again before acting on each start.
+
+Enabling remote starts lets **any valid Spool source token** start a session in
+any directory accessible to the user running OpenCode on this machine. The
+session uses the destination's normal agent, model, and permissions. OpenCode
+must be running with Spool loaded; the requested directory need not be open.
+From another machine, call `spool_list_machines` to verify the `start`
+capability. See [Delivery](messages.md).
+
 ## Verify
 
 This read-only probe checks network and token, sending the token from its file

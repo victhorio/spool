@@ -23,10 +23,10 @@ export async function packPlugin(root: string): Promise<string> {
 }
 
 export async function startOpenCode(root: string, plugin: string, options: Record<string, unknown>, signal: AbortSignal,
-  extraPlugins: { package: string; options?: Record<string, unknown> }[] = []) {
+  extraPlugins: { package: string; options?: Record<string, unknown> }[] = [], settings: Record<string, unknown> = {}) {
   signal.throwIfAborted()
   await Promise.all(["home", "config", "state", "data", "cache", "tmp", "project-a", "project-b"].map((name) => mkdir(path.join(root, name), { recursive: true })))
-  await Bun.write(path.join(root, "config", "opencode.json"), JSON.stringify({ plugins: [{ package: plugin, options }, ...extraPlugins] }))
+  await Bun.write(path.join(root, "config", "opencode.json"), JSON.stringify({ ...settings, plugins: [{ package: plugin, options }, ...extraPlugins] }))
   const cwd = path.join(root, "home")
   const env = {
     PATH: process.env.PATH,

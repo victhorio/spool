@@ -910,8 +910,46 @@ pre code {
   box-shadow: 0 1px 2px #0002;
   font-weight: 600;
 }
+.artifact-filters {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2px;
+  margin-top: 8px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--block);
+}
+.artifact-filters button {
+  min-height: 30px;
+  border-radius: 5px;
+  font-size: 12px;
+  font-weight: 550;
+  text-align: center;
+  color: var(--muted);
+}
+.artifact-filters button:hover {
+  color: var(--ink);
+}
+.artifact-filters button[aria-pressed="true"] {
+  background: var(--paper);
+  box-shadow: 0 1px 2px #0002;
+  color: var(--ink);
+}
+.artifact-entry {
+  display: flex;
+  align-items: center;
+  border-radius: 5px;
+  min-width: 0;
+}
+.artifact-entry:has(.selected) {
+  background: var(--hover);
+}
+.artifact-entry:hover:not(:has(.selected)) {
+  background: var(--block);
+}
 .artifact-row {
   align-items: flex-start;
+  flex: 1;
 }
 .artifact-row > .archive-icon {
   margin-top: 2px;
@@ -929,6 +967,57 @@ pre code {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.artifact-star {
+  flex: none;
+  width: 40px;
+  height: 40px;
+}
+.artifact-star svg {
+  fill: none;
+}
+.artifact-star[aria-pressed="true"] {
+  color: var(--ink);
+}
+.artifact-star[aria-pressed="true"] svg {
+  fill: currentColor;
+}
+.artifact-heading {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 5px 12px;
+  min-height: 40px;
+  margin-bottom: 7px;
+}
+.artifact-heading .conversation-project {
+  margin: 0;
+}
+.artifact-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.artifact-action-error {
+  grid-column: 1 / -1;
+  justify-self: end;
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+.artifact-expired {
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.artifact-expired h2 {
+  margin: 0 0 7px;
+  font-size: 16px;
+}
+.artifact-expired p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 14px;
 }
 .artifact .prose {
   font-size: 15px;

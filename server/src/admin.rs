@@ -3,7 +3,9 @@ use serde::Serialize;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::{auth, reference::valid_id};
+use crate::{artifacts::retention::begin_write, auth, delivery, reference::valid_id};
+
+pub use crate::artifacts::retention::preview as preview_artifact_retention;
 
 #[derive(Serialize)]
 pub struct Credential {
@@ -42,15 +44,18 @@ pub async fn rotate_source(pool: &PgPool, source_id: Uuid) -> anyhow::Result<Cre
 }
 
 pub async fn revoke_source(pool: &PgPool, source_id: Uuid) -> anyhow::Result<()> {
+    let mut tx = pool.begin().await?;
     let updated =
         sqlx::query("UPDATE sources SET revoked_at = COALESCE(revoked_at, now()) WHERE id = $1")
             .bind(source_id)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?
             .rows_affected();
     if updated == 0 {
         bail!("source not found");
     }
+    delivery::cancel_pending(&mut tx, source_id, None).await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -58,7 +63,8 @@ pub async fn purge_session(pool: &PgPool, source: Uuid, session: &str) -> anyhow
     if !valid_id(session) {
         bail!("invalid session ID");
     }
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_write(pool).await?;
+    delivery::cancel_pending(&mut tx, source, Some(session)).await?;
     let created = sqlx::query(
         "INSERT INTO sessions (source_id, session_id, revision, format, deleted_at) \
          VALUES ($1, $2, 1, 'opencode.v2', now()) ON CONFLICT (source_id, session_id) DO NOTHING",
@@ -86,6 +92,11 @@ pub async fn purge_session(pool: &PgPool, source: Uuid, session: &str) -> anyhow
         .bind(session)
         .execute(&mut *tx)
         .await?;
+    sqlx::query("DELETE FROM expired_artifacts WHERE source_id = $1 AND session_id = $2")
+        .bind(source)
+        .bind(session)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM messages WHERE source_id = $1 AND session_id = $2")
         .bind(source)
         .bind(session)
@@ -107,13 +118,20 @@ pub async fn purge_session(pool: &PgPool, source: Uuid, session: &str) -> anyhow
 }
 
 pub async fn purge_artifact(pool: &PgPool, id: &str) -> anyhow::Result<()> {
+    let mut tx = begin_write(pool).await?;
     let deleted = sqlx::query("DELETE FROM artifacts WHERE id = $1")
         .bind(id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
-    if deleted == 0 {
+    let expired = sqlx::query("DELETE FROM expired_artifacts WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if deleted + expired == 0 {
         bail!("artifact not found");
     }
+    tx.commit().await?;
     Ok(())
 }

@@ -1,9 +1,10 @@
 # Spool
 
 Spool archives coding-agent sessions across machines, starting with OpenCode.
-It captures sessions and provides a browser and agent search/read tools, holds
-artifacts (documents agents publish for people to read), and delivers messages
-from the owner and agents to sessions on machines that are online.
+The archive preserves sessions even when their machines disappear. The artifact
+library keeps documents according to owner activity, favorites, shares and
+embedded images. Delivery reaches online OpenCode plugins to message existing
+sessions or start new ones on machines that allow remote starts.
 Built-in reader-agent orchestration and session resume remain out of scope.
 
 ## Architecture
@@ -44,7 +45,7 @@ integration checks.
   session references.
 - [Browser](docs/browser.md): the reader and its access boundary.
 - [Artifacts](docs/artifacts.md): documents agents publish for people to read.
-- [Messages](docs/messages.md): messaging sessions on online machines.
+- [Delivery](docs/messages.md): messaging and starting remote sessions.
 - [CLI](docs/cli.md): searching, reading and messaging without OpenCode.
 - [Development](docs/development.md): the isolated local stack and validation.
 - [Deployment](docs/deployment.md): production on Railway and Cloudflare.

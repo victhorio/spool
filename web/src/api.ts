@@ -55,12 +55,10 @@ export interface Artifact {
   session_id: string | null
   created_at: string
   updated_at: string
+  expired_at?: undefined
 }
 
-export interface ArtifactPage {
-  artifacts: Artifact[]
-  next_cursor: string | null
-}
+export type ExpiredArtifact = Omit<Artifact, "expired_at"> & { expired_at: string }
 
 /**
  * Calls the reader's own API. An expired Cloudflare Access session redirects

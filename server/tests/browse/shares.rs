@@ -87,6 +87,7 @@ pub(super) async fn contract(owner: &Client, url: &str, pool: &PgPool) {
         .unwrap();
     let mut expected = json!({"artifact":artifact,"sharing":true});
     expected["artifact"]["has_public_link"] = json!(true);
+    expected["artifact"]["favorite"] = json!(false);
     assert_eq!(shown, expected);
 
     let path = format!("{url}/a/{token}");
