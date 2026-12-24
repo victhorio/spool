@@ -15,6 +15,26 @@ Spool keeps sessions after they are deleted locally, so it may hold their only
 copy. Railway backs up the PostgreSQL volume daily, kept 6 days, and weekly,
 kept 27 days. Purged and expired content can remain in backups for up to 27 days.
 
+## Remote model selection (migration 12)
+
+Deploy the server before updating plugins. Migration 12 adds two columns
+with defaults compatible with existing rows. Wait for the previous server
+to stop before updating either plugin: it rejects the new poll field.
+Update the destination first and check for `start_with_model` from the
+sending machine. Existing machine consent and default starts carry over.
+
+Keep migration 12 **and the model-aware delivery handlers** in any recovery
+build. Older handlers reject upgraded polls and can hand off a queued start
+without its requested model. The model-aware server supports both plugin
+versions. If reverting plugins, stop new model-specific submissions on all
+senders first. Keep destinations online and updated until this count is zero:
+
+```sql
+SELECT count(*) FROM deliveries WHERE model IS NOT NULL AND outcome IS NULL;
+```
+
+Then downgrade destinations. Check uncertain outcomes before resubmitting.
+
 ## Artifact library and remote sessions
 
 Stop old writers before migration 10. It queues existing documents for

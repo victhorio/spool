@@ -1,9 +1,9 @@
 import assert from "node:assert/strict"
+import { providerID, remoteModelID, remoteModelRef, remoteVariant } from "./models"
 // The host supplies this public module; only its types use the production plugin's pinned SDK.
 const sdk = "@opencode/plugin"
 const { Model, Plugin, Provider } = await import(sdk) as typeof import("../../plugin/node_modules/@opencode/plugin/dist/promise/index.js")
 
-export const providerID = "spool-retrieval-fixture"
 export const toolNames = ["spool_find_sessions", "spool_search_messages", "spool_read_messages",
   "spool_create_artifact", "spool_update_artifact", "spool_edit_artifact", "spool_find_artifacts", "spool_read_artifact",
   "spool_send_message", "spool_list_machines", "spool_start_session", "spool_delivery_status"]
@@ -15,9 +15,14 @@ export default Plugin.define({
   async setup(ctx) {
     const provider = Provider.ID.make(providerID)
     await ctx.provider.transform((providers) => {
+      const models = ["scripted", "availability", "delivery"].map((id) => Model.Info.default(provider, Model.ID.make(id)))
+      const remote = {
+        ...Model.Info.default(provider, Model.ID.make(remoteModelID)),
+        variants: [{ id: Model.VariantID.make(remoteVariant), settings: { temperature: 0.25 } }],
+      }
       providers.add({
         info: { ...Provider.Info.empty(provider), activation: "enabled", package: "aisdk:spool-retrieval-fixture" },
-        models: ["scripted", "availability", "delivery"].map((id) => Model.Info.default(provider, Model.ID.make(id))),
+        models: ctx.location.directory === ctx.options.remoteModelDirectory ? [...models, remote] : models,
       })
     })
     await ctx.aisdk.hook("sdk", (event) => {
@@ -61,12 +66,15 @@ export default Plugin.define({
           }
           const events = (() => {
             if (event.model.id === "availability") return text(JSON.stringify({ tools: available }))
+            if (event.model.id === remoteModelID) return text("The synthetic remote task was delivered.")
             if (event.model.id === "delivery") {
               if (!results.length) return call("spool_list_machines", {})
               const found = JSON.parse(resultText("spool_list_machines"))
-              const destination = found.machines.find((machine: { capabilities: string[] }) => machine.capabilities.includes("start"))
+              const destination = found.machines.find((machine: { capabilities: string[] }) => machine.capabilities.includes("start_with_model"))
               assert.ok(destination, "No opted-in machine")
-              if (results.length === 1) return call("spool_start_session", { machine: destination.machine, directory: "~/checkout-link", text: remoteTask })
+              if (results.length === 1) return call("spool_start_session", {
+                machine: destination.machine, directory: "~/checkout-link", text: remoteTask, model: remoteModelRef,
+              })
               const started = JSON.parse(resultText("spool_start_session"))
               assert.equal(started.state, "accepted", JSON.stringify(started))
               if (results.length === 2) return call("spool_send_message", { session: started.url, text: remoteFollowUp })

@@ -9,6 +9,7 @@ import { packPlugin, startOpenCode } from "./opencode"
 import { agentQuery, evidence, longText, needle, seed, location, type Host } from "./retrieval-fixture/conversations"
 import { RetrievalRuntime } from "./retrieval-fixture/runtime"
 import { DeliveryFixture, type DeliveryResult } from "./retrieval-fixture/delivery"
+import { providerID } from "./retrieval-fixture/models"
 
 interface Source { source_id: string; token: string; alias?: string }
 interface FoundSession { session: string; repository: string | null; revision: string; captured_at: string; message_count: number; status: string; match: { index: number; excerpt: string; read_cursor: string } | null }
@@ -35,16 +36,18 @@ const quote = (text: string) => `'${text.replaceAll("'", "''")}'`
 const pass = (name: string) => { cases.push(name); console.log(`PASS ${name}`) }
 
 let plugin: Promise<string> | undefined
-async function host(label: string, source: Source, proxy?: string) {
+async function host(label: string, source: Source, proxy?: string, registerRemoteModel = true) {
   const tokenFile = path.join(root, `${label}.token`)
   await Bun.write(tokenFile, source.token)
   await chmod(tokenFile, 0o600)
   plugin ??= packPlugin(root)
-  const value = await startOpenCode(path.join(root, label), await plugin, {
+  const hostRoot = path.join(root, label)
+  const value = await startOpenCode(hostRoot, await plugin, {
     url: proxy ?? runtime.url, tokenFile, ...(source.alias ? { sourceAlias: source.alias } : {}),
   }, runtime.signal, [{ package: path.join(repository, "dev", "retrieval-fixture"),
-    options: { query: agentQuery, expectedText: evidence } }],
-  { model: "spool-retrieval-fixture/availability" })
+    options: { query: agentQuery, expectedText: evidence,
+      ...(registerRemoteModel ? { remoteModelDirectory: path.join(hostRoot, "project-b") } : {}) } }],
+  { model: `${providerID}/availability` })
   hosts.push(value)
   return value
 }
@@ -98,7 +101,7 @@ async function findAll(host: Host, input: Record<string, JsonValue>) {
 
 async function agent(host: Host, id: "general" | "explore", model = "availability") {
   const session = await host.client.session.create({ title: `Synthetic ${id} ${model}`, agent: id,
-    model: { providerID: "spool-retrieval-fixture", id: model }, location: location(host) })
+    model: { providerID, id: model }, location: location(host) })
   await host.client.session.prompt({ sessionID: session.id, text: "Run the deterministic synthetic retrieval validation. Do not use a live model." })
   await host.client.experimental.session.wait({ sessionID: session.id })
   const result = await host.client.experimental.session.export({ sessionID: session.id })
@@ -273,7 +276,7 @@ try {
 
   // A session on the first machine, using the fixture model so delivery runs a real agent loop without a live model.
   const target = await first.client.session.create({ title: "Synthetic message target", agent: "general",
-    model: { providerID: "spool-retrieval-fixture", id: "availability" }, location: location(first) })
+    model: { providerID, id: "availability" }, location: location(first) })
   await first.client.session.prompt({ sessionID: target.id, text: "Start the synthetic message target." })
   await first.client.experimental.session.wait({ sessionID: target.id })
   await converged(first, primary, target.id)
@@ -306,7 +309,7 @@ try {
     runAgent: () => agent(first, "general", "delivery"),
     restart: async () => {
       await second.stop()
-      second = await host("opencode-second", secondary, delivery.url)
+      second = await host("opencode-second", secondary, delivery.url, false)
       await activate(second, clone)
       return second
     },
@@ -354,8 +357,8 @@ try {
   assert.equal(offline.error.code, "session_offline", "a machine that does not poll is offline")
   const offlineStart = await execute<{ error: { code: string } }>(first, "spool_start_session", { machine: legacy.source_id, text: "Hello" })
   assert.equal(offlineStart.error.code, "machine_offline")
-  await delivery.verifyLegacy({ first, execute, source: legacy, session: legacyID })
-  pass("an online legacy plugin keeps receiving messages, reports its legacy acknowledgement, and cannot receive a remote start")
+  await delivery.verifyOlderClients({ first, execute, source: legacy, session: legacyID })
+  pass("legacy messages still acknowledge; an earlier typed plugin advertises starts and rejects explicit model selection")
   const coverage = (await tool<Found>(first, "find", {})).coverage
   assert.equal(coverage.total_sessions - coverage.indexed_sessions, 1)
   pass("legacy raw archives report not_indexed and incomplete coverage without fabricating evidence")

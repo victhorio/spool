@@ -1,11 +1,11 @@
 import { type Archive, archiveFetch, boundedText } from "./archive"
 import { validSourceAlias, validUUID } from "./config"
 import { ambiguous, readerLink, validSession } from "./reference"
-import { validRemoteDirectory } from "./remote-starts"
+import { maxRemoteModelBytes, parseRemoteModel, validRemoteDirectory } from "./remote-starts"
 import { type Tool, toolError } from "./tools"
 
 const passed = ["malformed_request", "not_found", "session_offline", "unauthorized"]
-const trackedErrors = [...passed, "machine_not_found", "machine_offline", "start_unsupported", "start_disabled", "same_machine",
+const trackedErrors = [...passed, "machine_not_found", "machine_offline", "start_unsupported", "start_disabled", "model_selection_unsupported", "same_machine",
   "target_unavailable", "request_conflict", "request_expired", "request_clock_skew", "session_purged"]
 
 function object(input: unknown, keys: string[]): Record<string, unknown> | undefined {
@@ -100,7 +100,7 @@ export function messageTools(archive: Archive): Tool[] {
     },
   }, {
     name: "list_machines",
-    description: "Discover other machines, whether they are online, and whether they accept messages and remote OpenCode starts.",
+    description: "Discover other machines, whether they are online, and whether they support messages, remote starts, or remote starts with an explicit model.",
     input: {
       type: "object", additionalProperties: false,
       properties: { machine: machineProperty },
@@ -118,16 +118,19 @@ export function messageTools(archive: Archive): Tool[] {
       properties: {
         machine: machineProperty, text: textProperty, request: requestProperty,
         directory: { type: "string", description: "An existing absolute directory or ~/path on the destination. Defaults to the destination user's home." },
+        model: { type: "string", minLength: 3, maxLength: maxRemoteModelBytes,
+          description: "Exact model on the destination in provider/model#variant form (variant optional). Omit to use the destination's default." },
       },
     },
     run: async (input, context) => {
-      const value = object(input, ["machine", "directory", "text", "request"])
+      const value = object(input, ["machine", "directory", "text", "request", "model"])
       if (!value || !machineInput(value.machine) ||
           (value.directory !== undefined && !validRemoteDirectory(value.directory)) || !textInput(value.text) ||
-          (value.request !== undefined && !validUUID(value.request))) return toolError("malformed_request")
-      const { machine, directory, text } = value
+          (value.request !== undefined && !validUUID(value.request)) ||
+          (value.model !== undefined && !parseRemoteModel(value.model))) return toolError("malformed_request")
+      const { machine, directory, text, model } = value
       const id = (value.request ?? Bun.randomUUIDv7()).toLowerCase()
-      return tracked(archive, "start", { machine, directory, text, id, from: context.sessionID }, context.signal, id)
+      return tracked(archive, "start", { machine, directory, text, id, from: context.sessionID, model }, context.signal, id)
     },
   }, {
     name: "delivery_status",

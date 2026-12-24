@@ -46,15 +46,17 @@ pub(super) async fn heartbeat(
     protocol: Protocol,
     running: &[String],
     starts_enabled: bool,
+    model_selection: bool,
 ) -> Result<(), ApiError> {
     sqlx::query(
-        "INSERT INTO machine_presence (source_id, protocol, running, starts_enabled) VALUES ($1, $2, $3, $4) \
-         ON CONFLICT (source_id) DO UPDATE SET polled_at = now(), protocol = $2, running = $3, starts_enabled = $4",
+        "INSERT INTO machine_presence (source_id, protocol, running, starts_enabled, model_selection) VALUES ($1, $2, $3, $4, $5) \
+         ON CONFLICT (source_id) DO UPDATE SET polled_at = now(), protocol = $2, running = $3, starts_enabled = $4, model_selection = $5",
     )
     .bind(source)
     .bind(protocol as i16)
     .bind(running)
     .bind(starts_enabled)
+    .bind(model_selection)
     .execute(pool)
     .await
     .map_err(ApiError::database("delivery.heartbeat"))?;
@@ -68,6 +70,7 @@ pub(super) struct Machine {
     pub online: bool,
     pub protocol: Option<i16>,
     pub starts_enabled: bool,
+    pub model_selection: bool,
 }
 
 pub(super) async fn machines(
@@ -84,7 +87,7 @@ pub(super) async fn machines(
         "SELECT s.id, s.alias, coalesce(",
         online!(),
         ", false) AS online, \
-         p.protocol, coalesce(p.starts_enabled, false) AS starts_enabled \
+         p.protocol, coalesce(p.starts_enabled, false) AS starts_enabled, coalesce(p.model_selection, false) AS model_selection \
          FROM sources s LEFT JOIN machine_presence p ON p.source_id = s.id \
          WHERE s.revoked_at IS NULL AND s.id IS DISTINCT FROM $1 \
          AND (CASE WHEN $2::uuid IS NOT NULL THEN s.id = $2 \

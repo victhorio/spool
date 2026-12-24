@@ -97,6 +97,7 @@ enum Command<'a> {
     Start {
         session: &'a str,
         directory: Option<&'a str>,
+        model: Option<&'a str>,
         text: &'a str,
     },
 }
@@ -142,6 +143,7 @@ enum Outcome {
 #[serde(rename_all = "snake_case")]
 enum Failure {
     StartDisabled,
+    ModelUnavailable,
     DirectoryUnavailable,
     DirectoryChanged,
     SessionNotFound,
@@ -155,6 +157,7 @@ struct Pending {
     kind: Kind,
     session_id: String,
     directory: Option<String>,
+    model: Option<String>,
     text: String,
     sender_session_id: Option<String>,
     sender_name: Option<String>,
@@ -268,6 +271,7 @@ impl Mailbox {
         tracked: Tracked,
         machine: SourceName<'_>,
         directory: Option<&str>,
+        model: Option<&str>,
         text: &str,
         sender: Sender<'_>,
     ) -> Result<Receipt, ApiError> {
@@ -289,10 +293,14 @@ impl Mailbox {
             if !machine.starts_enabled {
                 return Err(conflict("start_disabled"));
             }
+            if model.is_some() && !machine.model_selection {
+                return Err(conflict("model_selection_unsupported"));
+            }
             let session = format!("ses_spool_{}", tracked.id.simple());
             let command = Command::Start {
                 session: &session,
                 directory,
+                model,
                 text,
             };
             self.enqueue_tracked(tracked, machine.id, command, sender, "target_unavailable")
@@ -352,13 +360,14 @@ impl Mailbox {
         sender: Option<Sender<'_>>,
         fingerprint: Option<&[u8]>,
     ) -> Result<Enqueue, ApiError> {
-        let (kind, session, directory, text) = match command {
-            Command::Message { session, text } => (Kind::Message, session, None, text),
+        let (kind, session, directory, model, text) = match command {
+            Command::Message { session, text } => (Kind::Message, session, None, None, text),
             Command::Start {
                 session,
                 directory,
+                model,
                 text,
-            } => (Kind::Start, session, directory, text),
+            } => (Kind::Start, session, directory, model, text),
         };
         let mut keys = vec![session_lock(destination, session)];
         if let Some((source, session)) = sender {
@@ -395,11 +404,12 @@ impl Mailbox {
         }
         // Hold both credentials through commit so revocation sees any new work.
         let inserted = sqlx::query(concat!(
-            "INSERT INTO deliveries (id, source_id, session_id, text, sender_source_id, sender_session_id, kind, directory, fingerprint) \
-             SELECT $1, p.source_id, $3, $4, $5, $6, $7, $8, $9 FROM machine_presence p \
+            "INSERT INTO deliveries (id, source_id, session_id, text, sender_source_id, sender_session_id, kind, directory, fingerprint, model) \
+             SELECT $1, p.source_id, $3, $4, $5, $6, $7, $8, $9, $10 FROM machine_presence p \
              JOIN sources s ON s.id = p.source_id JOIN sources sender ON sender.id = coalesce($5, s.id) \
              WHERE p.source_id = $2 AND s.revoked_at IS NULL AND sender.revoked_at IS NULL \
              AND ", online!(), " AND ($7 = 'message' OR p.starts_enabled) \
+             AND ($10::text IS NULL OR p.model_selection) \
              FOR SHARE OF s, sender \
              ON CONFLICT (id) DO NOTHING",
         ))
@@ -412,6 +422,7 @@ impl Mailbox {
         .bind(kind)
         .bind(directory)
         .bind(fingerprint)
+        .bind(model)
         .execute(&mut *tx)
         .await
         .map_err(ApiError::database("delivery.enqueue"))?
@@ -441,7 +452,7 @@ impl Mailbox {
              WHERE d.source_id = $1 AND d.offered_protocol = $3 AND d.outcome IS NULL \
              ORDER BY d.id FOR UPDATE OF d) \
              UPDATE deliveries d SET outcome = a.result->>'state', failure = a.result->>'code', \
-             text = NULL, directory = NULL FROM acknowledged a WHERE d.id = a.id",
+             text = NULL, directory = NULL, model = NULL FROM acknowledged a WHERE d.id = a.id",
         )
         .bind(source)
         .bind(DbJson(outcomes))
@@ -473,7 +484,12 @@ impl Mailbox {
         Ok(())
     }
 
-    async fn collect(&self, source: Uuid, protocol: Protocol) -> Result<Vec<Pending>, ApiError> {
+    async fn collect(
+        &self,
+        source: Uuid,
+        protocol: Protocol,
+        model_selection: bool,
+    ) -> Result<Vec<Pending>, ApiError> {
         let deadline = Instant::now() + POLL_WAIT;
         loop {
             let sent = self.sent.notified();
@@ -481,6 +497,7 @@ impl Mailbox {
             sent.as_mut().enable();
             // Pin work to the first protocol that sees it. Legacy plugins
             // can't distinguish an already submitted prompt from a new one.
+            // Check this poll's capabilities: an older poll may outlive an upgrade.
             let pending: Vec<Pending> = sqlx::query_as(concat!(
                 "WITH pending AS (SELECT d.id, d.offered_protocol IS NOT NULL AS replayed \
                  FROM deliveries d JOIN machine_presence p USING (source_id) \
@@ -490,12 +507,13 @@ impl Mailbox {
                  AND (d.offered_protocol IS NULL OR d.offered_protocol = $2) \
                  AND (d.offered_at IS NULL OR d.offered_at <= now() - make_interval(secs => $4)) \
                  AND ($5 OR d.kind = 'message') AND d.outcome IS NULL \
+                 AND ($6 OR d.model IS NULL) \
                  AND d.created_at > now() - ", delivery_age!(), " \
                  ORDER BY d.offered_at NULLS FIRST, d.created_at, d.id \
                  LIMIT $3 FOR UPDATE OF d SKIP LOCKED), \
                  offered AS (UPDATE deliveries d SET offered_protocol = $2, offered_at = now() FROM pending \
                  WHERE d.id = pending.id RETURNING d.*, pending.replayed) \
-                 SELECT d.id, d.kind, d.session_id, d.directory, d.text, d.sender_session_id, \
+                 SELECT d.id, d.kind, d.session_id, d.directory, d.model, d.text, d.sender_session_id, \
                  coalesce(sender.alias, sender.id::text) AS sender_name, d.replayed, \
                  (extract(epoch FROM d.created_at + ", delivery_age!(), " - now()) * 1000)::bigint AS expires_in_ms \
                  FROM offered d LEFT JOIN sources sender ON sender.id = d.sender_source_id \
@@ -506,6 +524,7 @@ impl Mailbox {
             .bind(BATCH)
             .bind(RETRY_SECONDS)
             .bind(protocol == Protocol::Typed)
+            .bind(model_selection)
             .fetch_all(&self.pool)
             .await
             .map_err(ApiError::database("delivery.pending"))?;
@@ -595,7 +614,7 @@ pub(crate) async fn cancel_pending(
          ((source_id = $1 AND ($2::text IS NULL OR session_id = $2)) OR \
           (sender_source_id = $1 AND ($2 IS NULL OR sender_session_id = $2))) \
          ORDER BY id FOR UPDATE) \
-         UPDATE deliveries d SET text = NULL, directory = NULL, \
+         UPDATE deliveries d SET text = NULL, directory = NULL, model = NULL, \
          failure = CASE WHEN $2 IS NULL THEN 'source_revoked' ELSE 'session_purged' END, \
          outcome = CASE WHEN d.offered_protocol IS NULL THEN 'cancelled' ELSE 'uncertain' END \
          FROM affected WHERE d.id = affected.id",
@@ -621,7 +640,7 @@ async fn cleanup(pool: &PgPool) -> Result<(), sqlx::Error> {
         delivery_age!(),
         " \
          ORDER BY created_at LIMIT 1000 FOR UPDATE SKIP LOCKED) \
-         UPDATE deliveries d SET text = NULL, directory = NULL, \
+         UPDATE deliveries d SET text = NULL, directory = NULL, model = NULL, \
          outcome = CASE WHEN d.offered_protocol IS NULL THEN 'expired' ELSE 'uncertain' END \
          FROM expired WHERE d.id = expired.id",
     ))
@@ -644,6 +663,18 @@ pub async fn maintain(pool: PgPool) {
 
 fn valid_text(text: &str) -> bool {
     !text.trim().is_empty() && text.len() <= MAX_TEXT && !text.contains('\0')
+}
+
+fn valid_model(model: &str) -> bool {
+    if model.len() > 512 || model.contains(|c: char| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let name = match model.split_once('#') {
+        Some((name, variant)) if !variant.is_empty() && !variant.contains(['#', '/']) => name,
+        Some(_) => return false,
+        None => model,
+    };
+    name.contains('/') && name.split('/').all(|part| !part.is_empty())
 }
 
 fn valid_directory(directory: &str) -> bool {

@@ -32,11 +32,12 @@ async fn delivery_contract() {
             .source_id;
         for source in [a, b] {
             assert!(
-                presence::heartbeat(&pool, source, Protocol::Typed, &[], true)
+                presence::heartbeat(&pool, source, Protocol::Typed, &[], true, true)
                     .await
                     .is_ok()
             );
         }
+        model_requires_capable_poll(&mailbox, a, b).await;
         retries_do_not_starve(&mailbox, a, b).await;
         purge_cancels_and_blocks_enqueue(&mailbox, a, b).await;
         accepted_start_resolution(&mailbox, b, a).await;
@@ -96,6 +97,62 @@ impl<'a> Prompt<'a> {
     }
 }
 
+async fn model_requires_capable_poll(mailbox: &Mailbox, sender: Uuid, receiver: Uuid) {
+    let model = "provider/nested/model#low";
+    let start = || Prompt {
+        id: Uuid::new_v4(),
+        source: receiver,
+        command: Command::Start {
+            session: "model-start",
+            directory: None,
+            model: Some(model),
+            text: TEXT,
+        },
+        sender: (sender, "initiator"),
+    };
+    let advertise = |supported| {
+        presence::heartbeat(
+            &mailbox.pool,
+            receiver,
+            Protocol::Typed,
+            &[],
+            true,
+            supported,
+        )
+    };
+    assert!(advertise(false).await.is_ok());
+    assert!(matches!(
+        start().enqueue(mailbox).await,
+        Ok(Enqueue::Unavailable)
+    ));
+    assert!(advertise(true).await.is_ok());
+    let id = start().queued(mailbox).await;
+    let message = Prompt::message(receiver, "other", (sender, "initiator"))
+        .queued(mailbox)
+        .await;
+    let older = mailbox
+        .collect(receiver, Protocol::Typed, false)
+        .await
+        .ok()
+        .unwrap();
+    assert_eq!(older.len(), 1);
+    assert_eq!(older[0].id, message);
+    let current = mailbox
+        .collect(receiver, Protocol::Typed, true)
+        .await
+        .ok()
+        .unwrap();
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].id, id);
+    assert_eq!(current[0].model.as_deref(), Some(model));
+    assert!(!current[0].replayed);
+    let outcomes = [id, message].map(|id| Acknowledgement {
+        id,
+        result: Outcome::Accepted,
+    });
+    assert!(mailbox.acknowledge(receiver, &outcomes).await.is_ok());
+}
+
 async fn retries_do_not_starve(mailbox: &Mailbox, sender: Uuid, receiver: Uuid) {
     let prompt = || Prompt::message(receiver, "fairness-fixture", (sender, "fairness-sender"));
     let mut stopped = Vec::new();
@@ -103,7 +160,7 @@ async fn retries_do_not_starve(mailbox: &Mailbox, sender: Uuid, receiver: Uuid) 
         stopped.push(prompt().queued(mailbox).await);
     }
     let first = mailbox
-        .collect(receiver, Protocol::Typed)
+        .collect(receiver, Protocol::Typed, true)
         .await
         .ok()
         .unwrap();
@@ -113,7 +170,7 @@ async fn retries_do_not_starve(mailbox: &Mailbox, sender: Uuid, receiver: Uuid) 
     // No acknowledgement for the first five, modeling persistent SDK errors.
     let healthy = prompt().queued(mailbox).await;
     let second = mailbox
-        .collect(receiver, Protocol::Typed)
+        .collect(receiver, Protocol::Typed, true)
         .await
         .ok()
         .unwrap();
@@ -129,7 +186,7 @@ async fn retries_do_not_starve(mailbox: &Mailbox, sender: Uuid, receiver: Uuid) 
     .unwrap();
     let another = prompt().queued(mailbox).await;
     let third = mailbox
-        .collect(receiver, Protocol::Typed)
+        .collect(receiver, Protocol::Typed, true)
         .await
         .ok()
         .unwrap();
@@ -197,6 +254,7 @@ async fn purge_cancels_and_blocks_enqueue(mailbox: &Mailbox, a: Uuid, b: Uuid) {
         command: Command::Start {
             session: "ses_spool_purge_pending",
             directory: Some("/synthetic"),
+            model: Some("provider/model"),
             text: TEXT,
         },
         sender: (a, purged),
@@ -283,6 +341,7 @@ async fn revocation_cancels_pending(mailbox: &Mailbox, sender: Uuid, receiver: U
         command: Command::Start {
             session: "pending-start",
             directory: Some("/synthetic"),
+            model: Some("provider/model#low"),
             text: TEXT,
         },
         sender: (sender, "initiator"),

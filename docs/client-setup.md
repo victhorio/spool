@@ -79,10 +79,12 @@ and again before acting on each start.
 
 Enabling remote starts lets **any valid Spool source token** start a session in
 any directory accessible to the user running OpenCode on this machine. The
-session uses the destination's normal agent, model, and permissions. OpenCode
+session uses the destination's normal agent and permissions. The sender can
+select a chat model and variant available to that directory on the destination,
+including models billed to the destination's account. OpenCode
 must be running with Spool loaded; the requested directory need not be open.
 From another machine, call `spool_list_machines` to verify the `start`
-capability. See [Delivery](messages.md).
+capability and `start_with_model` for explicit model selection. See [Delivery](messages.md).
 
 ## Verify
 

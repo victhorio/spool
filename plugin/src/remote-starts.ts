@@ -2,6 +2,19 @@ import { constants } from "node:fs"
 import { access, lstat, realpath, stat } from "node:fs/promises"
 import { homedir } from "node:os"
 import path from "node:path"
+import type { ModelRef } from "@opencode/client"
+
+export const maxRemoteModelBytes = 512
+
+export function parseRemoteModel(value: unknown): ModelRef | undefined {
+  if (typeof value !== "string" || Buffer.byteLength(value) > maxRemoteModelBytes ||
+      /[\p{White_Space}\p{Cc}]/u.test(value)) return
+  const [name = "", variant, extra] = value.split("#")
+  if (extra !== undefined || variant === "" || variant?.includes("/")) return
+  const [providerID, ...model] = name.split("/")
+  if (!providerID || !model.length || model.some((part) => !part)) return
+  return { providerID, id: model.join("/"), ...(variant === undefined ? {} : { variant }) }
+}
 
 export function remoteStartMarker(home = homedir()): string {
   return path.join(home, ".config", "spool", "allow-remote-starts")

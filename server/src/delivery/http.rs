@@ -41,6 +41,8 @@ struct LegacyPoll {
 struct TypedPoll {
     running: Vec<String>,
     starts_enabled: bool,
+    #[serde(default)]
+    model_selection: bool,
     outcomes: Vec<Acknowledgement>,
 }
 
@@ -63,11 +65,12 @@ async fn legacy_poll(
         Protocol::Legacy,
         &poll.running,
         false,
+        false,
     )
     .await?;
     mailbox.acknowledge_legacy(source, &poll.delivered).await?;
     let messages: Vec<_> = mailbox
-        .collect(source, Protocol::Legacy)
+        .collect(source, Protocol::Legacy, false)
         .await?
         .into_iter()
         .map(|pending| wire(pending, Protocol::Legacy))
@@ -90,11 +93,12 @@ async fn typed_poll(
         Protocol::Typed,
         &poll.running,
         poll.starts_enabled,
+        poll.model_selection,
     )
     .await?;
     mailbox.acknowledge(source, &poll.outcomes).await?;
     let commands: Vec<_> = mailbox
-        .collect(source, Protocol::Typed)
+        .collect(source, Protocol::Typed, poll.model_selection)
         .await?
         .into_iter()
         .map(|pending| wire(pending, Protocol::Typed))
@@ -115,6 +119,9 @@ fn wire(pending: Pending, protocol: Protocol) -> Value {
         value["expires_in_ms"] = json!(pending.expires_in_ms);
         if pending.kind == Kind::Start {
             value["directory"] = json!(pending.directory);
+            if let Some(model) = pending.model {
+                value["model"] = json!(model);
+            }
         }
     }
     value
@@ -227,7 +234,8 @@ async fn list(
             json!({
                 "machine": machine.alias.unwrap_or_else(|| machine.id.to_string()),
                 "online": machine.online,
-                "capabilities": if machine.starts_enabled { &["message", "start"][..] }
+                "capabilities": if machine.starts_enabled && machine.model_selection { &["message", "start", "start_with_model"][..] }
+                    else if machine.starts_enabled { &["message", "start"][..] }
                     else if machine.protocol.is_some() { &["message"][..] }
                     else { &[][..] },
             })
@@ -244,6 +252,9 @@ struct Start {
     text: String,
     machine: String,
     directory: Option<String>,
+    // Keep pre-upgrade request fingerprints stable when the model is omitted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
 }
 
 async fn start(
@@ -255,6 +266,7 @@ async fn start(
     if !valid_text(&start.text)
         || !valid_id(&start.from)
         || !start.directory.as_deref().is_none_or(valid_directory)
+        || !start.model.as_deref().is_none_or(valid_model)
     {
         return Err(ApiError::malformed());
     }
@@ -264,6 +276,7 @@ async fn start(
             tracked,
             SourceName::parse(&start.machine)?,
             start.directory.as_deref(),
+            start.model.as_deref(),
             &start.text,
             (source, &start.from),
         )

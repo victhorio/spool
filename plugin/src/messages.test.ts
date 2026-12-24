@@ -70,3 +70,28 @@ test("a delayed poll cannot give an expired prompt a new deadline", async () => 
   expect(prompted).toEqual(["ses_live"])
   expect(polls[1]).toEqual([{ id: "live", result: { state: "accepted" } }])
 })
+
+test("a replayed start acknowledges its pending prompt without validating today's model inventory", async () => {
+  const stop = new AbortController()
+  const polls: { model_selection: boolean; outcomes: unknown[] }[] = []
+  const sessionID = "ses_previous_start"
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    polls.push(await request.json() as typeof polls[number])
+    if (polls.length === 2) stop.abort()
+    return Response.json({ commands: polls.length === 1 ? [{
+      id: "prior-start", session: sessionID, kind: "start", directory: null,
+      model: "provider/removed-model", text: "Already admitted", replayed: true, expires_in_ms: 10_000, from: null,
+    }] : [] })
+  } })
+  const client = {
+    session: {
+      active: async () => ({}),
+      inbox: { list: async () => [{ id: "msg_spool_priorstart", sessionID, type: "user" }] },
+    },
+  } as unknown as OpenCodeClient
+  try {
+    await deliver({ url: server.url.origin, token: "t" }, async () => client, stop.signal)
+  } finally { server.stop(true) }
+  expect(polls[0]?.model_selection).toBe(true)
+  expect(polls[1]?.outcomes).toEqual([{ id: "prior-start", result: { state: "accepted" } }])
+})

@@ -15,15 +15,25 @@ and be online. It doesn't need a session or an open window in that checkout.
 2. Call `spool_start_session` with `machine` and the task as `text`. Optionally
    supply an existing absolute `directory` or `~/path` on the destination.
    With no directory, OpenCode starts in the destination user's home.
+   If the machine advertises `start_with_model`, you can also specify
+   `model` as `provider/model` or `provider/model#variant`.
 3. Once OpenCode accepts the task, Spool returns the qualified session reference
    and reader link. Use either with `spool_send_message` immediately. The
    reader and `spool_read_messages` can show the transcript once it is captured.
 
 Any valid source token can start in any directory accessible to the user running
 OpenCode on a machine that's opted in. The destination checks consent and the
-directory locally before starting. The session uses its normal OpenCode agent,
-model and permissions. The prompt names the sending session, and a request
+directory locally before starting. The session uses its normal OpenCode agent
+and permissions. The prompt names the sending session, and a request
 grants no additional user authorization.
+
+For example, `{"machine":"home","model":"openai/gpt-6.2-sol#low","text":"Run ls ~ and send back the output."}`
+starts one session directly on `home`. Omitting `model` uses the destination's
+default. An older destination returns `model_selection_unsupported` for an
+explicit selection. The destination checks its chat models in the requested
+directory and rejects an unknown model or variant with `model_unavailable`.
+Spool never retries with a different model. Acceptance confirms prompt
+submission; provider errors can still occur during execution.
 
 ## Message an existing session
 
@@ -48,7 +58,7 @@ the tool returns `delivery_outcome_unknown`.
 | `queued` | Spool accepted the request and OpenCode hasn't reported an outcome. |
 | `accepted` | OpenCode accepted the prompt. The agent may still be working. |
 | `failed` | The destination reported a rejection, with a reason. |
-| `cancelled` | A session was purged before Spool handed off the request. |
+| `cancelled` | A session was purged or a source revoked before handoff. |
 | `expired` | Spool never offered the request before its ten-minute deadline. |
 | `uncertain` | Spool cannot confirm what happened after offering the request. A start includes the possible session reference. |
 | `legacy_acknowledged` | An older plugin acknowledged the message without reporting whether OpenCode accepted it. |
