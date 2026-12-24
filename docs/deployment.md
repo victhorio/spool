@@ -15,6 +15,77 @@ Spool keeps sessions after they are deleted locally, so it may hold their only
 copy. Railway backs up the PostgreSQL volume daily, kept 6 days, and weekly,
 kept 27 days. Purged and expired content can remain in backups for up to 27 days.
 
+## Compressed details (migration 14)
+
+1. Before merging, retain a recovery image that writes plain columns and
+   includes the exact migrations 13 and 14, lineage maintenance, both read
+   formats and the new client options. Rehearse against a separate database:
+   upgrade an older archive, add a compressed message, then start the recovery
+   image. Follow a tool search cursor issued before the restart, write a plain
+   message, and verify the original JSON and full rendering before and after
+   unpacking. The previous release fails SQLx migration validation even after
+   every row has been unpacked.
+2. Follow the [migration 13 steps](#conversation-reads-migration-13) if those
+   changes are also pending. Leave `SPOOL_COMPRESS_DETAILS` unset or `0`.
+   Migration 14 adds a nullable column and enforces the new layout on writes
+   without scanning or converting historical messages. All readers in this
+   build support both [layouts](ingestion.md#stored-details).
+3. Verify a raw page, a detailed agent read and a tool search on an older
+   session. Ensure all old server instances have stopped. Set
+   `SPOOL_COMPRESS_DETAILS=1` and restart the service. Submitted projected
+   messages with up to 512 KiB of combined JSON and rendering now use
+   compressed details, including any re-sent after a checkpoint reset.
+   No client update is required for compression.
+4. Check a new upload, follow a tool search to its evidence and expand an
+   attachment. Leave historical rows in place. Compare storage growth,
+   backups, CPU, memory, write latency and detailed read latency over the
+   next two to four weeks. A failed decode returns
+   `invalid_archive`; investigate the row and recovery copies before proceeding.
+
+### Recovery
+
+To stop compressed writes, set `SPOOL_COMPRESS_DETAILS=0` and restart with the
+dual-format readers. Existing packed rows remain readable. Keep the recovery
+build available throughout the rollout. Unpacking does not undo migrations.
+
+Only restore plain columns if necessary. First restore a current backup into
+a separate service, rehearse the operation and check free space for WAL,
+new rows and indexes. Rewriting historical data can increase allocated space
+even after vacuum. See the [local measurements](development.md#why-one-frame-per-message).
+
+```sql
+SELECT count(*) FILTER (WHERE retrieval_text IS NOT NULL) AS plain,
+       count(detail) AS packed,
+       count(*) FILTER (WHERE retrieval_text IS NULL AND detail IS NULL) AS unprojected,
+       pg_total_relation_size('messages') AS allocated_bytes
+FROM messages;
+```
+
+With compressed writes disabled, run `spool-server session unpack --limit 100`.
+Each transaction locks one message and its session, verifies the checksum
+and original SHA-256, then restores both columns without changing revision,
+position or search data. `converted` counts committed restorations. Busy rows
+are skipped. Invalid rows stay intact and produce a nonzero exit with `invalid`
+and `first_error`. Investigate errors before continuing. After an interruption,
+rerun the command. Check the packed count above to determine completion;
+zero conversions can also mean the remaining sessions were busy.
+
+## Conversation reads (migration 13)
+
+Deploy the server and bundled reader before upgrading the plugin and CLI.
+Stop the previous writer before the migration so it can't write snapshots
+without maintaining parent IDs. Migration 13 renames `sessions.info_hash`
+to `info_sha256` so even a lingering old server fails its writes atomically.
+On startup Spool reads existing session
+metadata in batches to recover [lineage](ingestion.md#transcripts). A restart
+resumes unfinished batches. No historical message bodies need rewriting.
+
+Verify a parent link, a conversation read, and an explicit detail read for
+an older session. After updating a plugin, check a new mixed tool and text
+message. Older plugins can still capture and request the full transcript.
+Keep migration 13 and the lineage and outline writes in a recovery build.
+Revert new clients before removing support for their read options.
+
 ## Remote model selection (migration 12)
 
 Deploy the server before updating plugins. Migration 12 adds two columns

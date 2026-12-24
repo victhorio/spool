@@ -63,11 +63,18 @@ test("CLI finds archived sessions, searches a session, and reads a linked messag
     expect(await call("read", '{"cursor":"fixture-cursor"}')).toEqual({
       code: 0, body: { session, revision: "3", messages: [], next_cursor: null },
     })
+    expect(await call("read", JSON.stringify({ session: link, include_details: true }))).toEqual({
+      code: 0, body: { session, revision: "3", messages: [{ index: 2, url: link, text: "quartz\n[tool] exact output" }], next_cursor: "fixture-cursor" },
+    })
+    expect(await call("read", '{"cursor":"fixture-cursor","include_details":true}')).toEqual({
+      code: 1, body: { error: { code: "malformed_request" } },
+    })
     expect(requests).toEqual([
       { path: "/v1/agent/find", input: { query: "quartz" } },
       { path: "/v1/agent/search", input: { session, query: "quartz" } },
-      { path: "/v1/agent/read", input: { session, revision: "3", start: 2 } },
+      { path: "/v1/agent/read", input: { session, revision: "3", start: 2, include_details: false } },
       { path: "/v1/agent/read", input: { cursor: "fixture-cursor" } },
+      { path: "/v1/agent/read", input: { session, start: 2, include_details: true } },
     ])
   }, (pathname, input, url) => {
     const root = `${url}/sessions/${session}`
@@ -75,7 +82,7 @@ test("CLI finds archived sessions, searches a session, and reads a linked messag
     if (pathname === "/v1/agent/search") return Response.json({ session, revision: "3", matches: [{ index: 2, url: `${root}#2`, excerpt: "quartz" }], next_cursor: null })
     return input.cursor
       ? Response.json({ session, revision: "3", messages: [], next_cursor: null })
-      : Response.json({ session, revision: "3", messages: [{ index: 2, url: `${root}#2`, text: "quartz" }], next_cursor: "fixture-cursor" })
+      : Response.json({ session, revision: "3", messages: [{ index: 2, url: `${root}#2`, text: input.include_details ? "quartz\n[tool] exact output" : "quartz" }], next_cursor: "fixture-cursor" })
   })
 })
 

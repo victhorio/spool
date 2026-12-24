@@ -113,7 +113,11 @@ try {
   assert.equal((await find("liftoff"))[0].session, conversation)
   assert.equal((await find("launchWindow")).length, 0)
   assert.equal((await find("launchWindow", true))[0].session, conversation)
-  const read = JSON.parse(await requestReader(archive, "read", { session: conversation, start: 1, end: 3 }))
+  const brief = JSON.parse(await requestReader(archive, "read", { session: conversation, start: 1, end: 3, include_details: false }))
+  assert.equal(brief.messages[0].text, "Check the launch sequence")
+  assert.equal(brief.messages[2].text, "Ready for liftoff. 🚀")
+  assert.doesNotMatch(JSON.stringify(brief), /launchWindow|Orbital tests passed|launch\.ts|bun test/)
+  const read = JSON.parse(await requestReader(archive, "read", { session: conversation, start: 1, end: 3, revision: brief.revision, include_details: true }))
   assert.match(read.messages[1].text, /read_file[\s\S]*launchWindow[\s\S]*run_command[\s\S]*Orbital tests passed/)
   const update = conversationLog + logSteps(
     { step_index: 5, type: "USER_INPUT", source: "USER_EXPLICIT", content: "<USER_REQUEST>Confirm telemetry</USER_REQUEST>" },
@@ -302,8 +306,11 @@ try {
 
   const db = await stack.compose("port", "db", "5432")
   console.log("Running Rust HTTP/CLI regressions against the isolated PostgreSQL container")
-  console.log(await command(["env", `SPOOL_TEST_DATABASE_URL=postgres://spool:local-spool-only@${db}/spool`, "cargo", "test", "--workspace", "--locked"], repository))
+  const testDb = `SPOOL_TEST_DATABASE_URL=postgres://spool:local-spool-only@${db}/spool`
+  console.log(await command(["env", testDb, "SPOOL_COMPRESS_DETAILS=0", "cargo", "test", "--workspace", "--locked"], repository))
   pass("Rust HTTP and CLI regression suite with real PostgreSQL")
+  console.log(await command(["env", testDb, "SPOOL_COMPRESS_DETAILS=1", "cargo", "test", "--locked", "--test", "ingestion", "--test", "retrieval"], repository))
+  pass("sparse ingestion, agent reads, exact evidence cursors and searches with compressed writes enabled")
   console.log(JSON.stringify({ result: "passed", cases: passed, uploads: records.length, conflicts: records.filter((record) => record.status === 409).length, root }, null, 2))
 } catch (error) {
   console.error(`Validation ${stack.signal.aborted ? "interrupted" : "failed"}; isolated logs retained in ${root}`)

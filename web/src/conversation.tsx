@@ -1,4 +1,13 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react"
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type MouseEvent,
+} from "react"
 import {
   ArchiveError,
   object,
@@ -10,7 +19,8 @@ import {
   type Session,
   type Transcript,
 } from "./api"
-import { TranscriptMessages } from "./messages"
+import { Disclosure, TranscriptMessages } from "./messages"
+import { plainClick } from "./shell"
 
 function project(session: Session): string {
   const directory = object(session.info.location) && session.info.location.directory
@@ -52,9 +62,11 @@ function errorText(error: unknown): string {
 export const Conversation = memo(function Conversation({
   reference,
   onOpen,
+  onNavigate,
 }: {
   reference: string
   onOpen: (reference: string, transcript: Transcript) => void
+  onNavigate: (reference: string) => void
 }) {
   const [transcript, setTranscript] = useState<Transcript>()
   const [loading, setLoading] = useState(true)
@@ -64,13 +76,15 @@ export const Conversation = memo(function Conversation({
   const [loadingMore, setLoadingMore] = useState(false)
   const [stale, setStale] = useState(false)
   const [target, setTarget] = useState(linkedIndex)
-  const reached = useRef<number | null>(null)
+  const reached = useRef<HTMLElement | null>(null)
   const lifetime = useRef<AbortController | null>(null)
   const column = useRef<HTMLDivElement>(null)
   // Distance from the bottom to keep while earlier messages are added above; null opens at the end.
   const fromBottom = useRef<number | null>(null)
-  const path = sessionPath(reference)
-
+  // A reference can become ambiguous while this view is open. After the first
+  // resolution, paging, reloads and the draft all stay on the same source.
+  const resolved = useRef(reference)
+  const reload = useCallback(() => setAttempt((attempt) => attempt + 1), [])
   useEffect(() => {
     const controller = new AbortController()
     lifetime.current = controller
@@ -79,10 +93,13 @@ export const Conversation = memo(function Conversation({
     setCandidates(undefined)
     setStale(false)
     setLoading(true)
+    setLoadingMore(false)
     reached.current = null
     fromBottom.current = 0
-    void read<Transcript>(path, controller.signal)
+    void read<Transcript>(`${sessionPath(resolved.current)}?view=conversation`, controller.signal)
       .then((transcript) => {
+        if (controller.signal.aborted) return
+        resolved.current = sessionKey(transcript)
         setTranscript(transcript)
         onOpen(reference, transcript)
       })
@@ -95,7 +112,7 @@ export const Conversation = memo(function Conversation({
         if (!controller.signal.aborted) setLoading(false)
       })
     return () => controller.abort()
-  }, [path, attempt])
+  }, [reference, attempt, onOpen])
 
   useEffect(() => {
     const onHashChange = () => {
@@ -116,16 +133,18 @@ export const Conversation = memo(function Conversation({
 
   // A linked message may be before the latest page: keep loading until it is shown.
   useEffect(() => {
-    if (!transcript || !target || reached.current === target) return
+    if (!transcript || !target) return
     if (target < transcript.first_index) {
       if (transcript.earlier_cursor && !error) void earlier()
       return
     }
-    reached.current = target
-    const message = document.getElementById(String(target))
-    const activity = message?.closest<HTMLDetailsElement>("details.activity")
+    // Prepending a page can move the linked message into a newly grouped disclosure.
+    const message = column.current?.querySelector<HTMLElement>(`[id="${target}"]`)
+    if (!message || reached.current === message) return
+    reached.current = message
+    const activity = message.closest<HTMLDetailsElement>("details.activity")
     if (activity) activity.open = true
-    message?.scrollIntoView({ block: "start" })
+    message.scrollIntoView({ block: "start" })
   }, [transcript, target, error])
 
   async function earlier() {
@@ -135,13 +154,14 @@ export const Conversation = memo(function Conversation({
     const signal = lifetime.current!.signal
     try {
       const page = await read<Transcript>(
-        `${path}?cursor=${encodeURIComponent(transcript.earlier_cursor)}`,
+        `${sessionPath(resolved.current)}?view=conversation&cursor=${encodeURIComponent(transcript.earlier_cursor)}`,
         signal,
       )
+      if (signal.aborted) return
       const element = column.current!
       fromBottom.current = element.scrollHeight - element.clientHeight - element.scrollTop
       setTranscript((current) =>
-        current ? { ...page, messages: [...page.messages, ...current.messages] } : page,
+        current ? { ...current, ...page, messages: [...page.messages, ...current.messages] } : page,
       )
     } catch (error) {
       if (!signal.aborted) {
@@ -151,6 +171,12 @@ export const Conversation = memo(function Conversation({
     } finally {
       if (!signal.aborted) setLoadingMore(false)
     }
+  }
+
+  function follow(event: MouseEvent<HTMLAnchorElement>, reference: string) {
+    if (!plainClick(event)) return
+    event.preventDefault()
+    onNavigate(reference)
   }
 
   return (
@@ -182,6 +208,34 @@ export const Conversation = memo(function Conversation({
                   </>
                 )}
               </div>
+              {(transcript.parent_session || transcript.children) && (
+                <nav className="conversation-lineage" aria-label="Related sessions">
+                  {transcript.parent_session && (
+                    <a
+                      href={sessionHref(transcript.parent_session)}
+                      onClick={(event) => follow(event, transcript.parent_session!)}
+                    >
+                      <span aria-hidden="true">↖</span> Parent session
+                    </a>
+                  )}
+                  {transcript.children && (
+                    <Disclosure label="Child sessions">
+                      <ul>
+                        {transcript.children.sessions.map(({ session, title }) => (
+                          <li key={session}>
+                            <a href={sessionHref(session)} onClick={(event) => follow(event, session)}>
+                              {title}
+                            </a>
+                          </li>
+                        ))}
+                      </ul>
+                      {transcript.children.more && (
+                        <p>Showing the {transcript.children.sessions.length} most recent child sessions.</p>
+                      )}
+                    </Disclosure>
+                  )}
+                </nav>
+              )}
             </div>
           </>
         )}
@@ -201,7 +255,7 @@ export const Conversation = memo(function Conversation({
                 className="subtle-button"
                 onClick={() => {
                   if (transcript && !stale) void earlier()
-                  else setAttempt((attempt) => attempt + 1)
+                  else reload()
                 }}
               >
                 {stale ? "Reload session" : "Try again"}
@@ -221,36 +275,36 @@ export const Conversation = memo(function Conversation({
         )}
         {transcript && (
           <TranscriptMessages
-            messages={transcript.messages}
-            firstIndex={transcript.first_index}
+            key={`${sessionKey(transcript)}/${transcript.revision}`}
+            transcript={transcript}
             target={target}
+            signal={lifetime.current!.signal}
+            reload={reload}
           />
         )}
         {transcript?.messages.length === 0 && (
           <p className="loading-note">No settled messages in this session yet.</p>
         )}
-        {transcript && transcript.status !== "offline" && (
-          <Composer session={sessionKey(transcript)} />
-        )}
+        <Composer session={transcript && transcript.status !== "offline" ? sessionKey(transcript) : undefined} />
       </div>
     </div>
   )
 })
 
 /** Sends the owner's message to a session whose machine is online. */
-function Composer({ session }: { session: string }) {
+function Composer({ session }: { session?: string }) {
   const [text, setText] = useState("")
   const [busy, setBusy] = useState(false)
   const [outcome, setOutcome] = useState<{ error: boolean; text: string }>()
 
   async function submit(event: FormEvent) {
     event.preventDefault()
-    if (!text.trim() || busy) return
+    if (!session || !text.trim() || busy) return
     setBusy(true)
     setOutcome(undefined)
     try {
       await sendMessage(session, text)
-      setText("")
+      setText((current) => current === text ? "" : current)
       setOutcome({ error: false, text: "Sent. Reload to see it once the session saves it." })
     } catch (error) {
       setOutcome({
@@ -265,6 +319,7 @@ function Composer({ session }: { session: string }) {
     }
   }
 
+  if (!session) return null
   return (
     <form className="composer" onSubmit={submit}>
       <textarea

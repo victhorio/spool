@@ -8,7 +8,7 @@ export const agentQuery = "agentquartz"
 export const evidence = "durable WAL fencing"
 export const longText = "longchunk café 東京 🧵\n".repeat(6_000)
 
-export async function seed(host: Host, id: string, directory: string, kind: "main" | "worktree" | "clone" | "unassigned") {
+export async function seed(host: Host, id: string, directory: string, kind: "main" | "worktree" | "clone" | "unassigned", parentID?: string) {
   const location = { directory }
   const template = await host.client.session.create({ title: "Synthetic retrieval template", location })
   const now = Date.now()
@@ -33,7 +33,9 @@ export async function seed(host: Host, id: string, directory: string, kind: "mai
     { id: `msg_${id}_c`, type: "synthetic", time: { created: now + 4 }, text: "syntheticonlyquartz continuation", description: "Synthetic captured continuation; no model was called" },
   ]
   try {
-    await host.client.experimental.session.import({ info: { ...template, id, title: `Synthetic ${kind} retrieval` }, messages, location })
+    await host.client.experimental.session.import({
+      info: { ...template, id, title: `Synthetic ${kind} retrieval`, ...(parentID ? { parentID } : {}) }, messages, location,
+    })
     return host.client.experimental.session.export({ sessionID: id })
   } finally { await host.client.session.remove({ sessionID: template.id }) }
 }

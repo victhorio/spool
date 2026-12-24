@@ -29,6 +29,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["fs"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+zstd = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json"] }

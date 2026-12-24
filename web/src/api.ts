@@ -1,3 +1,5 @@
+import type { Conversation } from "../../plugin/src/outline"
+
 export type Document = Record<string, unknown>
 
 export function object(value: unknown): value is Document {
@@ -10,6 +12,7 @@ export interface Session {
   session_id: string
   /** The session's reference, as the agent tools use it: its ID, qualified only when needed. */
   session: string
+  parent_session?: string
   revision: string
   info: Document
   received_at: string
@@ -25,10 +28,13 @@ export interface SessionPage {
 
 export interface Transcript extends Session {
   /** The latest messages loaded so far, starting at message `first_index`. */
-  messages: (Document & { id: string })[]
+  messages: ConversationMessage[]
   first_index: number
   earlier_cursor: string | null
+  children?: { sessions: { session: string; title: string }[]; more: boolean }
 }
+
+export type ConversationMessage = { id: string; index: number } & (Conversation | { raw: Document })
 
 /** A failed reader API request, with the error code the archive returned. */
 export class ArchiveError extends Error {
@@ -99,8 +105,11 @@ export async function readText(path: string, signal?: AbortSignal): Promise<stri
   return (await request(path, { signal })).text()
 }
 
-const encodeReference = (reference: string) =>
-  reference.split("/").map(encodeURIComponent).join("/")
+function encodeReference(reference: string): string {
+  const separator = reference.indexOf("/")
+  if (separator === -1) return encodeURIComponent(reference)
+  return `${encodeURIComponent(reference.slice(0, separator))}/${encodeURIComponent(reference.slice(separator + 1))}`
+}
 
 /** The reader link to a session, or to its one-based message `index`. */
 export function sessionHref(reference: string, index?: number): string {
@@ -119,6 +128,18 @@ export function linkedSession(): string | null {
 
 export function sessionPath(reference: string): string {
   return `/api/sessions/${encodeReference(reference)}`
+}
+
+export function messageDetailPath(
+  session: Pick<Session, "source_id" | "session_id" | "revision">,
+  index: number,
+): string {
+  return `/api/message-detail?${new URLSearchParams({
+    source: session.source_id,
+    session: session.session_id,
+    revision: session.revision,
+    index: String(index),
+  })}`
 }
 
 export function sessionKey(session: Pick<Session, "source_id" | "session_id">): string {

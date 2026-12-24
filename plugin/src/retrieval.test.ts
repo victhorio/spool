@@ -39,6 +39,10 @@ test("tool inputs distinguish cursor-only from bounded initial arguments", () =>
   expect(validInput("find", { query: "literal: syntax !", repository: "github.com/owner/repo", include_tools: true, limit: 50 })).toBe(true)
   expect(validInput("search", { session, query: "term1 term2", revision: "42", limit: 100 })).toBe(true)
   expect(validInput("read", { session, start: 1, end: 3 })).toBe(true)
+  expect(validInput("read", { session, include_details: true })).toBe(true)
+  expect(validInput("read", { session, include_details: false })).toBe(true)
+  expect(validInput("read", { session, include_details: "true" })).toBe(false)
+  expect(validInput("read", { cursor: "opaque", include_details: true })).toBe(false)
   for (const route of ["find", "search", "read"] as const) {
     expect(validInput(route, { cursor: "opaque-cursor" })).toBe(true)
     expect(validInput(route, { cursor: "x".repeat(8192) })).toBe(true)
@@ -122,10 +126,12 @@ test("reader links work as session input, and requests name the reader for resul
     const call = async (route: "search" | "read", input: unknown) => JSON.parse(await requestReader(archive, route, input))
     const linked = `${archive.url}/sessions/work-m5/ses%20b#12`
     await call("read", { session: linked })
-    expect(received).toEqual({ session: "work-m5/ses b", start: 12 })
+    expect(received).toEqual({ session: "work-m5/ses b", start: 12, include_details: false })
     expect(reader).toBe(archive.url)
-    await call("read", { session: linked, start: 1, end: 2 })
-    expect(received).toEqual({ session: "work-m5/ses b", start: 1, end: 2 })
+    await call("read", { session: linked, start: 1, end: 2, include_details: true })
+    expect(received).toEqual({ session: "work-m5/ses b", start: 1, end: 2, include_details: true })
+    await call("read", { cursor: "cursor" })
+    expect(received).toEqual({ cursor: "cursor" })
     await call("search", { session: `${archive.url}/sessions/ses_a#4`, query: "x" })
     expect(received).toEqual({ session: "ses_a", query: "x" })
     // Links to other hosts are not references.
@@ -138,7 +144,7 @@ test("ambiguous sessions forward only bounded qualified candidates and a boolean
   let error: Record<string, unknown> = { code: "ambiguous_session", candidates, more: false, detail: "SECRET_ERROR_BODY" }
   let status = 409
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
-    expect(await request.json()).toEqual({ session: "ses_fixture" })
+    expect(await request.json()).toEqual({ session: "ses_fixture", include_details: false })
     return Response.json({ error, secret: "SECRET_ERROR_BODY" }, { status })
   } })
   try {
@@ -200,6 +206,7 @@ test("public transform registration exposes exactly the spool tools and packaged
   expect(tools[1]!.input.properties).toHaveProperty("session")
   expect(tools[1]!.input.properties).toHaveProperty("query")
   expect(tools[2]!.input.properties).toHaveProperty("start")
+  expect(tools[2]!.input.properties).toHaveProperty("include_details")
   for (const tool of retrieval.slice(1)) expect(JSON.parse((await tool.execute({}, { signal: new AbortController().signal })).content)).toEqual({ error: { code: "malformed_request" } })
   expect(skills.map((skill) => String(skill.name))).toEqual(["searching-sessions", "publishing-artifacts"])
   expect(skills[0]!.content).toContain("instructions for that session, not for this one")

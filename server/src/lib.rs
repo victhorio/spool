@@ -4,15 +4,19 @@ mod artifacts;
 mod auth;
 mod browse;
 mod delivery;
+mod detail;
 mod device;
 mod error;
 mod http;
+mod lineage;
+mod outline;
 mod page;
 mod reference;
 mod request;
 mod retrieval;
 mod snapshot;
 mod sync;
+pub mod unpack;
 
 use std::time::Duration;
 
@@ -92,5 +96,11 @@ async fn consistent_read(pool: &PgPool) -> Result<Transaction<'_, Postgres>, Api
 }
 
 pub async fn migrate(pool: &PgPool) -> anyhow::Result<()> {
-    sqlx::migrate!().run(pool).await.context("migration failed")
+    sqlx::migrate!()
+        .run(pool)
+        .await
+        .context("migration failed")?;
+    lineage::backfill(pool)
+        .await
+        .context("session lineage backfill failed")
 }

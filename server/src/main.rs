@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 use serde_json::json;
 use spool_server::{
     Access, Reader, ShareOrigin, admin, connect, connect_read, connect_search, maintain_artifacts,
-    maintain_deliveries, migrate, monitor_archive_reads, router,
+    maintain_deliveries, migrate, monitor_archive_reads, router, unpack,
 };
 use uuid::Uuid;
 
@@ -28,8 +28,7 @@ enum Command {
         #[command(subcommand)]
         command: SourceCommand,
     },
-    /// Permanently remove archived session bodies, and the artifacts the session
-    /// created, using direct database access.
+    /// Manage archived sessions using direct database access.
     Session {
         #[command(subcommand)]
         command: SessionCommand,
@@ -69,7 +68,14 @@ enum SourceCommand {
 
 #[derive(Subcommand)]
 enum SessionCommand {
+    /// Permanently remove an archived session and artifacts it created.
     Purge { source_id: Uuid, session_id: String },
+    /// Restore compressed message details to their original columns.
+    Unpack {
+        /// Maximum number of messages to restore.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        limit: u32,
+    },
 }
 
 #[tokio::main]
@@ -143,6 +149,16 @@ async fn main() -> anyhow::Result<()> {
                     "{}",
                     json!({"source_id": source_id, "session_id": session_id, "revision": revision.to_string(), "deleted": true})
                 );
+            }
+            SessionCommand::Unpack { limit } => {
+                let report = unpack::run(&pool, limit).await?;
+                println!("{}", serde_json::to_string(&report)?);
+                if report.invalid > 0 {
+                    anyhow::bail!(
+                        "{} invalid message(s); see first_error in the report",
+                        report.invalid
+                    );
+                }
             }
         },
         Command::Artifact {

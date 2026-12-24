@@ -29,6 +29,8 @@ use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use tokio::{io::AsyncWriteExt, net::TcpStream, task::JoinHandle, time};
 use uuid::Uuid;
 
+#[path = "browse/conversation.rs"]
+mod conversation;
 #[path = "browse/shares.rs"]
 mod shares;
 
@@ -341,6 +343,7 @@ async fn access_assertions_and_origin_guards() {
         "/",
         "/api",
         "/api/sessions",
+        "/api/message-detail",
         "//api/sessions",
         "/API/sessions",
         "/assets/test.js",
@@ -480,6 +483,17 @@ async fn access_assertions_and_origin_guards() {
             .unwrap();
         error(response, StatusCode::FORBIDDEN, "forbidden_origin").await;
     }
+    error(
+        client
+            .get(format!("{url}/api/message-detail"))
+            .header("sec-fetch-site", "cross-site")
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::FORBIDDEN,
+        "forbidden_origin",
+    )
+    .await;
     let response = client
         .post(format!("{url}/api/sessions"))
         .send()
@@ -577,6 +591,8 @@ async fn postgres_browse_contract() {
         api_contract(&client, &url, &pool).await;
         snapshot_consistency(&client, &url, &pool).await;
         limits(&client, &url, &pool).await;
+        conversation::contract(&client, &url, &pool).await;
+        conversation::message_budgets(&client, &url, &pool).await;
         device_login(&client, &url, &pool).await;
         artifacts(&client, &url, &pool).await;
         shares::contract(&client, &url, &pool).await;
@@ -801,7 +817,7 @@ async fn search_error(response: Response, code: &str) {
 }
 
 async fn insert_session(pool: &PgPool, source: Uuid, id: &str, info: &str) {
-    sqlx::query("INSERT INTO sessions (source_id, session_id, revision, format, info, info_hash, upstream_version, collector_version, captured_at, received_at) VALUES ($1, $2, 1, 'opencode.v2', $3::json, decode(repeat('ab',32),'hex'), 'test','test','2026-11-08T00:00:00Z','2026-11-08T01:00:00Z')")
+    sqlx::query("INSERT INTO sessions (source_id, session_id, revision, format, info, info_sha256, upstream_version, collector_version, captured_at, received_at) VALUES ($1, $2, 1, 'opencode.v2', $3::json, decode(repeat('ab',32),'hex'), 'test','test','2026-11-08T00:00:00Z','2026-11-08T01:00:00Z')")
         .bind(source).bind(id).bind(info).execute(pool).await.unwrap();
 }
 
@@ -1216,12 +1232,22 @@ async fn snapshot_consistency(client: &Client, url: &str, pool: &PgPool) {
     // replace both. The reader must retain the pre-commit snapshot for both pieces.
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let waiting: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'SELECT position, payload::text%')")
-                .fetch_one(pool).await.unwrap();
-            if waiting { break; }
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks JOIN pg_stat_activity USING (pid) \
+                 WHERE datname = current_database() AND application_name = 'spool_read' \
+                 AND relation = 'messages'::regclass AND NOT granted)",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     sqlx::query("UPDATE sessions SET revision = 3, info = '{\"id\":\"same\",\"generation\":3}'::json WHERE source_id = $1 AND session_id = 'same'")
         .bind(A).execute(&mut *writer).await.unwrap();
     sqlx::query("UPDATE messages SET payload = '{\"id\":\"new\",\"generation\":3}'::json WHERE source_id = $1 AND session_id = 'same'")
@@ -1252,7 +1278,7 @@ async fn snapshot_consistency(client: &Client, url: &str, pool: &PgPool) {
 }
 
 async fn limits(client: &Client, url: &str, pool: &PgPool) {
-    sqlx::query("INSERT INTO sessions (source_id, session_id, revision, format, info, info_hash, upstream_version, collector_version, captured_at) SELECT $1, 'limit_' || lpad(n::text,3,'0'), 1, 'opencode.v2', json_build_object('id', 'limit_' || lpad(n::text,3,'0')), decode(repeat('ab',32),'hex'), 'test','test',now() FROM generate_series(0,204) AS n")
+    sqlx::query("INSERT INTO sessions (source_id, session_id, revision, format, info, info_sha256, upstream_version, collector_version, captured_at) SELECT $1, 'limit_' || lpad(n::text,3,'0'), 1, 'opencode.v2', json_build_object('id', 'limit_' || lpad(n::text,3,'0')), decode(repeat('ab',32),'hex'), 'test','test',now() FROM generate_series(0,204) AS n")
         .bind(B).execute(pool).await.unwrap();
     sqlx::query("INSERT INTO messages (source_id,session_id,message_id,position,payload,payload_hash) SELECT $1,'limit_000','m' || n,n,json_build_object('id','m' || n),decode(repeat('ab',32),'hex') FROM generate_series(0,204) AS n")
         .bind(B).execute(pool).await.unwrap();

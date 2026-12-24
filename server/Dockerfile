@@ -4,6 +4,7 @@ COPY package.json bun.lock tsconfig.json ./
 COPY plugin/package.json ./plugin/package.json
 COPY web/package.json ./web/package.json
 RUN bun install --frozen-lockfile
+COPY plugin/src/outline.ts ./plugin/src/
 COPY web ./web
 RUN bun run web:build
 

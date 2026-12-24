@@ -22,8 +22,17 @@ const stopTests = () => tests?.kill("SIGTERM")
 stack.signal.addEventListener("abort", stopTests, { once: true })
 
 try {
+  // The Compose server ingests the fixtures; the separate reader only reads them.
+  const composeOverride = path.join(root, "compose.override.yaml")
+  await Bun.write(composeOverride, `services:
+  server:
+    environment:
+      SPOOL_COMPRESS_DETAILS: "1"
+`)
+  console.log(`Building and starting isolated containers (${stack.project})`)
   const startup = await Promise.allSettled([
-    stack.up(),
+    stack.compose("--file", composeOverride, "up", "--build", "--detach", "--wait", "db", "server")
+      .then(() => stack.ready()),
     command(["bun", "run", "web:build"], repository),
     command(["cargo", "build", "--locked", "--package", "spool-server"], repository),
   ])
@@ -45,6 +54,15 @@ try {
     })
     assert.equal(response.status, 201, `Failed to seed ${fixture.title}`)
   }
+  const packed = await stack.sql(`SELECT message_id FROM messages
+    WHERE source_id = '${sources.studio!.source_id}' AND session_id = 'ses_reader'
+      AND message_id IN ('message-preflight-0', 'message-preflight-1')
+      AND detail IS NOT NULL AND payload IS NULL AND retrieval_text IS NULL
+    ORDER BY message_id`)
+  assert.equal(packed, "message-preflight-0\nmessage-preflight-1", "browser tool fixtures must be packed")
+  // Older projections still have conversation text but no outline.
+  await stack.sql(`UPDATE messages SET outline = NULL
+    WHERE source_id = '${sources.laptop!.source_id}' AND session_id = 'ses_reader'`)
   // The first maintenance pass should expire this never-opened artifact.
   await stack.sql(`INSERT INTO artifacts
     (id, source_id, session_id, title, media_type, revision, size, text_content, created_at, updated_at)

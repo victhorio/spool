@@ -19,14 +19,29 @@ pub(super) enum Cursor {
         limit: Option<u16>,
         before: i32,
     },
-    Read {
-        source: Uuid,
-        session: String,
-        revision: i64,
-        start: i32,
-        end: i32,
-        offset: i64,
-    },
+    // Keep the original Read variant and field order for full-text cursors.
+    Read(ReadPosition),
+    Conversation(ReadPosition),
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct ReadPosition {
+    pub source: Uuid,
+    pub session: String,
+    pub revision: i64,
+    pub start: i32,
+    pub end: i32,
+    pub offset: i64,
+}
+
+impl ReadPosition {
+    pub fn encode(self, include_details: bool) -> String {
+        crate::page::encode(&if include_details {
+            Cursor::Read(self)
+        } else {
+            Cursor::Conversation(self)
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize)]

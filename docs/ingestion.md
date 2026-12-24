@@ -7,10 +7,65 @@ captured. [Antigravity CLI](#antigravity-cli) capture is optional.
 
 The plugin owns enumeration, export, content hashing, retries and checkpoints.
 The server authenticates, validates the upload and writes it atomically. Raw
-OpenCode objects stay opaque to the server except for IDs, and are stored as
-PostgreSQL `json`, because `jsonb` rejects valid escaped NUL strings; don't cast
-archived documents to `jsonb`. For search, the plugin supplies text projections
-alongside the raw messages; see [retrieval](retrieval.md).
+OpenCode objects stay opaque to the server except for IDs. Preserve the original
+JSON bytes: `jsonb` rejects valid escaped NUL strings and changes formatting.
+
+## Transcripts
+
+Each message keeps its original ID and position. Three views share the same
+snapshot and revision:
+
+- **Conversation.** User and assistant prose, including progress updates.
+  The plugin also supplies an optional outline. Each assistant text marker
+  consumes the next conversation span. The other markers identify tools,
+  reasoning, files and errors in content order. User outlines list files
+  in attachment order. The reader and plugin share the interpretation of
+  raw messages in `plugin/src/outline.ts`.
+- **Details.** The original export, including captured file data, and a
+  readable text rendering for agents. Clients can request evidence for the
+  same message without contacting the source.
+- **Search.** [Indexes](retrieval.md) cover conversation and optional tool
+  text. An activity label alone doesn't make a tool searchable in a
+  conversation query.
+
+The server checks marker counts against the conversation and tool spans and
+bounds labels and previews. The collector omits outlines over 4 KiB and drops
+them if needed to fit the 64 MiB upload limit. On replay without an outline,
+the archive retains the existing one only if the export hash, role, searchable
+text and span boundaries still match. Existing checkpoints stay valid;
+installation doesn't trigger a full archive upload.
+
+`info.parentID` identifies a parent in the **same source**. Children can arrive
+before their parent or survive its purge. A fork reference alone doesn't
+establish parentage. Updating a snapshot replaces its lineage atomically with
+its other metadata.
+
+### Stored details
+
+The [storage setting](deployment.md#compressed-details-migration-14) only
+affects the server. Each projected message has one of two layouts:
+
+- `payload` (PostgreSQL `json`) and `retrieval_text` (text).
+- `detail` (`bytea`): version byte `1` followed by one checksummed Zstd
+  frame at level 3. The decoded bytes are the original JSON, the complete
+  UTF-8 rendering, then the JSON byte length as a little-endian `u32`.
+  The frame declares its content size. Decoding bounds it by the 64 MiB
+  upload limit plus four bytes and checks the split against the 16 MiB
+  archive limit. PostgreSQL can move the value out of line without trying
+  to compress it again.
+
+Both layouts keep `payload_hash` over the original JSON. An export without
+a projection always uses `payload` alone. Uploads can mix with older rows:
+each supplied projection travels with its original export, while reorders
+and metadata-only updates leave the stored details intact. Search fields,
+outlines and revision rules are common to both layouts.
+
+Reading one packed detail decodes the JSON and rendering together. To bound
+repeated work on paged agent reads, pairs larger than 512 KiB before compression
+stay plain. Each detailed agent page budgets 1 MiB of decoded frames, always
+allowing the first message to make progress. Conversation reads
+and searches use the projections directly. The reader still loads raw
+messages for exports that predate search projections.
 
 ## Sources and tokens
 
@@ -22,7 +77,7 @@ Imported session IDs in different sources remain separate archives.
 
 A token is `spool_v1.<source-uuid>.<secret>`; only the secret's SHA-256 is
 stored. Any valid token may read the whole archive, but cannot administer it.
-Operator commands (`spool-server source add|rotate|revoke`, `session purge`,
+Operator commands (`spool-server source add|rotate|revoke`, `session purge|unpack`,
 `artifact purge`) use direct database access, not a public endpoint.
 Revoking a source cancels pending messages and starts to and from that
 source and clears their payloads. Work already offered to a plugin may

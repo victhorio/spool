@@ -397,7 +397,7 @@ async fn accepted_start_resolution(mailbox: &Mailbox, sender: Uuid, receiver: Uu
         StatusCode::CONFLICT
     );
     sqlx::query(
-        "INSERT INTO sessions(source_id, session_id, revision, format, info, info_hash, upstream_version, collector_version, captured_at) \
+        "INSERT INTO sessions(source_id, session_id, revision, format, info, info_sha256, upstream_version, collector_version, captured_at) \
          VALUES ($1, $2, 1, 'opencode.v2', '{}'::json, decode(repeat('00',32), 'hex'), 'fixture', 'fixture', now())",
     )
     .bind(receiver).bind(id).execute(&mailbox.pool).await.unwrap();

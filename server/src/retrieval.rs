@@ -10,20 +10,23 @@ use chrono::{DateTime, Utc};
 use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{Connection, FromRow, PgPool, Postgres, QueryBuilder, pool::PoolConnection};
+use sqlx::{
+    AssertSqlSafe, Connection, FromRow, PgPool, Postgres, QueryBuilder, pool::PoolConnection,
+};
 use uuid::Uuid;
 
 use crate::{
     CONSISTENT_READ, PAGE_BYTES, consistent_read,
     delivery::{self, Status},
+    detail,
     error::ApiError,
-    page,
+    outline, page,
     reference::{self, Named, Reference, valid_id},
     request,
 };
 
 mod cursor;
-use cursor::{Cursor, FindKey};
+use cursor::{Cursor, FindKey, ReadPosition};
 
 const MAX_POSITION: i32 = 100_000;
 const MAX_BODY: usize = 16 * 1024;
@@ -132,6 +135,13 @@ struct Read {
     revision: Option<String>,
     start: Option<i32>,
     end: Option<i32>,
+    #[serde(default = "legacy_read")]
+    include_details: bool,
+}
+
+// Older clients ask for full text by omitting the field.
+fn legacy_read() -> bool {
+    true
 }
 
 fn matches(sql: &mut QueryBuilder<Postgres>, column: &str, terms: &[String]) {
@@ -163,23 +173,36 @@ fn search_column(include_tools: bool) -> &'static str {
     }
 }
 
-// Searchable spans map excerpts back to evidence without selecting excluded reasoning or metadata.
 fn passage(sql: &mut QueryBuilder<Postgres>, first_term: &str, include_tools: bool) {
-    sql.push(" CROSS JOIN LATERAL (SELECT span.start + octet_length(left(span.text, hit.start))::bigint AS hit_offset, \
-        substring(span.text FROM hit.start + 1 FOR 300) AS hit_excerpt FROM \
-        jsonb_array_elements(m.conversation_spans");
+    // Both views cite a single span. Each projection joins its spans with one LF;
+    // only detailed cursors need the original byte position in the full rendering.
+    sql.push(
+        " CROSS JOIN LATERAL (WITH projections(priority, bytes, spans) AS MATERIALIZED (VALUES \
+         (0, convert_to(m.conversation_text, 'UTF8'), m.conversation_spans)",
+    );
     if include_tools {
-        sql.push(" || m.tool_spans");
+        sql.push(", (1, convert_to(m.tool_text, 'UTF8'), m.tool_spans)");
     }
-    sql.push(") WITH ORDINALITY ranges(value, ordinal) CROSS JOIN LATERAL \
-        (SELECT (ranges.value->>0)::integer AS start, \
-        convert_from(substring(convert_to(m.retrieval_text, 'UTF8') FROM \
-        (ranges.value->>0)::integer + 1 FOR (ranges.value->>1)::integer - (ranges.value->>0)::integer), 'UTF8') AS text) span \
-        CROSS JOIN LATERAL (SELECT strpos(lower(span.text), lower(")
+    sql.push(") SELECT ")
+        .push(if include_tools { "ranges.start" } else { "ranges.preceding_bytes" })
+        .push(" + octet_length(left(span.text, hit.start))::bigint AS hit_offset, \
+         substring(span.text FROM hit.start + 1 FOR 300) AS hit_excerpt \
+         FROM projections p CROSS JOIN LATERAL ( \
+         SELECT ordinal, start, length, \
+           coalesce(sum(length + 1) OVER (ORDER BY ordinal ROWS BETWEEN \
+             UNBOUNDED PRECEDING AND 1 PRECEDING), 0)::integer AS preceding_bytes \
+         FROM jsonb_array_elements(p.spans) WITH ORDINALITY items(value, ordinal) \
+         CROSS JOIN LATERAL (SELECT (value->>0)::integer AS start, \
+           (value->>1)::integer - (value->>0)::integer AS length) bounds \
+         ) ranges CROSS JOIN LATERAL (SELECT \
+           convert_from(substring(p.bytes FROM ranges.preceding_bytes + 1 FOR ranges.length), 'UTF8') AS text \
+         ) span CROSS JOIN LATERAL (SELECT strpos(lower(span.text), lower(")
         .push_bind(first_term.to_owned())
-        .push(")) AS position) found CROSS JOIN LATERAL \
-        (SELECT greatest(found.position - 129, 0) AS start) hit \
-        WHERE found.position > 0 ORDER BY ranges.ordinal LIMIT 1) evidence ");
+        .push(
+            ")) AS position) found CROSS JOIN LATERAL \
+            (SELECT greatest(found.position - 129, 0) AS start) hit WHERE found.position > 0 \
+            ORDER BY p.priority, ranges.ordinal LIMIT 1) evidence ",
+        );
 }
 
 #[derive(FromRow, Serialize)]
@@ -205,6 +228,7 @@ struct FindRow {
     source_id: Uuid,
     alias: Option<String>,
     session_id: String,
+    parent_id: Option<String>,
     revision: i64,
     title: String,
     repository: Option<String>,
@@ -217,17 +241,6 @@ struct FindRow {
     hit_position: Option<i32>,
     hit_offset: Option<i64>,
     hit_excerpt: Option<String>,
-}
-
-fn read_cursor(source: Uuid, session: String, revision: i64, index: i32, offset: i64) -> String {
-    page::encode(&Cursor::Read {
-        source,
-        session,
-        revision,
-        start: index,
-        end: index,
-        offset,
-    })
 }
 
 /// The reader's public URL, which the plugin sends so results can link to it.
@@ -294,7 +307,7 @@ async fn find(State(pool): State<PgPool>, request: Request) -> Result<Json<Value
     // Rank and page the sessions first, then look up details and evidence for
     // only the page: a common term can match nearly every session.
     let mut sql = QueryBuilder::new(concat!(
-        "WITH ranked AS (SELECT s.source_id, sources.alias, s.session_id, s.revision, \
+        "WITH ranked AS (SELECT s.source_id, sources.alias, s.session_id, s.parent_id, s.revision, \
          s.retrieval_title AS title, s.repository, s.captured_at, s.activity, ",
         delivery::status!(),
         " AS status, "
@@ -382,7 +395,10 @@ async fn find(State(pool): State<PgPool>, request: Request) -> Result<Json<Value
         let matched = match (row.hit_position, row.hit_offset, row.hit_excerpt) {
             (Some(position), Some(offset), Some(excerpt)) => json!({
                 "index": position + 1, "url": reader.link(&session, Some(position + 1)), "excerpt": excerpt,
-                "read_cursor": read_cursor(row.source_id, row.session_id.clone(), row.revision, position + 1, offset),
+                "read_cursor": ReadPosition {
+                    source: row.source_id, session: row.session_id.clone(), revision: row.revision,
+                    start: position + 1, end: position + 1, offset,
+                }.encode(query.include_tools),
             }),
             _ => Value::Null,
         };
@@ -398,6 +414,7 @@ async fn find(State(pool): State<PgPool>, request: Request) -> Result<Json<Value
         response["sessions"].as_array_mut().unwrap().push(json!({
             "session": session, "url": reader.link(&session, None), "title": row.title.chars().take(512).collect::<String>(),
             "repository": row.repository, "revision": row.revision.to_string(),
+            "parent_session": reference::parent(row.source_id, row.alias.as_deref(), row.parent_id.as_deref()),
             "captured_at": row.captured_at, "message_count": row.message_count, "status": row.status, "match": matched,
         }));
         // Reserve the continuation before accepting an entry: it can be several KiB.
@@ -417,6 +434,7 @@ async fn find(State(pool): State<PgPool>, request: Request) -> Result<Json<Value
 struct Session {
     source_id: Uuid,
     session_id: String,
+    parent_id: Option<String>,
     alias: Option<String>,
     revision: i64,
     captured_at: DateTime<Utc>,
@@ -440,6 +458,14 @@ impl Session {
             self.shared,
         )
     }
+
+    fn parent(&self) -> Option<String> {
+        reference::parent(
+            self.source_id,
+            self.alias.as_deref(),
+            self.parent_id.as_deref(),
+        )
+    }
 }
 
 /// The indexed session a call names: its reference, or the exact session a
@@ -457,7 +483,7 @@ async fn session(
     let session: Session = reference
         .resolve(
             concat!(
-                "SELECT s.source_id, s.session_id, sources.alias, s.revision, s.captured_at, s.retrieval_title, \
+                "SELECT s.source_id, s.session_id, s.parent_id, sources.alias, s.revision, s.captured_at, s.retrieval_title, \
                  (SELECT count(*) FROM messages m WHERE m.source_id = s.source_id AND m.session_id = s.session_id) AS message_count, ",
                 reference::shared!("s"),
                 " AS shared"
@@ -555,7 +581,7 @@ async fn search(State(pool): State<PgPool>, request: Request) -> Result<Json<Val
     drop(connection);
     let mut response = json!({
         "session": reference, "url": reader.link(&reference, None), "revision": state.revision.to_string(),
-        "captured_at": state.captured_at, "message_count": state.message_count,
+        "captured_at": state.captured_at, "message_count": state.message_count, "parent_session": state.parent(),
         "matches": [], "next_cursor": null,
     });
     let mut last_cursor = None;
@@ -575,7 +601,10 @@ async fn search(State(pool): State<PgPool>, request: Request) -> Result<Json<Val
         });
         response["matches"].as_array_mut().unwrap().push(json!({
             "index": row.position + 1, "url": reader.link(&reference, Some(row.position + 1)), "excerpt": row.hit_excerpt,
-            "read_cursor": read_cursor(state.source_id, state.session_id.clone(), state.revision, row.position + 1, row.hit_offset),
+            "read_cursor": ReadPosition {
+                source: state.source_id, session: state.session_id.clone(), revision: state.revision,
+                start: row.position + 1, end: row.position + 1, offset: row.hit_offset,
+            }.encode(query.include_tools),
         }));
         response["next_cursor"] = json!(cursor);
         if !fits(&response) {
@@ -596,11 +625,31 @@ struct Chunk {
     role: Option<String>,
     total_bytes: Option<i64>,
     chunk: Option<Vec<u8>>,
+    detail: Option<Vec<u8>>,
+    #[sqlx(json(nullable))]
+    outline: Option<outline::Outline>,
+    has_tools: bool,
+}
+
+async fn unpack_chunk(bytes: Vec<u8>, offset: i64) -> Result<(Vec<u8>, i64), ApiError> {
+    tokio::task::spawn_blocking(move || {
+        let decoded = detail::decode(&bytes).map_err(|_| detail::invalid())?;
+        let text = decoded.text();
+        let rest = text
+            .get(offset as usize..)
+            .ok_or_else(ApiError::malformed)?;
+        Ok((
+            rest.as_bytes()[..rest.len().min(PAGE_BYTES)].to_vec(),
+            text.len() as i64,
+        ))
+    })
+    .await
+    .map_err(|_| detail::invalid())?
 }
 
 async fn read(State(pool): State<PgPool>, request: Request) -> Result<Json<Value>, ApiError> {
     let reader = ReaderUrl::from_headers(request.headers())?;
-    let (input, source, expected, start, end, offset) =
+    let (input, source, expected, start, end, offset, include_details) =
         match request::json::<Input<Read>>(request, MAX_BODY).await? {
             Input::Initial(query) => {
                 let start = query.start.unwrap_or(1);
@@ -615,19 +664,28 @@ async fn read(State(pool): State<PgPool>, request: Request) -> Result<Json<Value
                     start,
                     query.end.unwrap_or(start),
                     0,
+                    query.include_details,
                 )
             }
-            Input::Continuation(value) => match page::decode(&value.cursor)? {
-                Cursor::Read {
-                    source,
-                    session,
-                    revision,
-                    start,
-                    end,
-                    offset,
-                } if revision > 0 => (session, Some(source), Some(revision), start, end, offset),
-                _ => return Err(ApiError::malformed()),
-            },
+            Input::Continuation(value) => {
+                let (position, include_details) = match page::decode(&value.cursor)? {
+                    Cursor::Read(position) => (position, true),
+                    Cursor::Conversation(position) => (position, false),
+                    _ => return Err(ApiError::malformed()),
+                };
+                if position.revision <= 0 {
+                    return Err(ApiError::malformed());
+                }
+                (
+                    position.session,
+                    Some(position.source),
+                    Some(position.revision),
+                    position.start,
+                    position.end,
+                    position.offset,
+                    include_details,
+                )
+            }
         };
     if start < 1 || end < start || end > MAX_POSITION || !(0..=64 * 1024 * 1024).contains(&offset) {
         return Err(ApiError::malformed());
@@ -638,33 +696,66 @@ async fn read(State(pool): State<PgPool>, request: Request) -> Result<Json<Value
     let end = end.min(state.message_count as i32);
     let mut response = json!({
         "session": reference, "url": reader.link(&reference, None), "revision": state.revision.to_string(),
-        "captured_at": state.captured_at, "message_count": state.message_count,
+        "captured_at": state.captured_at, "message_count": state.message_count, "parent_session": state.parent(),
         "messages": [], "next_cursor": null,
     });
-    let mut stream = sqlx::query_as::<_, Chunk>(
-        "SELECT position, message_id, retrieval_role AS role, \
-         octet_length(retrieval_text)::bigint AS total_bytes, \
-         substring(convert_to(retrieval_text, 'UTF8') FROM \
+    let (text, activity, packed) = if include_details {
+        // Don't transfer up to 200 large frames for a single 24 KiB page.
+        // A large frame after the first row starts its own page.
+        (
+            "retrieval_text",
+            "NULL::jsonb AS outline, false AS has_tools",
+            "CASE WHEN position = $3 OR octet_length(detail) <= $6 THEN detail END",
+        )
+    } else {
+        (
+            "conversation_text",
+            // Old projections still tell us when a reply included tools.
+            "CASE WHEN position <> $3 OR $5 = 0 THEN outline END AS outline, \
+             octet_length(tool_text) > 0 AS has_tools",
+            "NULL::bytea",
+        )
+    };
+    let sql = format!(
+        "SELECT position, message_id, retrieval_role AS role, {activity}, {packed} AS detail, \
+         octet_length({text})::bigint AS total_bytes, \
+         substring(convert_to({text}, 'UTF8') FROM \
            (CASE WHEN position = $3 THEN $5 ELSE 0 END)::integer + 1 FOR $6) AS chunk \
          FROM messages WHERE source_id = $1 AND session_id = $2 \
-         AND position >= $3 AND position < $4 ORDER BY position LIMIT 200",
-    )
-    .bind(state.source_id)
-    .bind(state.session_id.clone())
-    .bind(start - 1)
-    .bind(end)
-    .bind(offset)
-    .bind(PAGE_BYTES as i32)
-    .fetch(&mut *tx);
+         AND position >= $3 AND position < $4 ORDER BY position LIMIT 200"
+    );
+    let mut stream = sqlx::query_as::<_, Chunk>(AssertSqlSafe(sql))
+        .bind(state.source_id)
+        .bind(state.session_id.clone())
+        .bind(start - 1)
+        .bind(end)
+        .bind(offset)
+        .bind(PAGE_BYTES as i32)
+        .fetch(&mut *tx);
+    // A tiny frame can expand into a large attachment. Limit cumulative
+    // decoded bytes independently of the response and transfer limits.
+    let mut remaining = 1024 * 1024usize;
     while let Some(row) = stream
         .try_next()
         .await
         .map_err(ApiError::database("retrieval.read"))?
     {
-        let (Some(bytes), Some(total), Some(role)) = (row.chunk, row.total_bytes, row.role) else {
-            return Err(not_indexed());
-        };
+        let role = row.role.ok_or_else(not_indexed)?;
         let offset = if row.position == start - 1 { offset } else { 0 };
+        let (bytes, total) = match (row.chunk, row.total_bytes, row.detail) {
+            (Some(bytes), Some(total), None) => (bytes, total),
+            (None, None, Some(frame)) => {
+                let size = detail::decoded_size(&frame).map_err(|_| detail::invalid())?;
+                if size > remaining && row.position > start - 1 {
+                    break;
+                }
+                remaining = remaining.saturating_sub(size);
+                unpack_chunk(frame, offset).await?
+            }
+            // The preceding entry already set the continuation to this position.
+            (None, None, None) if include_details && row.position > start - 1 => break,
+            _ => return Err(not_indexed()),
+        };
         if offset > total {
             return Err(ApiError::malformed());
         }
@@ -679,37 +770,39 @@ async fn read(State(pool): State<PgPool>, request: Request) -> Result<Json<Value
         boundaries.push(text.len());
         let mut low = 0;
         let mut high = boundaries.len() - 1;
-        let entry = json!({
+        let mut entry = json!({
             "index": row.position + 1, "url": reader.link(&reference, Some(row.position + 1)),
             "id": row.message_id, "role": role,
             "text": "", "offset_bytes": offset, "total_bytes": total,
         });
+        if !include_details && offset == 0 {
+            let hints = outline::activity(row.outline, row.has_tools, total == 0);
+            if !hints.is_empty() {
+                entry["activity"] = Value::Array(hints);
+            }
+        }
         response["messages"].as_array_mut().unwrap().push(entry);
         let last = response["messages"].as_array().unwrap().len() - 1;
+        let cursor = |start, offset| {
+            ReadPosition {
+                source: state.source_id,
+                session: state.session_id.clone(),
+                revision: state.revision,
+                start,
+                end,
+                offset,
+            }
+            .encode(include_details)
+        };
         let continuation = |length: usize| {
             let next_offset = offset + length as i64;
             if next_offset < total {
-                Some(Cursor::Read {
-                    source: state.source_id,
-                    session: state.session_id.clone(),
-                    revision: state.revision,
-                    start: row.position + 1,
-                    end,
-                    offset: next_offset,
-                })
+                Some(cursor(row.position + 1, next_offset))
             } else if row.position + 1 < end {
-                Some(Cursor::Read {
-                    source: state.source_id,
-                    session: state.session_id.clone(),
-                    revision: state.revision,
-                    start: row.position + 2,
-                    end,
-                    offset: 0,
-                })
+                Some(cursor(row.position + 2, 0))
             } else {
                 None
             }
-            .map(|cursor| page::encode(&cursor))
         };
         while low < high {
             let middle = (low + high).div_ceil(2);
@@ -726,14 +819,7 @@ async fn read(State(pool): State<PgPool>, request: Request) -> Result<Json<Value
         response["next_cursor"] = json!(continuation(length));
         if (low == 0 && !text.is_empty()) || !fits(&response) {
             response["messages"].as_array_mut().unwrap().pop();
-            response["next_cursor"] = json!(page::encode(&Cursor::Read {
-                source: state.source_id,
-                session: state.session_id.clone(),
-                revision: state.revision,
-                start: row.position + 1,
-                end,
-                offset,
-            }));
+            response["next_cursor"] = json!(cursor(row.position + 1, offset));
             break;
         }
         if offset + (length as i64) < total {

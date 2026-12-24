@@ -39,6 +39,10 @@ JSON
 bun run spool read <<'JSON'
 {"session":"https://spool.example.com/sessions/work-laptop/ses_example#12"}
 JSON
+
+bun run spool read <<'JSON'
+{"session":"work-laptop/ses_example","start":12,"include_details":true}
+JSON
 ```
 
 - `find` searches across the archive and returns session references, links,
@@ -47,17 +51,20 @@ JSON
 - `search` finds matches within one session. It requires `session` and `query`.
   Optional fields are `include_tools`, `revision` and `limit` (default 20,
   maximum 100).
-- `read` requires `session` and accepts `revision`, `start` and `end`. The
-  range is one-based and inclusive. With no range, it reads the linked
-  message or message 1. Supply the string `revision` from a search result to
-  read that version or receive `session_changed` if the archive has moved on.
+- `read` returns conversation text with short activity hints. Use
+  `"include_details": true` for full text including tool calls and output. It
+  requires `session` and accepts `revision`, `start` and `end`. The range is
+  one-based and inclusive. With no range, it reads the linked message or
+  message 1. Supply the string `revision` from a search result to read that
+  version or receive `session_changed` if the archive has moved on.
 
 `session` accepts a native ID, a source-qualified reference, or a reader link
 from the configured URL. For an `ambiguous_session` error, choose the right
 reference from `error.candidates`. To continue any retrieval page, call the
 same command with only `{"cursor":"…"}` using the returned `next_cursor`.
-To jump to a match inside a long message, pass its `read_cursor` as the
-only `cursor` argument to `read`.
+To jump to a match inside a long message, pass its `read_cursor` as the sole
+`cursor` argument to `read`. Cursors select the view automatically: conversation
+for ordinary search and full text for search with `include_tools`.
 See [Agent retrieval](retrieval.md) for matching and pagination rules.
 
 ## Send one message

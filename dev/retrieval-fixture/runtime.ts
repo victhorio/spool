@@ -50,7 +50,7 @@ export class RetrievalRuntime {
     for (const result of results) if (result.status === "rejected") throw result.reason
     await waitFor("disposable PostgreSQL", async () => {
       this.signal.throwIfAborted()
-      return command(["docker", "exec", this.container, "pg_isready", "-U", "spool", "-d", "spool"], this.repository).then(() => true, () => undefined)
+      return command(["docker", "exec", this.container, "pg_isready", "-h", "127.0.0.1", "-U", "spool", "-d", "spool"], this.repository).then(() => true, () => undefined)
     }, 30_000, this.signal)
     const address = await command(["docker", "port", this.container, "5432/tcp"], this.repository)
     assert.match(address, /^127\.0\.0\.1:\d+$/)
@@ -66,7 +66,7 @@ export class RetrievalRuntime {
     const filename = path.join(this.root, `${label}.log`)
     const log = openSync(filename, "a", 0o600)
     const child = Bun.spawn([path.join(this.repository, "target", "debug", "spool-server"), ...args], {
-      cwd: this.root, env: { ...this.env, DATABASE_URL: this.database, BIND_ADDR: "127.0.0.1", PORT: "0" },
+      cwd: this.root, env: { ...this.env, DATABASE_URL: this.database, BIND_ADDR: "127.0.0.1", PORT: "0", SPOOL_COMPRESS_DETAILS: "1" },
       stdin: "ignore", stdout: log, stderr: log,
     })
     closeSync(log)

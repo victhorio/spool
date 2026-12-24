@@ -1,6 +1,8 @@
 import { expect, test } from "@playwright/test"
 import path from "node:path"
-import { envelope, fixtures } from "./fixtures"
+import { projectMessage } from "../../plugin/src/projection"
+import type { Transcript } from "../src/api"
+import { envelope, fixtures, primaryMessages } from "./fixtures"
 
 const sources: Record<string, { source_id: string; token: string }> = JSON.parse(
   process.env.SPOOL_WEB_FIXTURES!,
@@ -46,10 +48,10 @@ test("browse, filter independent stores, deep-link and return with browser histo
 test("links name sessions by ID, open a linked message and resolve shared IDs", async ({
   page,
 }) => {
-  // A qualified link to a unique ID is shortened once loaded.
+  // Source-qualified links keep their source even when the ID is currently unique.
   // Message 50 is before the latest page, so the reader loads back to it.
   await page.goto(`${selection("laptop", "ses_paged")}#50`)
-  await expect(page).toHaveURL("/sessions/ses_paged#50")
+  await expect(page).toHaveURL(`${selection("laptop", "ses_paged")}#50`)
   const linked = page.locator('[id="50"]')
   await expect(linked).toBeInViewport()
   await expect(linked).toContainText("Conversation entry 049")
@@ -58,7 +60,7 @@ test("links name sessions by ID, open a linked message and resolve shared IDs", 
   await page.screenshot({ path: path.join(artifacts, "spool-linked-message.png") })
   await page.locator('[id="48"]').hover()
   await page.getByRole("link", { name: "Link to message 48" }).click()
-  await expect(page).toHaveURL("/sessions/ses_paged#48")
+  await expect(page).toHaveURL(`${selection("laptop", "ses_paged")}#48`)
   await expect(page.locator('[id="48"]')).toContainClass("linked")
   await expect(linked).not.toContainClass("linked")
 
@@ -69,13 +71,35 @@ test("links name sessions by ID, open a linked message and resolve shared IDs", 
   await expect(
     page.getByText("This conversation belongs to the laptop source.", { exact: true }),
   ).toBeVisible()
+  await page.locator(".assistant-turn summary:visible").filter({ hasText: "Message details" }).click()
+  await expect(page.getByText('"id": "other-answer"', { exact: false })).toBeVisible()
+  await page.locator("summary").filter({ hasText: "2 details" }).click()
+  const second = page.locator('[data-message-id="other-second"]')
+  await second.locator("summary").click()
+  await second.locator("summary").filter({ hasText: "shell" }).click()
+  await expect(second.getByText("second result")).toBeVisible()
 })
 
 test("read replies and expand grouped activity, tool results and compaction", async ({
   page,
+  request,
 }) => {
+  const details: URL[] = []
+  page.on("request", (request) => {
+    const url = new URL(request.url())
+    if (url.pathname === "/api/message-detail") details.push(url)
+  })
+  const opened = page.waitForResponse((response) =>
+    response.url().includes("/api/sessions/") && response.url().endsWith("?view=conversation"),
+  )
   await page.goto(selection("studio", "ses_reader"))
   await expect(page.getByRole("heading", { name: "Keep the conversation in focus" })).toBeVisible()
+  await expect(page.getByText("One more thing: Café 東京. 🚀", { exact: true })).toBeVisible()
+  const projected = await (await opened).body()
+  const raw = await request.get(selection("studio", "ses_reader").replace("/sessions/", "/api/sessions/"))
+  expect(projected.length).toBeLessThan((await raw.body()).length / 10)
+  expect(projected.toString()).not.toMatch(/Synthetic output|Working tree clean|Keep the reading experience simple/)
+  await expect(page.locator(".agent-label").first()).toHaveText("build")
   await expect(page.getByText("Keep the reading experience simple.", { exact: false })).toHaveCount(
     0,
   )
@@ -87,6 +111,7 @@ test("read replies and expand grouped activity, tool results and compaction", as
   const summary = activity.locator(":scope > summary")
   await expect(summary).toContainText("4 tool calls · 1 thought")
   await expect(activity.getByText("git status --short", { exact: true })).toBeHidden()
+  expect(details).toHaveLength(0)
   await page.screenshot({ path: path.join(artifacts, "spool-conversation.png") })
   await summary.focus()
   await page.keyboard.press("Enter")
@@ -98,17 +123,22 @@ test("read replies and expand grouped activity, tool results and compaction", as
     /http\.rs/,
     /cargo test --workspace/,
   ])
+  expect(details).toHaveLength(0)
   const thinking = page.locator("summary").filter({ hasText: /^›Thinking$/ })
   await thinking.focus()
   await page.keyboard.press("Enter")
   await expect(
     page.getByText("Keep the reading experience simple.", { exact: false }),
   ).toBeVisible()
+  expect(details.map((url) => Object.fromEntries(url.searchParams))).toEqual([
+    { source: sources.studio!.source_id, session: "ses_reader", revision: "1", index: "4" },
+  ])
   await page.locator("summary").filter({ hasText: "bash" }).click()
-  await expect(page.getByText("cargo test --workspace", { exact: true }).last()).toBeVisible()
+  await expect(page.getByText('"command": "cargo test --workspace"', { exact: false })).toBeVisible()
   await expect(
     page.getByText("test result: ok. 12 passed; 0 failed", { exact: true }),
   ).toBeVisible()
+  expect(details).toHaveLength(1)
   await page.locator("summary").filter({ hasText: "Context compacted" }).click()
   await expect(page.getByRole("heading", { name: "Where we left off" })).toBeVisible()
   await page.setViewportSize({ width: 1440, height: 1600 })
@@ -123,11 +153,34 @@ test("read replies and expand grouped activity, tool results and compaction", as
   await expect(page.locator('[id="3"]')).toBeInViewport()
   await expect(page.locator('[id="3"]')).toContainClass("linked")
   await expect(activity).toHaveAttribute("open", "")
+  expect(details).toHaveLength(2)
   await page.goBack()
   await summary.click()
   await page.goForward()
   await expect(page.locator('[id="3"]')).toBeInViewport()
   await expect(activity).toHaveAttribute("open", "")
+})
+
+test("parent and child links keep sessions on their source", async ({ page }) => {
+  const child = selection("studio", "ses_empty")
+  const parent = selection("studio", "ses_reader")
+  await page.goto(child)
+  const link = page.getByRole("link", { name: "Parent session" })
+  await expect(link).toHaveAttribute("href", parent)
+  await page.screenshot({ path: path.join(artifacts, "spool-parent-link.png") })
+  await link.click()
+  await expect(page).toHaveURL(parent)
+  await expect(page.getByRole("heading", { name: "A quieter session browser" })).toBeVisible()
+  const children = page.getByRole("navigation", { name: "Related sessions" })
+  await children.locator("summary").click()
+  const childLink = children.getByRole("link", { name: "An empty session" })
+  await expect(childLink).toHaveAttribute("href", child)
+  await page.screenshot({ path: path.join(artifacts, "spool-children.png") })
+  await childLink.click()
+  await expect(page.getByRole("heading", { name: "An empty session" })).toBeVisible()
+  await page.goto(selection("laptop", "ses_reader"))
+  await expect(page.getByRole("heading", { name: "The same ID, another machine" })).toBeVisible()
+  await expect(children).toHaveCount(0)
 })
 
 test("open at the end and page back in order, keeping the view in place", async ({ page }) => {
@@ -194,6 +247,12 @@ test("archived markup, URLs and images cannot execute or make remote requests", 
     "href",
     "https://example.com/docs",
   )
+  await page.locator("summary").filter({ hasText: "tracker.png" }).click()
+  await expect(page.getByText('"url": "https://example.invalid/attachment.png"', { exact: false })).toBeVisible()
+  await expect(page.getByText(/inline-fixture/)).toHaveCount(0)
+  await page.locator("summary").filter({ hasText: "result.png" }).click()
+  await expect(page.getByText(/inline-fixture/)).toBeVisible()
+  await expect(page.locator(".messages img")).toHaveCount(0)
   expect(remote).toEqual([])
 })
 
@@ -236,20 +295,63 @@ test("an expired Access login reloads the page instead of showing an error", asy
 
 test("errors, shell output and unfamiliar message types remain inspectable", async ({ page }) => {
   await page.goto(selection("laptop", "ses_errors"))
-  await page.locator("summary").filter({ hasText: "read" }).click()
+  const turn = page.locator(".assistant-turn")
+  await expect(turn.locator(".prose, details > summary")).toHaveText([
+    /First span: investigating Café 東京. 🧭/,
+    /read.*Failed/,
+    /Second span: the file was missing/,
+    /Assistant error/,
+  ])
+  await turn.locator("summary").filter({ hasText: "read" }).click()
   await expect(
     page.getByText('"message": "The synthetic file does not exist."', { exact: false }),
   ).toBeVisible()
+  await turn.locator("summary").filter({ hasText: "Assistant error" }).click()
+  await expect(page.getByText('"message": "Synthetic assistant stopped."', { exact: false })).toBeVisible()
   await page.locator("summary").filter({ hasText: "Compaction failed" }).click()
   await expect(
     page.getByText('"message": "Compaction did not complete."', { exact: false }),
   ).toBeVisible()
   await page.locator("summary").filter({ hasText: "Shell" }).click()
   await expect(page.getByText("hello", { exact: true })).toBeVisible()
+  await expect(page.getByText("Exit code: 7")).toBeVisible()
+  await expect(page.getByText("Output was truncated.")).toBeVisible()
   await page.locator("summary").filter({ hasText: "Session event" }).click()
   await expect(
     page.getByText("Future message fields remain readable.", { exact: false }),
   ).toBeVisible()
+})
+
+test("a detail retry and session reload cannot display evidence from a newer revision", async ({
+  page,
+  request,
+}) => {
+  await page.goto(selection("laptop", "ses_errors"))
+  const tool = page.locator("details.tool").filter({ hasText: "read" })
+  await expect(tool).toHaveCount(1)
+  await page.route("**/api/message-detail?*", (route) => route.abort(), { times: 1 })
+  await tool.locator("summary").click()
+  await expect(tool.getByRole("alert")).toContainText("Couldn’t load these details.")
+
+  const fixture = fixtures.find((fixture) => fixture.id === "ses_errors")!
+  const changed = JSON.stringify(fixture.messages).replace(
+    "The synthetic file does not exist.",
+    "The newer result is now archived.",
+  )
+  const replacement: typeof fixture = { ...fixture, messages: JSON.parse(changed) }
+  const body = envelope(replacement, "1")
+  const response = await request.post(
+    `${process.env.SPOOL_INGEST_URL}/v1/sync/sessions/${fixture.id}/snapshot`,
+    { headers: { authorization: `Bearer ${sources.laptop!.token}` }, data: body },
+  )
+  expect(response.status()).toBe(200)
+  await tool.getByRole("button", { name: "Try again" }).click()
+  await expect(tool.getByRole("alert")).toContainText("This session changed.")
+  await expect(tool).not.toContainText("The newer result")
+  await tool.getByRole("button", { name: "Reload session" }).click()
+  await expect(tool).not.toHaveAttribute("open", "")
+  await tool.locator("summary").click()
+  await expect(tool).toContainText("The newer result is now archived.")
 })
 
 test("mobile navigation, keyboard search and long output do not overflow the viewport", async ({
@@ -313,6 +415,7 @@ test("malformed opaque documents stay inspectable without breaking other session
     info: { id: "ses_malformed", title: 42, location: { directory: {} }, time: { updated: 1e30 } },
     message_order: messages.map((message) => message.id),
     upsert_messages: messages,
+    retrieval: { version: 1, title: "", repository: null, activity: 0, messages: messages.map(projectMessage) },
   }
   const response = await request.post(
     `${process.env.SPOOL_INGEST_URL}/v1/sync/sessions/ses_malformed/snapshot`,
@@ -328,7 +431,9 @@ test("malformed opaque documents stay inspectable without breaking other session
   await expect(page.getByRole("heading", { name: "Untitled session", exact: true })).toBeVisible()
   await page.locator('[data-message-id="malformed-user"] summary').click()
   await expect(page.getByText("not-a-message-text", { exact: false })).toBeVisible()
-  await page.locator("summary").filter({ hasText: "Tool data" }).click()
+  const activity = page.locator("details.activity")
+  await activity.locator(":scope > summary").click()
+  await activity.locator("summary").filter({ hasText: "broken" }).click()
   await expect(page.getByText('"input": null', { exact: false })).toBeVisible()
   await page.locator('[data-message-id="future-shell-output"] summary').click()
   await expect(page.getByText('"preserved": "future shape"', { exact: false })).toBeVisible()
@@ -388,4 +493,131 @@ test("load only recent sessions, paginate on demand and search beyond the loaded
   await expect(
     page.getByRole("heading", { name: "Recent 00 conversation", exact: true }),
   ).toBeVisible()
+})
+
+for (const format of ["raw", "before-outline", "current"]) {
+  test(`Markdown boundaries and file evidence survive storage changes (${format})`, async ({ page, request }) => {
+    const id = `ses_evidence_${format}`
+    const file = (name: string) => ({ type: "file", mime: "image/png", name, data: `evidence-${name}` })
+    const messages = [
+      { id: "question", type: "user", text: "Compare these.", files: [file("first.png"), file("second.png")] },
+      {
+        id: "answer", type: "assistant", agent: "build", content: [
+          { type: "text", text: "```text\n未完" },
+          { type: "tool", name: "read", state: {
+            input: { path: `folder/${"long-name-".repeat(32)}` },
+            status: "completed", content: [file("nested.png")],
+          } },
+          { type: "text", text: "## Result 🚀" },
+          { type: "file", name: "answer.png", data: "evidence-answer.png" },
+        ],
+      },
+      { id: "failed", type: "compaction", status: "failed", reason: "manual", error: "Summary failed." },
+    ]
+    const body = envelope({ ...fixtures[0]!, id })
+    const projections = messages.map(projectMessage)
+    if (format === "before-outline") for (const message of projections) delete message.outline
+    const result = await request.post(`${process.env.SPOOL_INGEST_URL}/v1/sync/sessions/${id}/snapshot`, {
+      headers: { authorization: `Bearer ${sources.studio!.token}` },
+      data: {
+        ...body, upsert_messages: messages, message_order: messages.map(message => message.id),
+        retrieval: format === "raw" ? undefined : { ...body.retrieval, messages: projections },
+      },
+    })
+    expect(result.status()).toBe(201)
+    const requests: string[] = []
+    page.on("request", request => {
+      const url = new URL(request.url())
+      if (url.pathname === "/api/message-detail") requests.push(url.searchParams.get("index")!)
+    })
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.goto(`/sessions/${id}#2`)
+    await expect(page.getByRole("heading", { name: "Result 🚀" })).toBeVisible()
+    await expect(page.locator('[id="2"] pre')).toHaveText("未完")
+    expect(requests).toEqual([])
+    const open = async (label: string) => page.locator("summary").filter({ hasText: label }).click()
+    if (format === "before-outline") {
+      for (const summary of await page.locator("summary").filter({ hasText: "Message details" }).all()) {
+        await summary.click()
+      }
+    }
+    await open("second.png")
+    await expect(page.getByText(/evidence-second\.png/)).toBeVisible()
+    await expect(page.getByText(/evidence-first\.png/)).toHaveCount(0)
+    await open("answer.png")
+    await expect(page.getByText(/evidence-answer\.png/)).toBeVisible()
+    await open("read")
+    const name = page.locator(".tool-name")
+    await expect(name).toHaveText("read")
+    expect(await name.evaluate(el =>
+      el.scrollWidth === el.clientWidth && el.clientHeight <= parseFloat(getComputedStyle(el).lineHeight),
+    )).toBe(true)
+    await open("nested.png")
+    await expect(page.getByText(/evidence-nested\.png/)).toBeVisible()
+    await open("Compaction")
+    await expect(page.getByText("Summary failed.", { exact: true })).toBeVisible()
+    await expect(page.getByText("Compaction failed", { exact: true })).toBeVisible()
+    expect(await page.locator(".conversation-scroll").evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true)
+    expect(requests.sort()).toEqual(format === "raw" ? [] : ["1", "2", "3"])
+    await page.screenshot({ path: path.join(artifacts, `spool-mobile-evidence-${format}.png`) })
+  })
+}
+
+test("a linked tool stays visible when an earlier page joins its activity", async ({ page, request }) => {
+  const id = "ses_paged_activity"
+  const tools = ["Earlier tool", "Linked tool"].map((name, index) => ({
+    id: `tool-${index}`, type: "assistant", agent: "build",
+    content: [{ type: "tool", name, state: { input: "fixture", content: [{ type: "text", text: `${name} result` }] } }],
+  }))
+  const messages = [
+    ...tools,
+    ...Array.from({ length: 99 }, (_, index) => ({ id: `prompt-${index}`, type: "user", text: `Prompt ${index}` })),
+  ]
+  const body = envelope({ ...fixtures[0]!, id })
+  const response = await request.post(`${process.env.SPOOL_INGEST_URL}/v1/sync/sessions/${id}/snapshot`, {
+    headers: { authorization: `Bearer ${sources.studio!.token}` },
+    data: {
+      ...body, upsert_messages: messages, message_order: messages.map(message => message.id),
+      retrieval: { ...body.retrieval, messages: messages.map(projectMessage) },
+    },
+  })
+  expect(response.status()).toBe(201)
+  await page.goto(`/sessions/${id}#2`)
+  const linked = page.locator('[id="2"]')
+  const activity = page.locator("details.activity")
+  await expect(linked).toBeInViewport()
+  await expect(activity).toHaveCount(0)
+  await page.getByRole("button", { name: "Show earlier messages" }).click()
+  await expect(activity).toHaveAttribute("open", "")
+  await expect(linked).toBeInViewport()
+  await expect(linked).toContainClass("linked")
+  await linked.locator("summary").click()
+  await expect(linked.getByText("Linked tool result")).toBeVisible()
+})
+
+test("original messages stay exact and a mismatched outline cannot label another tool's result", async ({ page, request }) => {
+  const session = selection("studio", "ses_reader")
+  await page.route(`**${session.replace("/sessions/", "/api/sessions/")}?view=conversation`, async route => {
+    const response = await route.fetch()
+    const transcript: Transcript = await response.json()
+    const message = transcript.messages.find(message => message.index === 4)
+    if (!message || "raw" in message || !message.outline?.parts) throw new Error("Expected the projected fixture")
+    const [thinking, read, bash, ...reply] = message.outline.parts
+    message.outline.parts = [thinking, bash, read, ...reply]
+    await route.fulfill({ response, json: transcript })
+  })
+  await page.goto(`${session}#4`)
+  const details = `/api/message-detail?source=${sources.studio!.source_id}&session=ses_reader&revision=1&index=4`
+  const original = page.getByRole("link", { name: "Open original message 4" })
+  await expect(original).toHaveAttribute("href", details)
+  await expect(original).toHaveAttribute("target", "_blank")
+  const response = await request.get(details)
+  expect(response.status()).toBe(200)
+  expect(await response.text()).toBe(JSON.stringify(primaryMessages[3]))
+  await page.locator("details.activity > summary").click()
+  const tool = page.locator("details.tool").filter({ hasText: "cargo test --workspace" })
+  await tool.locator("summary").click()
+  await expect(tool).toContainText("These details don’t match the conversation.")
+  await expect(tool).not.toContainText("Router::new()")
+  await expect(tool.getByRole("link", { name: "Open original message" })).toHaveAttribute("href", details)
 })

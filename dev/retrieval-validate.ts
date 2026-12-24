@@ -12,10 +12,10 @@ import { DeliveryFixture, type DeliveryResult } from "./retrieval-fixture/delive
 import { providerID } from "./retrieval-fixture/models"
 
 interface Source { source_id: string; token: string; alias?: string }
-interface FoundSession { session: string; repository: string | null; revision: string; captured_at: string; message_count: number; status: string; match: { index: number; excerpt: string; read_cursor: string } | null }
+interface FoundSession { session: string; parent_session: string | null; repository: string | null; revision: string; captured_at: string; message_count: number; status: string; match: { index: number; excerpt: string; read_cursor: string } | null }
 interface Found { sessions: FoundSession[]; coverage: { total_sessions: number; indexed_sessions: number; unassigned_repository_sessions: number }; next_cursor: string | null }
-interface Searched { session: string; revision: string; matches: { index: number; excerpt: string; read_cursor: string }[]; next_cursor: string | null }
-interface Read { session: string; url: string; revision: string; messages: { index: number; id: string; role: string; text: string; offset_bytes: number; total_bytes: number; url: string }[]; next_cursor: string | null }
+interface Searched { session: string; parent_session: string | null; revision: string; matches: { index: number; excerpt: string; read_cursor: string }[]; next_cursor: string | null }
+interface Read { session: string; parent_session: string | null; url: string; revision: string; messages: { index: number; id: string; role: string; text: string; offset_bytes: number; total_bytes: number; url: string; activity?: Record<string, JsonValue>[] }[]; next_cursor: string | null }
 
 const repository = path.resolve(import.meta.dir, "..")
 const root = await realpath(await mkdtemp(path.join(tmpdir(), "retrieval-validate-")))
@@ -65,11 +65,18 @@ async function converged(host: Host, source: Source, id: string) {
   return waitFor(`capture to PostgreSQL: ${source.source_id}/${id}`, async () => {
     const expected = await host.client.experimental.session.export({ sessionID: id })
     const raw = await runtime.sql(`SELECT json_build_object('revision', revision::text, 'repository', repository,
-      'info', info, 'messages', COALESCE((SELECT json_agg(payload ORDER BY position) FROM messages m
+      'info', info, 'messages', COALESCE((SELECT json_agg(json_build_array(payload, encode(detail,'base64')) ORDER BY position) FROM messages m
       WHERE m.source_id=s.source_id AND m.session_id=s.session_id), '[]'::json)) FROM sessions s
       WHERE source_id=${quote(source.source_id)} AND session_id=${quote(id)} AND retrieval_title IS NOT NULL AND deleted_at IS NULL`)
     if (!raw) return undefined
     const actual = JSON.parse(raw)
+    actual.messages = actual.messages.map(([payload, frame]: [unknown, string | null]) => {
+      if (!frame) return payload
+      const packed = Buffer.from(frame, "base64")
+      assert.equal(packed[0], 1)
+      const pair = Buffer.from(Bun.zstdDecompressSync(packed.subarray(1)))
+      return JSON.parse(pair.toString("utf8", 0, pair.readUInt32LE(pair.length - 4)))
+    })
     return isDeepStrictEqual(actual.info, expected.info) && isDeepStrictEqual(actual.messages, expected.messages) ? actual : undefined
   }, 30_000, runtime.signal)
 }
@@ -138,7 +145,7 @@ try {
   await seed(first, worktreeID, worktree, "worktree")
   await seed(second, sharedID, clone, "clone")
   const unassignedID = "ses_retrieval_unassigned"
-  await seed(first, unassignedID, location(first, "project-b").directory, "unassigned")
+  await seed(first, unassignedID, location(first, "project-b").directory, "unassigned", worktreeID)
   await Promise.all([activate(first, main), activate(first, worktree), activate(second, clone)])
   const captured = await Promise.all([
     converged(first, primary, sharedID), converged(first, primary, worktreeID),
@@ -168,6 +175,10 @@ try {
   assert.ok(Number.isFinite(Date.parse(found.captured_at)))
   assert.equal(found.revision, captured[0].revision)
   assert.ok(found.match?.read_cursor)
+  const parent = `${primary.alias}/${worktreeID}`
+  assert.equal(broad.sessions.find((item) => item.session === unassignedID)?.parent_session, parent)
+  assert.equal((await tool<Searched>(first, "search", { session: unassignedID, query: needle })).parent_session, parent)
+  assert.equal((await tool<Read>(first, "read", { session: unassignedID })).parent_session, parent)
   pass("public registration and skill discovery; cross-source find, exact repository filter, coverage and cursor-only pagination")
 
   assert.equal((await tool<Read>(first, "read", { session: worktreeID })).session, worktreeReference)
@@ -182,6 +193,12 @@ try {
   const linked = await tool<Read>(first, "read", { session: `${runtime.url}/sessions/${reference}#2` })
   assert.equal(linked.url, `${runtime.url}/sessions/${reference}`)
   assert.deepEqual(linked.messages.map((message) => [message.index, message.url]), [[2, `${runtime.url}/sessions/${reference}#2`]])
+  assert.deepEqual(linked.messages[0]!.activity, [{ kind: "reasoning" }, { kind: "tool", name: "shell" }])
+  assert.doesNotMatch(linked.messages[0]!.text, /toolinputquartz|tooloutputquartz|reasoningonlyquartz/)
+  const withoutProse = (await tool<Read>(first, "read", { session: reference, start: 4 })).messages[0]!
+  assert.equal(withoutProse.role, "synthetic")
+  assert.equal(withoutProse.text, "")
+  assert.deepEqual(withoutProse.activity, [{ kind: "details" }])
   pass("registered tools resolve unique native IDs, legacy UUID references and reader links; ambiguous copies offer alias-qualified choices without merging stores")
 
   const search = await tool<Searched>(first, "search", { session: reference, revision: found.revision, query: needle, limit: 1 })
@@ -189,8 +206,9 @@ try {
   assert.match(search.matches[0]!.excerpt, /second ordinary match/)
   assert.ok(search.matches[0]!.read_cursor.length <= 80, "Evidence cursor is no longer compact")
   const ordinaryJump = await tool<Read>(first, "read", { cursor: search.matches[0]!.read_cursor })
-  assert.ok(ordinaryJump.messages[0]!.offset_bytes > 50_000)
+  assert.equal(ordinaryJump.messages[0]!.offset_bytes, 0)
   assert.match(ordinaryJump.messages[0]!.text, /second ordinary match/)
+  assert.doesNotMatch(ordinaryJump.messages[0]!.text, /toolinputquartz|reasoningonlyquartz/)
   assert.ok(search.next_cursor)
   const tail = await tool<Searched>(first, "search", { cursor: search.next_cursor })
   assert.deepEqual(tail.matches.map((match) => match.index), [1])
@@ -198,7 +216,11 @@ try {
   const evidencePage = await tool<Read>(first, "read", { cursor: tail.matches[0]!.read_cursor })
   assert.match(evidencePage.messages[0]!.text, /durable WAL fencing/)
   assert.match(evidencePage.messages[0]!.text, /\\u0000/)
+  assert.deepEqual(evidencePage.messages[0]!.activity, [{ kind: "file", name: "synthetic.bin", mime: "application/octet-stream" }])
   assert.ok(!evidencePage.messages[0]!.text.includes(Buffer.from("binaryonlyquartz").toString("base64")), "Read exposed inline binary data")
+  const fullUser = await tool<Read>(first, "read", { session: reference, include_details: true })
+  assert.match(fullUser.messages[0]!.text, /synthetic\.bin/)
+  assert.doesNotMatch(fullUser.messages[0]!.text, new RegExp(Buffer.from("binaryonlyquartz").toString("base64")))
   const independent = await tool<Read>(first, "read", { session: secondReference, start: 1 })
   assert.match(independent.messages[0]!.text, /clone independent evidence/)
   assert.doesNotMatch(independent.messages[0]!.text, /durable WAL fencing/)
@@ -209,13 +231,14 @@ try {
   }
   const toolHit = await tool<Searched>(first, "search", { session: reference, query: "toolinputquartz", include_tools: true })
   assert.doesNotMatch(toolHit.matches[0]!.excerpt, /speculative|guess/)
+  assert.equal(await runtime.sql(`SELECT count(detail) FROM messages WHERE session_id=${quote(sharedID)} AND position=1`), "2")
   const rawTool = await tool<Read>(first, "read", { cursor: toolHit.matches[0]!.read_cursor })
   assert.ok(rawTool.messages[0]!.offset_bytes > 50_000)
   assert.match(rawTool.messages[0]!.text, /toolinputquartz/)
   assert.match(rawTool.messages[0]!.text, /tooloutputquartz/)
-  pass("literal ordered search and source-qualified evidence; excerpts/jumps skip earlier reasoning hits and tool opt-in excludes reasoning/binary/synthetic text")
+  pass("lightweight conversation reads retain activity, links and lineage; ordinary and tool searches jump to the matching view")
 
-  let page = await tool<Read>(first, "read", { session: reference, revision: found.revision, start: 3, end: 4 })
+  let page = await tool<Read>(first, "read", { session: reference, revision: found.revision, start: 3, end: 4, include_details: true })
   const staleCursor = page.next_cursor
   assert.ok(staleCursor, "Long synthetic message must require continuation")
   const reconstructed = new Map<number, { text: string; total: number }>()
@@ -253,6 +276,13 @@ try {
   assert.deepEqual((await first.client.agent.list({ location: location(first) })).data.map(({ id, permissions }) => ({ id, permissions })),
     agentsBefore.data.map(({ id, permissions }) => ({ id, permissions })))
   pass("real General agent loop loads the skill, executes find/search/read and receives evidence; Explore permissions unchanged (scripted AI SDK, not provider validation or model judgment)")
+
+  const restored = JSON.parse(await runtime.admin("session", "unpack", "--limit", "100"))
+  assert.ok(restored.converted > 0)
+  assert.equal(await runtime.sql(`SELECT count(detail) FROM messages WHERE session_id=${quote(sharedID)}`), "0")
+  assert.deepEqual(await converged(first, primary, sharedID), captured[0])
+  assert.deepEqual(await tool<Read>(first, "read", { cursor: toolHit.matches[0]!.read_cursor }), rawTool)
+  pass("tool evidence cursors, exported messages and revisions survive compression and rollback")
 
   interface Published { artifact: { id: string; revision: string; type: string; title: string; session: string | null; url: string } }
   assert.ok((await first.client.skill.list({ location: location(first) })).data.some((skill) => skill.id === "spool.publishing-artifacts"))
