@@ -4,15 +4,30 @@ use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use spool_server::{connect, migrate, router};
-use sqlx::{AssertSqlSafe, PgPool};
+use sqlx::{AssertSqlSafe, PgPool, Row};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
+
+#[path = "support/detail.rs"]
+mod detail;
 
 struct Harness {
     pool: PgPool,
     database_url: String,
     url: String,
     client: Client,
+}
+
+// Check the stored format independently of the production reader.
+fn stored_detail(frame: Vec<u8>) -> (String, String) {
+    assert_eq!(frame[0], 1);
+    let mut bytes = zstd::decode_all(&frame[1..]).unwrap();
+    let end = bytes.len() - 4;
+    let boundary = u32::from_le_bytes(bytes[end..].try_into().unwrap()) as usize;
+    bytes.truncate(end);
+    let mut payload = String::from_utf8(bytes).unwrap();
+    let text = payload.split_off(boundary);
+    (payload, text)
 }
 
 impl Harness {
@@ -79,24 +94,36 @@ impl Harness {
     }
 
     async fn messages(&self, source: Uuid, session: &str) -> Vec<(String, i32, String, String)> {
-        sqlx::query_as(
-            "SELECT message_id, position, payload::text, xmin::text FROM messages \
+        sqlx::query(
+            "SELECT message_id, position, payload::text, xmin::text, detail FROM messages \
              WHERE source_id = $1 AND session_id = $2 ORDER BY position",
         )
         .bind(source)
         .bind(session)
+        .map(|row: sqlx::postgres::PgRow| {
+            let raw = row
+                .get::<Option<String>, _>("payload")
+                .unwrap_or_else(|| stored_detail(row.get("detail")).0);
+            (
+                row.get("message_id"),
+                row.get("position"),
+                raw,
+                row.get("xmin"),
+            )
+        })
         .fetch_all(&self.pool)
         .await
         .unwrap()
     }
 
     async fn projection(&self, source: Uuid, session: &str) -> Value {
-        let state: String = sqlx::query_scalar(
+        let (state, frames): (String, Vec<Option<Vec<u8>>>) = sqlx::query_as(
             "SELECT json_build_object('title', retrieval_title, 'repository', repository, 'activity', activity, \
              'messages', COALESCE((SELECT json_agg(json_build_object('id', message_id, 'role', retrieval_role, \
              'text', retrieval_text, 'conversation', conversation_text, 'tools', tool_text, \
              'conversation_spans', conversation_spans, 'tool_spans', tool_spans) ORDER BY position) \
-             FROM messages WHERE source_id = $1 AND session_id = $2), '[]'::json))::text \
+             FROM messages WHERE source_id = $1 AND session_id = $2), '[]'::json))::text, \
+             ARRAY(SELECT detail FROM messages WHERE source_id = $1 AND session_id = $2 ORDER BY position) \
              FROM sessions WHERE source_id = $1 AND session_id = $2",
         )
         .bind(source)
@@ -104,7 +131,14 @@ impl Harness {
         .fetch_one(&self.pool)
         .await
         .unwrap();
-        serde_json::from_str(&state).unwrap()
+        let mut state: Value = serde_json::from_str(&state).unwrap();
+        for (i, frame) in frames.into_iter().enumerate() {
+            if let Some(frame) = frame {
+                assert!(state["messages"][i]["text"].is_null());
+                state["messages"][i]["text"] = json!(stored_detail(frame).1);
+            }
+        }
+        state
     }
 }
 
@@ -162,7 +196,7 @@ async fn postgres_http_contract() {
     let mut url = reqwest::Url::parse(&database_url).unwrap();
     url.set_path(&database);
     let pool = connect(url.as_str()).await.unwrap();
-    migrate(&pool).await.unwrap();
+    migrate_lineage(&pool).await;
     migrate(&pool).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -180,6 +214,7 @@ async fn postgres_http_contract() {
     // Keep cleanup outside the task so failed assertions also drop the disposable DB.
     let result = tokio::spawn(async move {
         let (_, outage_token) = harness.source("outage");
+        recover_details(&harness).await;
         source_alias_assignment(&harness).await;
         source_alias_validation(&harness).await;
         source_alias_races(&harness).await;
@@ -188,6 +223,7 @@ async fn postgres_http_contract() {
         large_sessions(&harness).await;
         validation_and_raw_json(&harness).await;
         retrieval_projections(&harness).await;
+        conversation_outlines(&harness).await;
         retrieval_span_validation(&harness).await;
         credentials_and_purge(&harness).await;
         admission_and_limits(&harness).await;
@@ -224,6 +260,209 @@ async fn postgres_http_contract() {
     .unwrap();
     admin.close().await;
     result.unwrap();
+}
+
+async fn migrate_lineage(pool: &PgPool) {
+    sqlx::migrate!().run_to(12, pool).await.unwrap();
+    let source = spool_server::admin::add_source(pool, "historical")
+        .await
+        .unwrap()
+        .source_id;
+    sqlx::query(
+        "INSERT INTO sessions (source_id, session_id, revision, format, info, info_hash, upstream_version, collector_version, captured_at) \
+         SELECT $1, 's' || i, 7, 'opencode.v2', \
+         CASE WHEN i = 0 THEN '{\"fork\":{\"sessionID\":\"other\"}}'::json ELSE $2::json END, \
+         $3, 'fixture', 'fixture', now() FROM generate_series(0, 300) i",
+    )
+    .bind(source)
+    .bind(r#"{"parentID":"s0","extra":"\u0000"}"#)
+    .bind([0_u8; 32].as_slice())
+    .execute(pool)
+    .await
+    .unwrap();
+    migrate(pool).await.unwrap();
+    // Old writers must fail before they can overwrite the projection underneath an outline.
+    let error = sqlx::query("SELECT info_hash FROM sessions FOR UPDATE")
+        .execute(pool)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.as_database_error().unwrap().code().as_deref(),
+        Some("42703")
+    );
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE parent_id = 's0'), count(*) FILTER (WHERE parent_id IS NULL) \
+         FROM sessions WHERE source_id = $1 AND revision = 7",
+    )
+    .bind(source).fetch_one(pool).await.unwrap();
+    assert_eq!(counts, (300, 1));
+}
+
+async fn recover_details(h: &Harness) {
+    let (source, _) = h.source("recovery");
+    let raw = r#"{ "id" : "m", "nul" : "\u0000", "x": "東京", "x": 1.0 }"#;
+    let text = "résumé 🧵\n";
+    for id in ["a-locked", "b-invalid", "c-valid"] {
+        sqlx::query(
+            "INSERT INTO sessions (source_id, session_id, revision, format, info, info_sha256,
+                upstream_version, collector_version, captured_at)
+             VALUES ($1,$2,7,'opencode.v2','{}',sha256('fixture'),'test','test',now())",
+        )
+        .bind(source)
+        .bind(id)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO messages (source_id,session_id,message_id,position,detail,payload_hash,
+                retrieval_role,conversation_text,tool_text,conversation_spans,tool_spans,outline)
+             VALUES ($1,$2,'m',0,$3,sha256($4),'assistant','','','[]','[]','{\"parts\":[]}')",
+        )
+        .bind(source)
+        .bind(id)
+        .bind(detail::frame(raw, text))
+        .bind(if id == "b-invalid" {
+            b"wrong".as_slice()
+        } else {
+            raw.as_bytes()
+        })
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    }
+    let mut lock = h.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM sessions WHERE session_id='a-locked' FOR UPDATE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_spool-server"))
+        .env("DATABASE_URL", &h.database_url)
+        .args(["session", "unpack", "--limit", "1"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["invalid"], 1);
+    assert_eq!(report["converted"], 1);
+    assert!(report["first_error"].as_str().unwrap().contains("SHA-256"));
+    let restored: (String, String, i64) = sqlx::query_as(
+        "SELECT payload::text, retrieval_text, revision FROM messages JOIN sessions USING (source_id,session_id)
+         WHERE session_id='c-valid' AND detail IS NULL AND outline='{\"parts\":[]}'"
+    ).fetch_one(&h.pool).await.unwrap();
+    assert_eq!(restored, (raw.into(), text.into(), 7));
+    lock.rollback().await.unwrap();
+    let (a, b) = tokio::join!(
+        spool_server::unpack::run(&h.pool, 1),
+        spool_server::unpack::run(&h.pool, 1)
+    );
+    assert_eq!(a.unwrap().converted + b.unwrap().converted, 1);
+    let remaining: Vec<String> =
+        sqlx::query_scalar("SELECT session_id FROM messages WHERE detail IS NOT NULL")
+            .fetch_all(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, ["b-invalid"]);
+    for id in ["a-locked", "b-invalid", "c-valid"] {
+        spool_server::admin::purge_session(&h.pool, source, id)
+            .await
+            .unwrap();
+    }
+}
+
+async fn conversation_outlines(h: &Harness) {
+    let (source, token) = h.source("conversation");
+    let mut body = snapshot("child", None, &["m"], json!([{"id":"m", "text":"界"}]));
+    let outline = json!({"parts":[{"kind":"file", "name":"input.png"}]});
+    body["retrieval"] = retrieval(json!([{
+        "id":"m", "role":"user", "text":"界", "conversation":"界", "tools":"",
+        "conversation_spans":[[0,3]], "tool_spans":[], "outline":outline
+    }]));
+    let state = || async {
+        let (parent, outline): (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT parent_id, outline::text FROM sessions JOIN messages USING (source_id, session_id) \
+             WHERE source_id = $1 AND session_id = 'child'",
+        ).bind(source).fetch_one(&h.pool).await.unwrap();
+        (
+            parent,
+            outline.map(|value| serde_json::from_str::<Value>(&value).unwrap()),
+        )
+    };
+    assert_eq!(h.post(&token, "child", &body).await.0, StatusCode::CREATED);
+    let initial = state().await;
+    assert_eq!(initial, (Some("opaque-fork".into()), Some(outline)));
+    body["base_revision"] = json!("1");
+    body["retrieval"]["messages"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("outline");
+    let stored = h.messages(source, "child").await;
+    assert_eq!(h.post(&token, "child", &body).await.0, StatusCode::OK);
+    assert_eq!(
+        state().await,
+        initial,
+        "an older collector replay retains labels"
+    );
+    assert_eq!(
+        h.messages(source, "child").await,
+        stored,
+        "unchanged replay preserves xmin"
+    );
+    body["base_revision"] = json!("2");
+    body["info"]["parentID"] = json!("child");
+    for invalid in [
+        json!([[], null, null, null, null, null, null]),
+        json!({"parts":[{"kind":"text"}]}),
+        json!({"parts":[{"kind":"file","name":"bad\0name"}]}),
+        json!({"parts":[{"kind":"file","data":"secret"}]}),
+        json!({"parts":[], "agent":"invalid"}),
+        json!({"parts":vec![json!({"kind":"file"});300]}),
+    ] {
+        body["retrieval"]["messages"][0]["outline"] = invalid;
+        assert_eq!(
+            h.post(&token, "child", &body).await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    assert_eq!(state().await, initial);
+    // Projection-only changes and parent changes must be visible at the same revision.
+    let revised = json!({"parts":[]});
+    body["retrieval"]["messages"][0]["outline"] = revised.clone();
+    assert_eq!(h.post(&token, "child", &body).await.0, StatusCode::OK);
+    assert_eq!(state().await, (None, Some(revised)));
+    body["base_revision"] = json!("3");
+    body["retrieval"]["messages"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("outline");
+    body["retrieval"]["messages"][0]["conversation"] = json!("");
+    body["retrieval"]["messages"][0]["conversation_spans"] = json!([]);
+    assert_eq!(h.post(&token, "child", &body).await.0, StatusCode::OK);
+    assert_eq!(
+        state().await,
+        (None, None),
+        "incompatible projection drops obsolete labels"
+    );
+    body["base_revision"] = json!("4");
+    body["retrieval"]["messages"][0]["outline"] = json!({"parts":[{"kind":"file","name":"v2"}]});
+    assert_eq!(h.post(&token, "child", &body).await.0, StatusCode::OK);
+    assert!(state().await.1.is_some());
+    body["base_revision"] = json!("5");
+    body["retrieval"]["messages"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("outline");
+    body["upsert_messages"][0]["file"] = json!("different");
+    assert_eq!(h.post(&token, "child", &body).await.0, StatusCode::OK);
+    assert_eq!(
+        state().await,
+        (None, None),
+        "a new export invalidates the outline even when the searchable text is identical"
+    );
+    body["base_revision"] = json!("6");
+    body["upsert_messages"][0]["text"] = json!("replacement");
+    body.as_object_mut().unwrap().remove("retrieval");
+    assert_eq!(h.post(&token, "child", &body).await.0, StatusCode::OK);
+    assert_eq!(state().await, (None, None));
 }
 
 async fn source_alias_assignment(h: &Harness) {
@@ -914,15 +1153,15 @@ async fn validation_and_raw_json(h: &Harness) {
         serde_json::from_str::<Value>(&rows[0].2).unwrap()["parts"][0]["text"],
         "a\0b"
     );
-    let (info, info_hash): (String, Vec<u8>) = sqlx::query_as(
-        "SELECT info::text, info_hash FROM sessions WHERE source_id = $1 AND session_id = 'raw'",
+    let (info, info_sha256): (String, Vec<u8>) = sqlx::query_as(
+        "SELECT info::text, info_sha256 FROM sessions WHERE source_id = $1 AND session_id = 'raw'",
     )
     .bind(source)
     .fetch_one(&h.pool)
     .await
     .unwrap();
     assert_eq!(info, raw_info);
-    assert_eq!(info_hash, Sha256::digest(raw_info.as_bytes()).as_slice());
+    assert_eq!(info_sha256, Sha256::digest(raw_info.as_bytes()).as_slice());
     let hash: Vec<u8> = sqlx::query_scalar(
         "SELECT payload_hash FROM messages WHERE source_id = $1 AND session_id = 'raw'",
     )
@@ -991,6 +1230,20 @@ async fn retrieval_projections(h: &Harness) {
         (StatusCode::OK, json!({"revision": "2", "changed": false}))
     );
     let partial = h.messages(source, "projected").await;
+    let packed: Vec<bool> = sqlx::query_scalar(
+        "SELECT detail IS NOT NULL FROM messages WHERE source_id = $1 AND session_id = 'projected' ORDER BY position",
+    )
+    .bind(source)
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        packed,
+        [
+            std::env::var("SPOOL_COMPRESS_DETAILS").as_deref() == Ok("1"),
+            false
+        ]
+    );
     assert_eq!(partial[0].2, initial[0].2);
     assert_ne!(partial[0].3, initial[0].3);
     assert_eq!(partial[1], initial[1]);
@@ -1423,9 +1676,9 @@ async fn credentials_and_purge(h: &Harness) {
     let purged = h.cli(&["session", "purge", &source.to_string(), "purge"]);
     assert_eq!(purged["revision"], "2");
     assert!(h.messages(source, "purge").await.is_empty());
-    let tombstone: (bool, bool) = sqlx::query_as("SELECT info IS NULL, info_hash IS NULL FROM sessions WHERE source_id = $1 AND session_id = 'purge'")
+    let tombstone: (bool, bool, bool) = sqlx::query_as("SELECT info IS NULL, info_sha256 IS NULL, parent_id IS NULL FROM sessions WHERE source_id = $1 AND session_id = 'purge'")
         .bind(source).fetch_one(&h.pool).await.unwrap();
-    assert_eq!(tombstone, (true, true));
+    assert_eq!(tombstone, (true, true, true));
     assert_eq!(h.post(&token, "purge", &body).await.0, StatusCode::GONE);
     let update = snapshot("purge", Some("2"), &[], json!([]));
     assert_eq!(h.post(&token, "purge", &update).await.0, StatusCode::GONE);

@@ -1,7 +1,9 @@
 import { expect, test } from "@playwright/test"
 import path from "node:path"
-import { conversation, conversationLog } from "../../dev/antigravity"
+import { conversation, conversationLog, logSteps } from "../../dev/antigravity"
 import { transcript } from "../../plugin/src/antigravity"
+import { projectRetrieval } from "../../plugin/src/projection"
+import { envelope, fixtures } from "./fixtures"
 
 const sources: Record<string, { source_id: string; token: string }> = JSON.parse(
   process.env.SPOOL_WEB_FIXTURES!,
@@ -46,6 +48,17 @@ test("the owner messages a running session, and only sessions on online machines
 
   const message = page.getByRole("textbox", { name: "Message" })
   await message.fill("Please rerun the checks.\nThen report back.")
+  const fixture = fixtures.find(f => f.id === "ses_security")!
+  const updated = await fetch(`${process.env.SPOOL_INGEST_URL}/v1/sync/sessions/ses_security/snapshot`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${sources.studio!.token}`, "content-type": "application/json" },
+    body: JSON.stringify(envelope(fixture, "1")),
+  })
+  expect(updated.status).toBe(200)
+  await page.locator("summary").filter({ hasText: "tracker.png" }).click()
+  await page.getByRole("button", { name: "Reload session" }).click()
+  await expect(page.locator("summary").filter({ hasText: "tracker.png" })).toBeVisible()
+  await expect(message).toHaveValue("Please rerun the checks.\nThen report back.")
   await page.screenshot({ path: path.join(artifacts, "spool-composer.png") })
   await message.press("ControlOrMeta+Enter")
   await expect(page.getByRole("status").filter({ hasText: "Sent." })).toBeVisible()
@@ -64,25 +77,46 @@ test("the owner messages a running session, and only sessions on online machines
   await expect(page.getByRole("textbox", { name: "Message" })).toHaveCount(0)
 })
 
-test("Antigravity shows the conversation and paired results without a composer", async ({ page }) => {
-  const { info, messages } = transcript(conversation, conversationLog, "/synthetic/projects/flight")
-  const response = await fetch(`${process.env.SPOOL_INGEST_URL}/v1/sync/sessions/${conversation}/snapshot`, {
-    method: "POST",
-    headers: { authorization: `Bearer ${sources.studio!.token}`, "content-type": "application/json" },
-    body: JSON.stringify({
-      base_revision: null, format: "antigravity.v1", upstream_version: "unknown",
-      collector_version: "synthetic", captured_at: new Date().toISOString(),
-      info, message_order: messages.map(m => m.id), upsert_messages: messages,
-    }),
+for (const [index, format] of ["raw", "before-outline", "current"].entries()) {
+  test(`Antigravity preserves labels, errors and paired results (${format})`, async ({ page, request }) => {
+    const id = conversation.slice(0, -1) + index
+    const log = conversationLog + logSteps({
+      step_index: 5, type: "ERROR_MESSAGE", status: "ERROR", content: "Flight interrupted.",
+    })
+    const { info, messages } = transcript(id, log, "/synthetic/projects/flight")
+    const retrieval = projectRetrieval({ info, messages }, messages, null)
+    if (format === "before-outline") for (const message of retrieval.messages) delete message.outline
+    const response = await request.post(`${process.env.SPOOL_INGEST_URL}/v1/sync/sessions/${id}/snapshot`, {
+      headers: { authorization: `Bearer ${sources.studio!.token}` },
+      data: {
+        base_revision: null, format: "antigravity.v1", upstream_version: "unknown",
+        collector_version: "synthetic", captured_at: new Date().toISOString(),
+        info, message_order: messages.map(m => m.id), upsert_messages: messages,
+        retrieval: format === "raw" ? undefined : retrieval,
+      },
+    })
+    expect(response.status()).toBe(201)
+    await page.goto(`/sessions/${id}#2`)
+    await expect(page.getByText("Ready for liftoff. 🚀")).toBeVisible()
+    await expect(page.getByRole("textbox", { name: "Message" })).toHaveCount(0)
+    if (format === "before-outline") await page.locator('[id="2"] summary').click()
+    await expect(page.locator(".agent-label")).toHaveText("Antigravity")
+    const event = page.locator('[id="4"]')
+    await expect(event.locator("summary")).toContainText(format === "before-outline" ? "System message" : "Error")
+    await event.locator("summary").click()
+    await expect(event).toContainText("Flight interrupted.")
+    await expect(event).toContainText("Error")
+    const tool = page.locator("details.tool").filter({ hasText: "read_file" })
+    await expect(tool.locator("summary")).toContainText("launch.ts")
+    await tool.locator("summary").click()
+    await expect(tool).toContainText("const launchWindow = 42")
+    await expect(tool).not.toContainText("Orbital tests passed")
+    const command = page.locator("details.tool").filter({ hasText: "bun test" })
+    await expect(command.locator(".tool-name")).toHaveText("run_command")
+    expect(await command.locator(".tool-name").evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true)
+    await page.screenshot({ path: path.join(artifacts, `spool-antigravity-${format}.png`) })
+    await command.locator("summary").click()
+    await expect(command).toContainText("Orbital tests passed")
+    await expect(command).toContainText("Exit code: 0")
   })
-  expect(response.status).toBe(201)
-  await page.goto(`/sessions/${conversation}#2`)
-  await expect(page.getByText("Ready for liftoff. 🚀")).toBeVisible()
-  await expect(page.getByRole("textbox", { name: "Message" })).toHaveCount(0)
-  await expect(page.locator(".agent-label")).toHaveText("Antigravity")
-  const tool = page.locator("details.tool").filter({ hasText: "read_file" })
-  await tool.locator("summary").click()
-  await expect(tool).toContainText("const launchWindow = 42")
-  await expect(tool).not.toContainText("Orbital tests passed")
-  await page.screenshot({ path: path.join(artifacts, "spool-antigravity.png") })
-})
+}

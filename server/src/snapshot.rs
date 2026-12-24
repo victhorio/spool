@@ -15,10 +15,10 @@ use sha2::{Digest, Sha256};
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
-use crate::{error::ApiError, reference::valid_id, request};
+use crate::{detail, error::ApiError, lineage, outline, reference::valid_id, request};
 
 const MAX_ITEMS: usize = 100_000;
-const MAX_ARCHIVE: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_ARCHIVE: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_BODY: usize = 64 * 1024 * 1024;
 
 fn check_size(body: &[u8]) -> Result<(), ApiError> {
@@ -141,11 +141,11 @@ struct Retrieval {
     repository: Option<String>,
     activity: f64,
     #[serde(deserialize_with = "bounded_list")]
-    messages: Vec<Projection>,
+    messages: Vec<UploadedProjection>,
 }
 
 #[derive(Deserialize)]
-struct Projection {
+struct UploadedProjection {
     id: String,
     role: String,
     text: String,
@@ -155,6 +155,7 @@ struct Projection {
     conversation_spans: Vec<[usize; 2]>,
     #[serde(deserialize_with = "bounded_list")]
     tool_spans: Vec<[usize; 2]>,
+    outline: Option<Box<RawValue>>,
 }
 
 fn valid_spans(text: &str, searchable: &str, spans: &[[usize; 2]]) -> bool {
@@ -197,15 +198,62 @@ impl ObjectId {
 }
 
 struct Message {
-    payload: Box<RawValue>,
+    body: detail::Stored,
     hash: Vec<u8>,
+    projection: Option<Projection>,
+}
+
+/// The fields that can be queried without opening a message's detail.
+struct Projection {
+    role: String,
+    conversation: String,
+    tools: String,
+    conversation_spans: Vec<[usize; 2]>,
+    tool_spans: Vec<[usize; 2]>,
+    outline: Option<Box<RawValue>>,
+}
+
+impl Message {
+    fn project(&mut self, input: UploadedProjection) -> Result<(), ApiError> {
+        let detail::Stored::Plain { text, .. } = &mut self.body else {
+            return Err(ApiError::manifest());
+        };
+        if self.projection.is_some()
+            || input.role.len() > 256
+            || [&input.role, &input.text, &input.conversation, &input.tools]
+                .iter()
+                .any(|value| value.contains('\0'))
+            || !valid_spans(&input.text, &input.conversation, &input.conversation_spans)
+            || !valid_spans(&input.text, &input.tools, &input.tool_spans)
+            || input.outline.as_deref().is_some_and(|raw| {
+                !outline::valid(
+                    raw,
+                    &input.role,
+                    input.conversation_spans.len(),
+                    input.tool_spans.len(),
+                )
+            })
+        {
+            return Err(ApiError::manifest());
+        }
+        *text = Some(input.text);
+        self.projection = Some(Projection {
+            role: input.role,
+            conversation: input.conversation,
+            tools: input.tools,
+            conversation_spans: input.conversation_spans,
+            tool_spans: input.tool_spans,
+            outline: input.outline,
+        });
+        Ok(())
+    }
 }
 
 pub(crate) struct Snapshot {
     envelope: Envelope,
     retrieval: Option<Retrieval>,
     base: Option<i64>,
-    info_hash: Vec<u8>,
+    info_sha256: Vec<u8>,
     messages: HashMap<String, Message>,
 }
 
@@ -243,14 +291,25 @@ impl Snapshot {
                 return Err(ApiError::manifest());
             }
             let hash = Sha256::digest(payload.get().as_bytes()).to_vec();
-            messages.insert(message.id, Message { payload, hash });
+            messages.insert(
+                message.id,
+                Message {
+                    body: detail::Stored::Plain {
+                        payload: Box::<str>::from(payload).into(),
+                        text: None,
+                    },
+                    hash,
+                    projection: None,
+                },
+            );
         }
         let retrieval = envelope
             .retrieval
             .take()
             .map(|raw| {
-                let retrieval: Retrieval = request::object(raw.get().as_bytes())?;
+                let mut retrieval: Retrieval = request::object(raw.get().as_bytes())?;
                 if retrieval.version != 1
+                    || retrieval.messages.len() != messages.len()
                     || retrieval.title.len() > 4096
                     || retrieval.title.contains('\0')
                     || retrieval
@@ -263,44 +322,31 @@ impl Snapshot {
                 {
                     return Err(ApiError::manifest());
                 }
-                let mut projected = HashSet::with_capacity(retrieval.messages.len());
-                for projection in &retrieval.messages {
-                    if !valid_id(&projection.id)
-                        || !messages.contains_key(&projection.id)
-                        || !projected.insert(projection.id.as_str())
-                        || projection.role.len() > 256
-                        || [
-                            &projection.role,
-                            &projection.text,
-                            &projection.conversation,
-                            &projection.tools,
-                        ]
-                        .iter()
-                        .any(|value| value.contains('\0'))
-                        || !valid_spans(
-                            &projection.text,
-                            &projection.conversation,
-                            &projection.conversation_spans,
-                        )
-                        || !valid_spans(&projection.text, &projection.tools, &projection.tool_spans)
-                    {
-                        return Err(ApiError::manifest());
-                    }
-                }
-                if projected.len() != messages.len() {
-                    return Err(ApiError::manifest());
+                for projection in std::mem::take(&mut retrieval.messages) {
+                    let message = messages
+                        .get_mut(&projection.id)
+                        .ok_or_else(ApiError::manifest)?;
+                    message.project(projection)?;
                 }
                 Ok(retrieval)
             })
             .transpose()?;
-        let info_hash = Sha256::digest(envelope.info.get().as_bytes()).to_vec();
+        let info_sha256 = Sha256::digest(envelope.info.get().as_bytes()).to_vec();
         Ok(Self {
             envelope,
             retrieval,
             base,
-            info_hash,
+            info_sha256,
             messages,
         })
+    }
+
+    // Run on the upload's blocking worker before taking a connection or session lock.
+    pub(crate) fn compress(&mut self) -> Result<(), ApiError> {
+        for message in self.messages.values_mut() {
+            message.body.pack().map_err(|_| detail::invalid())?;
+        }
+        Ok(())
     }
 }
 
@@ -309,7 +355,7 @@ struct SessionRow {
     revision: i64,
     format: String,
     deleted_at: Option<DateTime<Utc>>,
-    info_hash: Option<Vec<u8>>,
+    info_sha256: Option<Vec<u8>>,
 }
 
 #[derive(FromRow)]
@@ -319,26 +365,42 @@ struct MessageRow {
     payload_hash: Vec<u8>,
 }
 
-/// Retrieval projections as the parallel columns of an `unnest` batch, in
-/// table order; a message without one stores nulls.
+/// Parallel columns for the sparse message upsert.
 #[derive(Default)]
-struct Projections<'a> {
-    roles: Vec<Option<&'a str>>,
+struct Upserts<'a> {
+    ids: Vec<&'a str>,
+    positions: Vec<i32>,
+    hashes: Vec<&'a [u8]>,
+    payloads: Vec<Option<&'a str>>,
     texts: Vec<Option<&'a str>>,
+    details: Vec<Option<&'a [u8]>>,
+    roles: Vec<Option<&'a str>>,
     conversations: Vec<Option<&'a str>>,
     tools: Vec<Option<&'a str>>,
     conversation_spans: Vec<Option<String>>,
     tool_spans: Vec<Option<String>>,
+    outlines: Vec<Option<&'a str>>,
 }
 
-impl<'a> Projections<'a> {
-    fn push(&mut self, projection: Option<&'a Projection>) {
+impl<'a> Upserts<'a> {
+    fn push(&mut self, id: &'a str, position: i32, message: &'a Message) {
+        self.ids.push(id);
+        self.positions.push(position);
+        self.hashes.push(&message.hash);
+        let projection = message.projection.as_ref();
+        let (payload, text, detail) = match &message.body {
+            detail::Stored::Plain { payload, text } => {
+                (Some(payload.as_str()), text.as_deref(), None)
+            }
+            detail::Stored::Packed(bytes) => (None, None, Some(bytes.as_slice())),
+        };
+        self.payloads.push(payload);
+        self.texts.push(text);
+        self.details.push(detail);
         let spans =
             |spans: &[[usize; 2]]| serde_json::to_string(spans).expect("serializable spans");
         self.roles
             .push(projection.map(|message| message.role.as_str()));
-        self.texts
-            .push(projection.map(|message| message.text.as_str()));
         self.conversations
             .push(projection.map(|message| message.conversation.as_str()));
         self.tools
@@ -347,20 +409,10 @@ impl<'a> Projections<'a> {
             .push(projection.map(|message| spans(&message.conversation_spans)));
         self.tool_spans
             .push(projection.map(|message| spans(&message.tool_spans)));
-    }
-
-    fn bind<'q>(&'q self, query: PgQuery<'q>) -> PgQuery<'q> {
-        query
-            .bind(&self.roles)
-            .bind(&self.texts)
-            .bind(&self.conversations)
-            .bind(&self.tools)
-            .bind(&self.conversation_spans)
-            .bind(&self.tool_spans)
+        self.outlines
+            .push(projection.and_then(|p| p.outline.as_deref().map(RawValue::get)));
     }
 }
-
-type PgQuery<'q> = sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>;
 
 pub(crate) struct Accepted {
     pub revision: i64,
@@ -382,14 +434,14 @@ pub(crate) async fn accept(
     let created = if snapshot.base.is_none() {
         sqlx::query(
             "INSERT INTO sessions \
-             (source_id, session_id, revision, format, info, info_hash, upstream_version, collector_version, captured_at) \
+             (source_id, session_id, revision, format, info, info_sha256, upstream_version, collector_version, captured_at) \
              VALUES ($1, $2, 1, $8, $3::json, $4, $5, $6, $7) \
              ON CONFLICT (source_id, session_id) DO NOTHING",
         )
         .bind(source)
         .bind(session)
         .bind(envelope.info.get())
-        .bind(&snapshot.info_hash)
+        .bind(&snapshot.info_sha256)
         .bind(&envelope.upstream_version)
         .bind(&envelope.collector_version)
         .bind(envelope.captured_at)
@@ -401,7 +453,7 @@ pub(crate) async fn accept(
         false
     };
     let current: Option<SessionRow> = sqlx::query_as(
-        "SELECT revision, format, deleted_at, info_hash FROM sessions \
+        "SELECT revision, format, deleted_at, info_sha256 FROM sessions \
          WHERE source_id = $1 AND session_id = $2 FOR UPDATE",
     )
     .bind(source)
@@ -440,21 +492,11 @@ pub(crate) async fn accept(
         .iter()
         .map(|message| (message.message_id.as_str(), message))
         .collect();
-    let mut ids = Vec::new();
-    let mut positions = Vec::new();
-    let mut payloads = Vec::new();
-    let mut hashes = Vec::new();
-    let mut projections: HashMap<_, _> = snapshot
-        .retrieval
-        .iter()
-        .flat_map(|retrieval| &retrieval.messages)
-        .map(|message| (message.id.as_str(), message))
-        .collect();
-    let mut upserted = Projections::default();
+    let mut upserted = Upserts::default();
     let mut moved_ids = Vec::new();
     let mut moved_positions = Vec::new();
     let mut changed = created
-        || current.info_hash.as_ref() != Some(&snapshot.info_hash)
+        || current.info_sha256.as_ref() != Some(&snapshot.info_sha256)
         || existing.len() != envelope.message_order.len();
     // A log rewrite can stop at a perfectly valid earlier turn. Preserve the
     // archived prefix unless the first difference is a replacement user step.
@@ -467,29 +509,26 @@ pub(crate) async fn accept(
             return Err(ApiError::manifest());
         }
         let replacement = supplied.filter(|new| old.is_none_or(|old| old.payload_hash != new.hash));
+        let projection = supplied.and_then(|message| message.projection.as_ref());
         let position = i32::try_from(position).map_err(|_| ApiError::manifest())?;
         if in_prefix && (replacement.is_some() || old.is_none_or(|row| row.position != position)) {
             if replacement.is_none()
                 || !envelope.rewinds.contains(id)
-                || projections
-                    .get(id.as_str())
-                    .is_none_or(|p| p.role != "user")
+                || projection.is_none_or(|p| p.role != "user")
             {
                 return Err(ApiError::manifest());
             }
             preserve_prefix = false;
         }
-        if let Some(message) = replacement {
-            ids.push(id.as_str());
-            positions.push(position);
-            payloads.push(message.payload.get());
-            hashes.push(message.hash.as_slice());
-            upserted.push(projections.remove(id.as_str()));
-            changed = true;
-        } else if old.is_some_and(|old| old.position != position) {
+        let moved = old.is_some_and(|old| old.position != position);
+        changed |= replacement.is_some() || moved;
+        // Identical exports may still gain or change a projection. A raw
+        // retransmission alone must not strip an existing projection.
+        if let Some(message) = supplied.filter(|_| replacement.is_some() || projection.is_some()) {
+            upserted.push(id, position, message);
+        } else if moved {
             moved_ids.push(id.as_str());
             moved_positions.push(position);
-            changed = true;
         }
     }
     // Resolve every manifest reference before any destructive write. The deferred
@@ -510,33 +549,55 @@ pub(crate) async fn accept(
         .await
         .map_err(ApiError::database("snapshot.delete"))?;
     }
-    if !ids.is_empty() {
-        let query = sqlx::query(
+    if !upserted.ids.is_empty() {
+        // A checkpoint reset can replay the same export from an older collector
+        // or without optional labels to fit the upload budget. Keep an existing
+        // outline only while its source and the projection it describes agree.
+        sqlx::query(
             "INSERT INTO messages (source_id, session_id, message_id, position, payload, payload_hash, \
-             retrieval_role, retrieval_text, conversation_text, tool_text, conversation_spans, tool_spans) \
+             retrieval_role, retrieval_text, conversation_text, tool_text, conversation_spans, tool_spans, outline, detail) \
              SELECT $1, $2, batch.id, batch.position, batch.payload::json, batch.hash, \
              batch.role, batch.text, batch.conversation, batch.tools, \
-             batch.conversation_spans::jsonb, batch.tool_spans::jsonb \
+             batch.conversation_spans::jsonb, batch.tool_spans::jsonb, batch.outline::jsonb, batch.detail \
              FROM unnest($3::text[], $4::integer[], $5::text[], $6::bytea[], \
-             $7::text[], $8::text[], $9::text[], $10::text[], $11::text[], $12::text[]) \
-             AS batch(id, position, payload, hash, role, text, conversation, tools, conversation_spans, tool_spans) \
+             $7::text[], $8::text[], $9::text[], $10::text[], $11::text[], $12::text[], $13::text[], $14::bytea[]) \
+             AS batch(id, position, payload, hash, role, text, conversation, tools, conversation_spans, tool_spans, outline, detail) \
              ON CONFLICT (source_id, session_id, message_id) DO UPDATE \
              SET position = EXCLUDED.position, payload = EXCLUDED.payload, payload_hash = EXCLUDED.payload_hash, \
              retrieval_role = EXCLUDED.retrieval_role, retrieval_text = EXCLUDED.retrieval_text, \
              conversation_text = EXCLUDED.conversation_text, tool_text = EXCLUDED.tool_text, \
-             conversation_spans = EXCLUDED.conversation_spans, tool_spans = EXCLUDED.tool_spans",
+             conversation_spans = EXCLUDED.conversation_spans, tool_spans = EXCLUDED.tool_spans, \
+             detail = EXCLUDED.detail, \
+             outline = CASE WHEN EXCLUDED.outline IS NULL AND messages.outline IS NOT NULL AND \
+               (messages.payload_hash, messages.retrieval_role, messages.conversation_text, messages.tool_text, \
+                messages.conversation_spans, messages.tool_spans) = \
+               (EXCLUDED.payload_hash, EXCLUDED.retrieval_role, EXCLUDED.conversation_text, EXCLUDED.tool_text, \
+                EXCLUDED.conversation_spans, EXCLUDED.tool_spans) \
+               THEN messages.outline ELSE EXCLUDED.outline END \
+             WHERE (messages.position, messages.payload_hash, messages.retrieval_role, messages.retrieval_text, \
+                    messages.conversation_text, messages.tool_text, messages.conversation_spans, \
+                    messages.tool_spans, messages.outline, messages.detail) \
+             IS DISTINCT FROM (EXCLUDED.position, EXCLUDED.payload_hash, EXCLUDED.retrieval_role, EXCLUDED.retrieval_text, \
+                    EXCLUDED.conversation_text, EXCLUDED.tool_text, EXCLUDED.conversation_spans, \
+                     EXCLUDED.tool_spans, COALESCE(EXCLUDED.outline, messages.outline), EXCLUDED.detail)",
         )
         .bind(source)
         .bind(session)
-        .bind(&ids)
-        .bind(&positions)
-        .bind(&payloads)
-        .bind(&hashes);
-        upserted
-            .bind(query)
-            .execute(&mut *tx)
-            .await
-            .map_err(ApiError::database("snapshot.upsert"))?;
+        .bind(upserted.ids)
+        .bind(upserted.positions)
+        .bind(upserted.payloads)
+        .bind(upserted.hashes)
+        .bind(upserted.roles)
+        .bind(upserted.texts)
+        .bind(upserted.conversations)
+        .bind(upserted.tools)
+        .bind(upserted.conversation_spans)
+        .bind(upserted.tool_spans)
+        .bind(upserted.outlines)
+        .bind(upserted.details)
+        .execute(&mut *tx)
+        .await
+        .map_err(ApiError::database("snapshot.upsert"))?;
     }
     if !moved_ids.is_empty() {
         sqlx::query(
@@ -552,59 +613,31 @@ pub(crate) async fn accept(
         .await
         .map_err(ApiError::database("snapshot.reorder"))?;
     }
-    // Unchanged messages may still gain or change their projection.
-    if !projections.is_empty() {
-        let mut ids = Vec::new();
-        let mut projected = Projections::default();
-        for message in projections.into_values() {
-            ids.push(message.id.as_str());
-            projected.push(Some(message));
-        }
-        let query = sqlx::query(
-            "UPDATE messages SET retrieval_role = batch.role, retrieval_text = batch.text, \
-             conversation_text = batch.conversation, tool_text = batch.tools, \
-             conversation_spans = batch.conversation_spans::jsonb, tool_spans = batch.tool_spans::jsonb \
-             FROM unnest($3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::text[]) \
-             AS batch(id, role, text, conversation, tools, conversation_spans, tool_spans) \
-             WHERE source_id = $1 AND session_id = $2 AND message_id = batch.id \
-             AND (retrieval_role, retrieval_text, conversation_text, tool_text, \
-             messages.conversation_spans, messages.tool_spans) \
-             IS DISTINCT FROM (batch.role, batch.text, batch.conversation, batch.tools, \
-             batch.conversation_spans::jsonb, batch.tool_spans::jsonb)",
-        )
-        .bind(source)
-        .bind(session)
-        .bind(&ids);
-        projected
-            .bind(query)
-            .execute(&mut *tx)
-            .await
-            .map_err(ApiError::database("snapshot.project"))?;
-    }
     // A session is indexed only once every message has its projection.
     let retrieval = snapshot.retrieval.as_ref();
     sqlx::query(
         "UPDATE sessions SET revision = $3, \
-         info = CASE WHEN info_hash IS DISTINCT FROM $5 THEN $4::json ELSE info END, \
-         info_hash = $5, upstream_version = $6, collector_version = $7, captured_at = $8, received_at = now(), \
+         info = CASE WHEN info_sha256 IS DISTINCT FROM $5 THEN $4::json ELSE info END, \
+         info_sha256 = $5, upstream_version = $6, collector_version = $7, captured_at = $8, received_at = now(), \
          retrieval_title = CASE WHEN NOT EXISTS \
          (SELECT 1 FROM messages WHERE source_id = $1 AND session_id = $2 AND \
-         (retrieval_role IS NULL OR retrieval_text IS NULL OR conversation_text IS NULL OR tool_text IS NULL \
+         (retrieval_role IS NULL OR (retrieval_text IS NULL AND detail IS NULL) OR conversation_text IS NULL OR tool_text IS NULL \
          OR conversation_spans IS NULL OR tool_spans IS NULL)) \
-         THEN $9 ELSE NULL END, repository = COALESCE(NULLIF($10, ''), repository), activity = $11 \
+         THEN $9 ELSE NULL END, repository = COALESCE(NULLIF($10, ''), repository), activity = $11, parent_id = $12 \
          WHERE source_id = $1 AND session_id = $2",
     )
     .bind(source)
     .bind(session)
     .bind(revision)
     .bind(envelope.info.get())
-    .bind(&snapshot.info_hash)
+    .bind(&snapshot.info_sha256)
     .bind(&envelope.upstream_version)
     .bind(&envelope.collector_version)
     .bind(envelope.captured_at)
     .bind(retrieval.map(|retrieval| retrieval.title.as_str()))
     .bind(retrieval.and_then(|retrieval| retrieval.repository.as_deref()))
     .bind(retrieval.map(|retrieval| retrieval.activity as i64))
+    .bind(lineage::parent_id(session, envelope.info.get()))
     .execute(&mut *tx)
     .await
     .map_err(ApiError::database("snapshot.update"))?;

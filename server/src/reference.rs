@@ -176,3 +176,8 @@ pub(crate) fn format(source: Uuid, alias: Option<&str>, session: &str, shared: b
         (true, None) => format!("{source}/{session}"),
     }
 }
+
+/// A parent may be missing here and present on a different machine.
+pub(crate) fn parent(source: Uuid, alias: Option<&str>, parent_id: Option<&str>) -> Option<String> {
+    parent_id.map(|id| format(source, alias, id, true))
+}

@@ -1,3 +1,5 @@
+import { projectRetrieval } from "../../plugin/src/projection"
+
 const now = Date.UTC(2026, 10, 8, 15, 30)
 const time = (offset: number) => ({ created: now + offset, completed: now + offset + 1 })
 
@@ -27,7 +29,7 @@ export const primaryMessages = [
         state: {
           status: "completed",
           input: { command },
-          content: [{ type: "text", text: "Working tree clean." }],
+          content: [{ type: "text", text: `Working tree clean.\n${"Synthetic output.\n".repeat(5_000)}` }],
         },
       },
     ],
@@ -65,6 +67,7 @@ export const primaryMessages = [
         type: "text",
         text: "A small, read-only browser is a good fit.\n\n### Keep the conversation in focus\n\n- **Recent sessions** first, in a compact sidebar.\n- Tool calls and reasoning tucked away until you need them.\n- Markdown, code, and compaction summaries kept intact.\n\nThe reader runs separately from ingestion, using a read-only PostgreSQL connection.\n\n```rust\nlet archive = browse_router(pool, assets);\naxum::serve(listener, archive).await?;\n```\n\nNo new account system, and nothing exposed on the public internet.",
       },
+      { type: "text", text: "One more thing: Café 東京. 🚀" },
     ],
   },
   user("message-followup", "Nice. And if the conversation was compacted?"),
@@ -79,7 +82,7 @@ export const primaryMessages = [
   },
   assistant(
     "message-final",
-    "The compaction stays in the conversation. Expand **Context compacted** to read the summary, then keep going from there.",
+    "The compaction stays in the conversation. Expand **Compaction** to read the summary, then keep going from there.",
   ),
 ]
 
@@ -100,6 +103,12 @@ export const fixtures = [
     updated: now + 80,
     messages: [
       user("other-user", "An independent store with the same session ID."),
+      ...["first", "second"].map((step) => ({
+        ...assistant(`other-${step}`, ""),
+        content: [{ type: "tool", name: "shell", state: {
+          status: "completed", input: `echo ${step}`, content: [{ type: "text", text: `${step} result` }],
+        } }],
+      })),
       assistant("other-answer", "This conversation belongs to the laptop source."),
     ],
   },
@@ -110,11 +119,18 @@ export const fixtures = [
     project: "spool",
     updated: now + 60,
     messages: [
-      user("safety-user", "Check archived markup without fetching anything."),
+      {
+        ...user("safety-user", "Check archived markup without fetching anything."),
+        files: [{ type: "file", name: "tracker.png", mime: "image/png", url: "https://example.invalid/attachment.png" }],
+      },
       assistant(
         "safety-answer",
         'Before the markup.\n\n<img src="https://example.invalid/track" onerror="window.spoolInjected=true">\n\n<script>window.spoolInjected=true</script>\n\n![Remote image](https://example.invalid/tracker.png)\n\n[Unsafe link](javascript:window.spoolInjected=true)\n\n[Safe documentation](https://example.com/docs)\n\nAfter the markup. Café 東京.\u0000tail',
       ),
+      {
+        ...assistant("safety-file", ""),
+        content: [{ type: "file", name: "result.png", mime: "image/png", data: "inline-fixture" }],
+      },
     ],
   },
   {
@@ -131,6 +147,7 @@ export const fixtures = [
     source: "studio",
     id: "ses_empty",
     title: "An empty session",
+    parentID: "ses_reader",
     project: "yard",
     updated: now + 20,
     messages: [],
@@ -145,6 +162,7 @@ export const fixtures = [
       {
         ...assistant("error-answer", ""),
         content: [
+          { type: "text", text: "First span: investigating Café 東京. 🧭\n" },
           {
             type: "tool",
             id: "failed-tool",
@@ -156,7 +174,9 @@ export const fixtures = [
               error: { type: "file_not_found", message: "The synthetic file does not exist." },
             },
           },
+          { type: "text", text: "Second span: the file was missing." },
         ],
+        error: { message: "Synthetic assistant stopped." },
       },
       {
         id: "failed-compaction",
@@ -172,8 +192,8 @@ export const fixtures = [
         time: time(2),
         command: "printf 'hello'",
         status: "exited",
-        exit: 0,
-        output: { output: "hello", cursor: 0, size: 5, truncated: false },
+        exit: 7,
+        output: { output: "hello", cursor: 0, size: 5, truncated: true },
       },
       { id: "system", type: "system", time: time(3), text: "Synthetic system instructions." },
       {
@@ -195,19 +215,22 @@ export const fixtures = [
 ]
 
 export function envelope(fixture: (typeof fixtures)[number], base_revision: string | null = null) {
+  const info = {
+    id: fixture.id,
+    title: fixture.title,
+    ...("parentID" in fixture && fixture.parentID ? { parentID: fixture.parentID } : {}),
+    location: { directory: `/synthetic/projects/${fixture.project}` },
+    time: { created: now, updated: fixture.updated },
+  }
   return {
     base_revision,
     format: "opencode.v2",
     upstream_version: "synthetic",
     collector_version: "synthetic",
     captured_at: new Date(now).toISOString(),
-    info: {
-      id: fixture.id,
-      title: fixture.title,
-      location: { directory: `/synthetic/projects/${fixture.project}` },
-      time: { created: now, updated: fixture.updated },
-    },
+    info,
     message_order: fixture.messages.map((message) => message.id),
     upsert_messages: fixture.messages,
+    retrieval: projectRetrieval({ info, messages: fixture.messages }, fixture.messages, null),
   }
 }

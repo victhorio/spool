@@ -50,7 +50,7 @@ pub fn router(
         .route_layer(middleware::from_fn_with_state(pool.clone(), auth::require))
         .route_layer(middleware::from_fn(search_deadline));
     let machine = Router::new()
-        .merge(sync::machine_routes(pool.clone()))
+        .merge(sync::machine_routes(pool.clone())?)
         .merge(retrieval::machine_routes().with_state(read.clone()))
         .merge(artifacts::content::machine_routes(
             pool.clone(),

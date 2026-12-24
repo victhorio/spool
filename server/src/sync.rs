@@ -28,19 +28,26 @@ use crate::{
 #[derive(Clone)]
 struct Sync {
     pool: PgPool,
+    compress_details: bool,
     /// Snapshots are parsed in memory, so only a few at a time.
     uploads: Arc<Semaphore>,
 }
 
-pub(crate) fn machine_routes(pool: PgPool) -> Router {
-    Router::new()
+pub(crate) fn machine_routes(pool: PgPool) -> anyhow::Result<Router> {
+    let compress_details = match std::env::var("SPOOL_COMPRESS_DETAILS").as_deref() {
+        Ok("1") => true,
+        Ok("0") | Err(std::env::VarError::NotPresent) => false,
+        _ => anyhow::bail!("SPOOL_COMPRESS_DETAILS must be 0 or 1"),
+    };
+    Ok(Router::new()
         .route("/v1/sync/source", put(assign_source_alias))
         .route("/v1/sync/sessions", get(inventory))
         .route("/v1/sync/sessions/{id}/snapshot", post(upload))
         .with_state(Sync {
             pool,
+            compress_details,
             uploads: Arc::new(Semaphore::new(2)),
-        })
+        }))
 }
 
 #[derive(Deserialize)]
@@ -161,7 +168,17 @@ async fn upload(
     let body = request::body(request, MAX_BODY, Duration::from_secs(30)).await?;
     let session_id = id.clone();
     let (_permit, prepared) = tokio::task::spawn_blocking(move || {
-        (permit, snapshot::Snapshot::parse(&body, &session_id))
+        let snapshot = snapshot::Snapshot::parse(&body, &session_id);
+        drop(body);
+        (
+            permit,
+            snapshot.and_then(|mut snapshot| {
+                if sync.compress_details {
+                    snapshot.compress()?;
+                }
+                Ok(snapshot)
+            }),
+        )
     })
     .await
     .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable"))?;

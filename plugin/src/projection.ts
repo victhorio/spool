@@ -1,3 +1,6 @@
+import { bounded, conversation, record, visible, type Outline } from "./outline"
+export { bounded, visible } from "./outline"
+
 /** Fields shared by native OpenCode exports and normalized Antigravity transcripts. */
 export interface Transcript {
   info: { id: string; title?: string; location: { directory?: string }; time: { updated: number } }
@@ -12,6 +15,7 @@ export interface RetrievalMessage {
   tools: string
   conversation_spans: [number, number][]
   tool_spans: [number, number][]
+  outline?: Outline
 }
 
 export interface Retrieval {
@@ -20,16 +24,6 @@ export interface Retrieval {
   repository: string | null
   activity: number
   messages: RetrievalMessage[]
-}
-
-export function visible(value: string): string { return value.replaceAll("\0", "\\u0000") }
-
-export function bounded(value: string, bytes: number): string {
-  return new TextDecoder().decode(Buffer.from(visible(value)).subarray(0, bytes), { stream: true })
-}
-
-function record(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}
 }
 
 function textual(value: unknown): unknown {
@@ -63,10 +57,10 @@ function remainder(object: Record<string, unknown>, omit: string[]): string {
 }
 
 export function projectMessage(value: unknown): RetrievalMessage {
+  const { role, prose, outline } = conversation(record(value))
   const message = record(textual(value))
   const type = typeof message.type === "string" ? message.type : "unknown"
   const chunks: string[] = []
-  const conversation: string[] = []
   const tools: string[] = []
   const conversation_spans: [number, number][] = []
   const tool_spans: [number, number][] = []
@@ -77,26 +71,31 @@ export function projectMessage(value: unknown): RetrievalMessage {
     offset += Buffer.byteLength(chunk)
     if (!search || !chunk) return
     const spans = search === "conversation" ? conversation_spans : tool_spans
-    const parts = search === "conversation" ? conversation : tools
     spans.push([start, offset])
-    parts.push(chunk)
+    if (search === "tools") tools.push(chunk)
   }
-  if (type === "assistant" && Array.isArray(message.content)) {
+  if (type === "assistant" && outline?.parts && Array.isArray(message.content)) {
     append("[assistant]\n")
     for (const [index, value] of message.content.entries()) {
       if (index) append("\n")
       const part = record(value)
+      // Render even empty text parts. Only the shared classification decides
+      // what is searchable, before the optional upload size check.
+      const { kind } = outline.parts[index]!
       if ((part.type === "text" || part.type === "reasoning") && typeof part.text === "string") {
         append(`[${part.type}]\n`)
-        append(part.text, part.type === "text" ? "conversation" : undefined)
+        append(part.text, kind === "text" ? "conversation" : undefined)
         append(`\n${remainder(part, ["type", "text"])}`)
-      } else if (part.type === "tool") append(`[tool]\n${evidence(part)}`, "tools")
-      else append(json(value))
+      } else if (kind === "tool") {
+        append(`[tool]\n${evidence(part)}`, "tools")
+      } else {
+        append(json(value))
+      }
     }
     append(`\n${remainder(message, ["type", "content"])}`)
   } else if (["user", "system", "synthetic", "skill"].includes(type) && typeof message.text === "string") {
     append(`[${type}]\n`)
-    append(message.text, type === "user" ? "conversation" : undefined)
+    append(message.text, prose.length ? "conversation" : undefined)
     append(`\n${remainder(message, ["type", "text"])}`)
   } else if (type === "shell") {
     append("[shell]\n")
@@ -108,12 +107,14 @@ export function projectMessage(value: unknown): RetrievalMessage {
   else append(json(message))
   return {
     id: visible(String(message.id ?? "")),
-    role: bounded(type, 256),
+    role,
     text: chunks.join(""),
-    conversation: conversation.join("\n"),
+    conversation: prose.join("\n"),
     tools: tools.join("\n"),
     conversation_spans,
     tool_spans,
+    // Oversized outlines use the same disclosure as older exports. Never truncate a message.
+    ...(outline && Buffer.byteLength(JSON.stringify(outline)) <= 4096 && { outline }),
   }
 }
 

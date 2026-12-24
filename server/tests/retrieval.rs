@@ -7,6 +7,9 @@ use spool_server::{admin, connect, connect_read, migrate, router};
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
+#[path = "support/detail.rs"]
+mod detail;
+
 /// The reader URL the plugin sends, so results link to it.
 const READER: &str = "https://spool.example";
 
@@ -195,7 +198,10 @@ async fn private_repository_search_and_bounded_evidence() {
             token: b.token.clone(),
         };
         exercise(&harness, &a, &b).await;
+        large_detail_after_small_message(&harness, &a).await;
+        eligible_passages(&harness, &a).await;
         aliases_and_compact_cursors(&harness, &a, &b).await;
+        bounded_detail_work(&harness, &a).await;
         task.abort();
         search.close().await;
         read.close().await;
@@ -210,6 +216,31 @@ async fn private_repository_search_and_bounded_evidence() {
     owner.close().await;
     database_result.unwrap();
     result.unwrap();
+}
+
+async fn large_detail_after_small_message(h: &Harness, source: &admin::Credential) {
+    let log = (0..16_000)
+        .map(|i| format!("東京 {i:05} {}\n", i * 13_379))
+        .collect::<String>();
+    h.upload(
+        &source.token,
+        "large-detail",
+        None,
+        "Range continuation",
+        vec![
+            projection("first", "begin", "begin", ""),
+            projection("second", &log, "", &log),
+            projection("last", "done", "done", ""),
+        ],
+    )
+    .await;
+    let (messages, pages) = h
+        .read_all(json!({"session":"large-detail","end":3,"include_details":true}))
+        .await;
+    assert!(pages > 10);
+    assert_eq!(messages[&1], "begin");
+    assert_eq!(messages[&2], log);
+    assert_eq!(messages[&3], "done");
 }
 
 async fn exercise(h: &Harness, a: &admin::Credential, b: &admin::Credential) {
@@ -433,6 +464,42 @@ async fn exercise(h: &Harness, a: &admin::Credential, b: &admin::Credential) {
         .call("read", json!({"session":ref_a, "start":1,"end":4}))
         .await;
     let stale_read = first_read["next_cursor"].clone();
+    let conversation = h
+        .call(
+            "read",
+            json!({"session":ref_a, "start":1,"end":4,"include_details":false}),
+        )
+        .await;
+    let stale_conversation = conversation["next_cursor"].clone();
+    let (conversation, conversation_pages) = h
+        .read_all(json!({"session":ref_a, "start":1,"end":4,"include_details":false}))
+        .await;
+    assert!(conversation_pages > 3);
+    assert_eq!(
+        conversation,
+        BTreeMap::from([
+            (1, giant.clone()),
+            (2, old.to_owned()),
+            (3, String::new()),
+            (4, revised.to_owned()),
+        ])
+    );
+    assert_eq!(
+        h.call(
+            "read",
+            json!({"session":ref_a,"start":2,"include_details":false})
+        )
+        .await["messages"][0]["activity"],
+        json!([{"kind":"tool"}])
+    );
+    assert_eq!(
+        h.call(
+            "read",
+            json!({"session":ref_a,"start":3,"include_details":false})
+        )
+        .await["messages"][0]["activity"],
+        json!([{"kind":"details"}])
+    );
     let (messages, pages) = h
         .read_all(json!({"session":ref_a, "start":1,"end":4}))
         .await;
@@ -474,7 +541,12 @@ async fn exercise(h: &Harness, a: &admin::Credential, b: &admin::Credential) {
         ),
         ("search", json!({"cursor":stale_search,"query":"changed"})),
         ("read", json!({"cursor":stale_read,"start":1})),
+        (
+            "read",
+            json!({"cursor":stale_conversation,"include_details":true}),
+        ),
         ("read", json!({"session":ref_a,"start":0})),
+        ("read", json!({"session":ref_a,"include_details":null})),
         ("read", json!({"session":ref_a,"start":4,"end":1})),
         ("read", json!({"session":ref_a,"revision":"not-a-number"})),
         ("read", json!({"session":"/unqualified"})),
@@ -543,6 +615,7 @@ async fn exercise(h: &Harness, a: &admin::Credential, b: &admin::Credential) {
         .unwrap();
     for (operation, input) in [
         ("read", json!({"cursor":stale_read})),
+        ("read", json!({"cursor":stale_conversation})),
         ("search", json!({"cursor":stale_search})),
         ("read", json!({"session":ref_a,"revision":"1"})),
     ] {
@@ -624,26 +697,110 @@ async fn exercise(h: &Harness, a: &admin::Credential, b: &admin::Credential) {
         "not_found",
     )
     .await;
+}
 
-    let conversation = "anchor pipeline chosen implementation";
-    let tool = "toolanchor recorded stderr";
+async fn bounded_detail_work(h: &Harness, a: &admin::Credential) {
+    let id = "decoded-budget";
+    let messages = (0..6)
+        .map(|i| projection(&i.to_string(), "ok", "ok", ""))
+        .collect();
+    h.upload(&a.token, id, None, id, messages).await;
+    let payload = json!({"data":"x".repeat(400_000)}).to_string();
+    sqlx::query(
+        "UPDATE messages SET detail=$1, payload=NULL, retrieval_text=NULL WHERE session_id=$2",
+    )
+    .bind(detail::frame(&payload, "ok"))
+    .bind(id)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let (messages, pages) = h
+        .read_all(json!({"session":id,"start":1,"end":6,"include_details":true}))
+        .await;
+    assert_eq!(pages, 3);
+    assert_eq!(messages.len(), 6);
+    assert!(messages.values().all(|text| text == "ok"));
+    let (_, pages) = h
+        .read_all(json!({"session":id,"start":1,"end":6,"include_details":false}))
+        .await;
+    assert_eq!(pages, 1);
+}
+
+async fn eligible_passages(h: &Harness, a: &admin::Credential) {
+    let first_span = format!("{}\nfirst text span", "東京🙂".repeat(100));
+    let prose_prefix = "界🙂".repeat(100);
+    let second_span = format!("{prose_prefix}ANCHOR pipeline chosen implementation");
+    let third_span = "anchor final prose";
+    let conversation = format!("{first_span}\n{second_span}\n{third_span}");
+    let first_tool = "anchor external call\nshell input";
+    let tool_prefix = "出力🙂".repeat(64);
+    let second_tool = format!("{tool_prefix}TOOLANCHOR recorded stderr");
+    let third_tool = "toolanchor subsequent result";
+    let tools = format!("{first_tool}\n{second_tool}\n{third_tool}");
     let rendered = format!(
-        "reasoning: anchor discarded speculation; toolanchor guess\n{}\n{conversation}\n{tool}",
+        "reasoning: anchor discarded speculation; toolanchor guess\n{}\n\
+         {first_span}\nmetadata: shell_header_only\n{first_tool}\n{second_span}\n{second_tool}\n{third_tool}\n{third_span}",
         "无关🙂".repeat(10_000)
     );
+    let span = |text: &str| {
+        let start = rendered.find(text).unwrap();
+        [start, start + text.len()]
+    };
     h.upload(
         &a.token,
         "eligible-passages",
-        Some(repository),
+        None,
         "Searchable evidence spans",
-        vec![projection("evidence", &rendered, conversation, tool)],
+        vec![
+            json!({
+                "id": "evidence", "role": "assistant", "text": rendered,
+                "conversation": conversation, "tools": tools,
+                "conversation_spans": [span(&first_span), span(&second_span), span(third_span)],
+                "tool_spans": [span(first_tool), span(&second_tool), span(third_tool)],
+                "outline": {"parts":[
+                    {"kind":"reasoning"}, {"kind":"text"},
+                    {"kind":"tool","name":"shell","failed":true,"preview":"private input"}, {"kind":"text"},
+                    {"kind":"tool","name":"shell","failed":true}, {"kind":"tool","name":"shell","failed":true},
+                    {"kind":"text"},
+                ]},
+            }),
+            json!({
+                "id": "file", "role": "user", "text": "private attachment body",
+                "conversation": "", "tools": "", "conversation_spans": [], "tool_spans": [],
+                "outline": {"parts":[{"kind":"file","name":"東京 sketch.png","mime":"image/png"}]},
+            }),
+        ],
     )
     .await;
     let reference = format!("{}/eligible-passages", a.source_id);
-    for (query, include_tools, expected) in [
-        ("anchor pipeline", false, conversation),
-        ("toolanchor", true, tool),
-    ] {
+    let page = h
+        .call(
+            "read",
+            json!({"session":reference,"start":1,"end":2,"include_details":false}),
+        )
+        .await;
+    assert_eq!(page["messages"][0]["text"], conversation);
+    assert_eq!(
+        page["messages"][0]["activity"],
+        json!([{"kind":"reasoning"}, {"kind":"tool","name":"shell","failed":true}])
+    );
+    assert_eq!(page["messages"][1]["id"], "file");
+    assert_eq!(page["messages"][1]["index"], 2);
+    assert_eq!(page["messages"][1]["text"], "");
+    assert_eq!(page["messages"][1]["total_bytes"], 0);
+    assert_eq!(
+        page["messages"][1]["activity"],
+        json!([{"kind":"file","name":"東京 sketch.png","mime":"image/png"}])
+    );
+    assert_eq!(
+        h.call(
+            "read",
+            json!({"session":reference,"start":2,"include_details":true})
+        )
+        .await["messages"][0]["text"],
+        "private attachment body"
+    );
+    let find_and_search = async |query: &str, include_tools| {
         let search = h
             .call(
                 "search",
@@ -653,26 +810,102 @@ async fn exercise(h: &Harness, a: &admin::Credential, b: &admin::Credential) {
         let found = h
             .call("find", json!({"query":query,"include_tools":include_tools}))
             .await;
-        let found = found["sessions"]
+        assert_eq!(
+            found["sessions"].as_array().unwrap().len(),
+            search["matches"].as_array().unwrap().len(),
+            "{query}",
+        );
+        let matched = found["sessions"]
             .as_array()
             .unwrap()
             .iter()
             .find(|item| item["session"] == "eligible-passages")
-            .unwrap();
-        for passage in [&search["matches"][0], &found["match"]] {
-            assert!(passage["excerpt"].as_str().unwrap().contains(expected));
-            assert!(!passage["excerpt"].as_str().unwrap().contains("speculation"));
-            let page = h
-                .call("read", json!({"cursor":passage["read_cursor"]}))
-                .await;
-            assert!(page["messages"][0]["offset_bytes"].as_i64().unwrap() > 50_000);
-            assert!(
-                page["messages"][0]["text"]
-                    .as_str()
-                    .unwrap()
-                    .contains(expected)
-            );
-        }
+            .map(|session| &session["match"])
+            .unwrap_or(&Value::Null);
+        assert_eq!(&search["matches"][0], matched, "{query}");
+        search["matches"][0].clone()
+    };
+    let excerpt_start = |prefix: &str| prefix.char_indices().rev().nth(127).unwrap().0;
+    let prose_start = excerpt_start(&prose_prefix);
+    let tool_start = excerpt_start(&tool_prefix);
+    let prose_offset = first_span.len() + 1 + prose_start;
+    let cases = [
+        (
+            "anchor pipeline",
+            false,
+            &second_span[prose_start..],
+            prose_offset,
+        ),
+        (
+            "final prose",
+            false,
+            third_span,
+            first_span.len() + second_span.len() + 2,
+        ),
+        (
+            "toolanchor pipeline",
+            true,
+            &second_tool[tool_start..],
+            span(&second_tool)[0] + tool_start,
+        ),
+        (
+            "anchor toolanchor",
+            true,
+            &second_span[prose_start..],
+            span(&second_span)[0] + prose_start,
+        ),
+        (
+            "東京🙂",
+            true,
+            &first_span[..first_span.char_indices().nth(300).unwrap().0],
+            span(&first_span)[0],
+        ),
+    ];
+    let mut before = Vec::new();
+    for (query, include_tools, expected, offset) in cases {
+        let passage = find_and_search(query, include_tools).await;
+        assert_eq!(passage["index"], 1, "{query}");
+        assert_eq!(passage["excerpt"], expected, "{query}");
+        let page = h
+            .call("read", json!({"cursor":passage["read_cursor"]}))
+            .await;
+        let source_text = if include_tools {
+            &rendered
+        } else {
+            &conversation
+        };
+        assert_eq!(page["messages"][0]["offset_bytes"], offset, "{query}");
+        assert_eq!(page["messages"][0]["total_bytes"], source_text.len());
+        assert_eq!(page["messages"][0]["text"], &source_text[offset..]);
+        before.push(passage);
+    }
+    for query in ["speculation", "shell_header_only", "attachment"] {
+        assert_eq!(find_and_search(query, true).await, Value::Null, "{query}");
+    }
+
+    // Search on packed rows must work even if there is no readable detail.
+    let packed = sqlx::query(
+        "UPDATE messages SET retrieval_text = NULL, payload = NULL, detail = '\\x00'::bytea \
+         WHERE source_id = $1 AND session_id = 'eligible-passages'",
+    )
+    .bind(a.source_id)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(packed.rows_affected(), 2);
+    h.error(
+        "read",
+        json!({"session":"eligible-passages","include_details":true}),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "invalid_archive",
+    )
+    .await;
+    for ((query, include_tools, _, _), expected) in cases.into_iter().zip(before) {
+        assert_eq!(
+            find_and_search(query, include_tools).await,
+            expected,
+            "{query}"
+        );
     }
 }
 

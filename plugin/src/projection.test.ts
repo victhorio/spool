@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 import type { SessionTransferData } from "@opencode/client"
+import { conversation } from "./outline"
 import { bounded, projectMessage, projectRetrieval, type RetrievalMessage } from "./projection"
 
 function checkSpans(message: RetrievalMessage): void {
@@ -34,6 +35,10 @@ test("projection retains full tool evidence while search excludes reasoning and 
   expect(message).toEqual(original)
   expect(projected.role).toBe("assistant")
   expect(projected.conversation).toBe("Ordinary answer\\u0000tail")
+  expect(projected.outline?.parts).toEqual([
+    { kind: "reasoning" }, { kind: "tool", name: "fixture_tool", preview: "fixture-input" },
+    { kind: "text" },
+  ])
   for (const term of ["fixture_tool", "fixture-input", "completed", "giant-evidence-tail", "not-searchable-reasoning"]) expect(projected.text).toContain(term)
   expect(projected.tools).not.toContain("not-searchable-reasoning")
   expect(projected.tools).toContain("giant-evidence-tail")
@@ -42,6 +47,44 @@ test("projection retains full tool evidence while search excludes reasoning and 
   expect(projected.text).not.toContain("\0")
   expect(projected.tools).not.toContain("\0")
   expect(Buffer.byteLength(projected.text)).toBeGreaterThan(90_000)
+})
+
+test("the outline preserves part order and bounded previews without copying output", () => {
+  const user = projectMessage({ type: "user", text: "界", files: [
+    { name: "capture.png", mime: "image/png", data: "binary", source: { type: "inline" } },
+  ] })
+  expect(user.outline?.parts).toEqual([{ kind: "file", name: "capture.png", mime: "image/png" }])
+  const message = { type: "assistant", error: "private error", content: [
+    { type: "text", text: "" }, { type: "text", text: "a\nb" },
+    { type: "tool", name: "read", state: { status: "error", input: "private input" } },
+    { type: "future" }, { type: "text", text: "↗\0" },
+  ] }
+  expect(projectMessage(message).outline?.parts).toEqual([
+    { kind: "other" }, { kind: "text" }, { kind: "tool", name: "read", failed: true, preview: "private input" },
+    { kind: "other" }, { kind: "text" }, { kind: "error" },
+  ])
+  expect(projectMessage({ type: "shell", command: "界".repeat(200) }).outline?.preview).toBe("界".repeat(53) + "…")
+})
+
+test("a large outline can be dropped without changing prose, search spans or the original evidence", () => {
+  const tool = { type: "tool", name: "read", state: { input: { url: "data:image/png;base64,PRIVATE" } } }
+  const message = {
+    type: "assistant", agent: "build", content: [
+      { type: "text", text: "Café\n東京" }, tool, { type: "reasoning", text: "internal" },
+      ...Array(300).fill(tool), { type: "text", text: "🚀\0tail" },
+    ],
+  }
+  const raw = conversation(message)
+  expect(raw.prose).toEqual(["Café\n東京", "🚀\\u0000tail"])
+  expect(raw.outline?.parts?.[1]).toEqual({ kind: "tool", name: "read" })
+  const projected = projectMessage(message)
+  checkSpans(projected)
+  expect(projected.outline).toBeUndefined()
+  expect(projected.conversation).toBe(raw.prose.join("\n"))
+  expect(projected.tool_spans).toHaveLength(301)
+  expect(projected.text).toContain("internal")
+  expect(projected.text).not.toContain("PRIVATE")
+  expect(tool.state.input.url).toContain("PRIVATE")
 })
 
 test("unknown messages, compaction, NULs and UTF-8 limits are deterministic and lossless for text", () => {

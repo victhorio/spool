@@ -39,16 +39,13 @@ export function App() {
       ? list.items.find((session) => sessionKey(session) === opened.key)
       : list.items.find((session) => session.session === selection)
 
-  function navigate(reference: string | null) {
+  const navigate = useCallback((reference: string | null) => {
     window.history.pushState(null, "", reference ? sessionHref(reference) : "/")
     setSelection(reference)
-  }
+  }, [])
 
   const open = useCallback((reference: string, transcript: Transcript) => {
     setOpened({ reference, key: sessionKey(transcript) })
-    // Prefer the shortest reference, such as for links that name the source by UUID.
-    if (reference !== transcript.session)
-      window.history.replaceState(null, "", sessionHref(transcript.session) + window.location.hash)
   }, [])
 
   return (
@@ -131,7 +128,7 @@ export function App() {
       title={selected ? title(selected) : selection ? "Session" : undefined}
     >
       {selection ? (
-        <Conversation key={selection} reference={selection} onOpen={open} />
+        <Conversation key={selection} reference={selection} onOpen={open} onNavigate={navigate} />
       ) : (
         <div className="empty-state">
           <SpoolMark large />

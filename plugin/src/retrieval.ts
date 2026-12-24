@@ -29,8 +29,11 @@ const definitions = {
   },
   read: {
     name: "read_messages",
-    description: "Read messages `start` through `end` (1-based, inclusive) from one session; `start` defaults to a link's message, or 1, and `end` to `start`. Returns their full text and links, including tool calls and output, with a `next_cursor` while more of the range remains.",
-    properties: { session, revision, start: integer(100_000, 1), end: integer(100_000) },
+    description: "Read conversation text, activity hints and links for messages `start` through `end` (1-based, inclusive). `start` defaults to a link's message or 1, and `end` to `start`. Use `next_cursor` for more.",
+    properties: {
+      session, revision, start: integer(100_000, 1), end: integer(100_000),
+      include_details: { type: "boolean", default: false, description: "Read the full transcript text, including tool calls and output." },
+    },
     required: ["session"],
   },
 }
@@ -50,7 +53,7 @@ export function validInput(route: Route, value: unknown): value is Record<string
   for (const [key, item] of Object.entries(input)) {
     if (key === "query") {
       if (typeof item !== "string" || item.includes("\0") || Buffer.byteLength(item) > 512 || item.trim().split(/\s+/u).filter(Boolean).length > 16 || !item.trim()) return false
-    } else if (key === "include_tools") {
+    } else if (key === "include_tools" || key === "include_details") {
       if (typeof item !== "boolean") return false
     } else if (["limit", "start", "end"].includes(key)) {
       if (typeof item !== "number" || !Number.isSafeInteger(item) || item < 1 || item > (key === "limit" ? route === "find" ? 50 : 100 : 100_000)) return false
@@ -79,9 +82,10 @@ export async function requestReader(archive: Archive, route: Route, given: unkno
 }: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<string> {
   const input = fromLink(archive, route, given)
   if (!validInput(route, input)) return toolError("malformed_request")
+  const body = route === "read" && !("cursor" in input) ? { include_details: false, ...input } : input
   try {
     const response = await archiveFetch(archive, `/v1/agent/${route}`, {
-      method: "POST", body: JSON.stringify(input), timeout: timeoutMs ?? 5_000, signal,
+      method: "POST", body: JSON.stringify(body), timeout: timeoutMs ?? 5_000, signal,
       // The reader URL lets results link to the reader within the server's page budget.
       headers: { "content-type": "application/json", accept: "application/json", "spool-reader-url": archive.url },
     })

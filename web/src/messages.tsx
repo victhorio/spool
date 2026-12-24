@@ -1,7 +1,16 @@
-import { memo, useState, type ReactNode } from "react"
+import {
+  createContext,
+  memo,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react"
 import DOMPurify from "dompurify"
 import { Marked } from "marked"
-import { object, type Document, type Transcript } from "./api"
+import { conversation, fileMarker, type Conversation, type Marker, type Outline } from "../../plugin/src/outline"
+import { ArchiveError, messageDetailPath, object, read, type ConversationMessage, type Document, type Transcript } from "./api"
 
 const escape = (text: string) =>
   text
@@ -94,60 +103,26 @@ function Code({ value }: { value: unknown }) {
   )
 }
 
-function Attachment({ value }: { value: unknown }) {
-  if (!object(value))
-    return (
-      <Disclosure label="Attachment">
-        <Code value={value} />
-      </Disclosure>
-    )
+function ExecutionOutcome({ exit, truncated }: { exit: unknown; truncated?: unknown }) {
   return (
-    <div className="attachment">
-      {typeof value.name === "string" ? value.name : "File attachment"}
-      <span>{typeof value.mime === "string" ? value.mime : ""}</span>
-    </div>
+    <>
+      {(typeof exit === "number" || typeof exit === "string") && (
+        <p className="detail-note">Exit code: {exit}</p>
+      )}
+      {truncated === true && <p className="detail-note">Output was truncated.</p>}
+    </>
   )
 }
 
-function Tool({ tool }: { tool: Document }) {
-  const { state } = tool
-  if (
-    !object(state) ||
-    typeof tool.name !== "string" ||
-    !(typeof state.input === "string" || object(state.input))
-  )
-    return (
-      <Disclosure label="Tool data">
-        <Code value={tool} />
-      </Disclosure>
-    )
-  const input =
-    typeof state.input === "string"
-      ? state.input
-      : Object.entries(state.input).find(([key]) =>
-          ["filePath", "path", "command", "pattern", "query", "url"].includes(key),
-        )?.[1]
-  return (
-    <Disclosure
-      className={state.status === "error" ? "tool failed" : "tool"}
-      label={
-        <>
-          <span className="tool-name">{tool.name}</span>
-          {typeof input === "string" && <span className="tool-preview">{input}</span>}
-        </>
-      }
-      meta={state.status === "error" ? "Failed" : undefined}
-    >
-      <ToolDetails state={state} />
-    </Disclosure>
-  )
-}
-
-function ToolDetails({ state }: { state: Document }) {
+function ToolDetails({ tool }: { tool: unknown }) {
+  const state = object(tool) && tool.state
+  if (!object(state) || !(typeof state.input === "string" || object(state.input)))
+    return <Code value={tool} />
   return (
     <>
       <h4>Input</h4>
       <Code value={state.input} />
+      <ExecutionOutcome exit={state.exitCode} truncated={state.truncated} />
       {"error" in state && (
         <>
           <h4>Error</h4>
@@ -161,7 +136,7 @@ function ToolDetails({ state }: { state: Document }) {
             object(content) && content.type === "text" && typeof content.text === "string" ? (
               <Code key={index} value={content.text} />
             ) : object(content) && content.type === "file" ? (
-              <Attachment key={index} value={content} />
+              <PartDetail key={index} part={fileMarker(content)}><Code value={content} /></PartDetail>
             ) : (
               <Code key={index} value={content} />
             ),
@@ -180,178 +155,322 @@ function ToolDetails({ state }: { state: Document }) {
   )
 }
 
-type Body = { className: string; children: ReactNode }
-
-const raw = (message: Document): Body => ({
-  className: "message context-message",
-  children: (
-    <Disclosure label="Raw message">
-      <Code value={message} />
-    </Disclosure>
-  ),
-})
-
-function body(message: Document): Body | null {
-  if (message.type === "user") {
-    if (typeof message.text !== "string") return raw(message)
-    return {
-      className: "message user-message",
-      children: (
-        <div className="user-prompt">
-          <div className="message-label" aria-hidden="true">
-            You
-          </div>
-          <div className="user-text">{message.text}</div>
-          {Array.isArray(message.files) &&
-            message.files.map((file: unknown, index) => <Attachment key={index} value={file} />)}
-        </div>
-      ),
-    }
-  }
-  if (message.type === "assistant") return raw(message)
-  if (message.type === "compaction")
-    return {
-      className: "message context-message",
-      children: (
-        <Disclosure
-          label={
-            message.status === "failed"
-              ? "Compaction failed"
-              : message.status === "completed"
-                ? "Context compacted"
-                : "Compaction"
-          }
-          meta={typeof message.reason === "string" ? message.reason : undefined}
-        >
-          {typeof message.summary === "string" ? (
-            <Markdown text={message.summary} />
-          ) : (
-            <Code value={message.error ?? message} />
-          )}
-        </Disclosure>
-      ),
-    }
-  if (message.type === "synthetic" || message.type === "system") {
-    if (typeof message.text !== "string") return raw(message)
-    return {
-      className: "message context-message",
-      children: (
-        <Disclosure
-          label={
-            typeof message.description === "string"
-              ? message.description
-              : message.type === "system"
-                ? "System instructions"
-                : "Context"
-          }
-        >
-          <Markdown text={message.text} />
-        </Disclosure>
-      ),
-    }
-  }
-  if (message.type === "shell") {
-    if (typeof message.command !== "string") return raw(message)
-    return {
-      className: "message context-message",
-      children: (
-        <Disclosure
-          label={
-            <>
-              <span className="tool-name">Shell</span>
-              <span className="tool-preview">{message.command}</span>
-            </>
-          }
-          meta={typeof message.status === "string" ? message.status : undefined}
-        >
+function contextDetails(role: string, message: Document, outline: Outline | null): ReactNode {
+  switch (role) {
+    case "compaction":
+      return typeof message.summary === "string"
+        ? <Markdown text={message.summary} />
+        : <Code value={message.error ?? message} />
+    case "synthetic":
+    case "system":
+      return typeof message.text === "string" ? <Markdown text={message.text} /> : <Code value={message} />
+    case "shell": {
+      const output = message.output
+      return typeof message.command === "string" ? (
+        <>
           <Code value={message.command} />
-          {message.output !== undefined && (
-            <Code
-              value={
-                object(message.output) && typeof message.output.output === "string"
-                  ? message.output.output
-                  : message.output
-              }
-            />
+          {!outline?.status && typeof message.status === "string" && (
+            <p className="detail-note">Status: {message.status}</p>
           )}
-        </Disclosure>
-      ),
+          <ExecutionOutcome exit={message.exit} truncated={object(output) && output.truncated} />
+          {output !== undefined && (
+            <Code value={object(output) && typeof output.output === "string" ? output.output : output} />
+          )}
+        </>
+      ) : <Code value={message} />
     }
-  }
-  if (message.type === "idle") return null
-  const label =
-    message.type === "agent-switched" && typeof message.agent === "string"
-      ? `Agent · ${message.agent}`
-      : message.type === "model-switched" &&
-          object(message.model) &&
-          typeof message.model.id === "string"
-        ? `Model · ${message.model.id}`
-        : message.type === "location-switched"
-          ? "Location changed"
-          : message.type === "skill"
-            ? "Skill activated"
-            : "Session event"
-  return {
-    className: "session-event",
-    children: (
-      <Disclosure label={label}>
-        <Code value={message} />
-      </Disclosure>
-    ),
+    default:
+      return <Code value={message} />
   }
 }
 
-type ArchivedMessage = Transcript["messages"][number]
-type MessageLink = { index: number; linked: boolean; message: ArchivedMessage }
+function contextLabel(role: string, outline?: Outline | null): ReactNode {
+  switch (role) {
+    case "compaction":
+      if (outline?.status === "failed") return "Compaction failed"
+      if (outline?.status === "completed") return "Context compacted"
+      return "Compaction"
+    case "system":
+      return outline?.description ?? (outline ? "System instructions" : "System message")
+    case "synthetic":
+      return outline?.description ?? "Context"
+    case "shell":
+      return <ToolLabel name="Shell" preview={outline?.preview} />
+    case "agent-switched":
+      return outline?.agent ? `Agent · ${outline.agent}` : "Agent changed"
+    case "model-switched":
+      return outline?.model ? `Model · ${outline.model}` : "Model changed"
+    case "location-switched":
+      return "Location changed"
+    case "skill":
+      return "Skill activated"
+    case "idle":
+      return "Session idle"
+    default:
+      return "Session event"
+  }
+}
+
+type OriginalMessage = Conversation & { raw: Document }
+
+function originalMessage(raw: Document): OriginalMessage {
+  return { ...conversation(raw), raw }
+}
+
+const Details = createContext<{
+  path: (index: number) => string
+  load: (index: number) => Promise<OriginalMessage>
+  reload: () => void
+} | null>(null)
+
+function OriginalMessageLink({ index, gutter = false }: { index: number; gutter?: boolean }) {
+  const { path } = useContext(Details)!
+  return (
+    <a
+      className={gutter ? "message-original" : undefined}
+      href={path(index)}
+      target="_blank"
+      rel="noopener"
+      aria-label={gutter ? `Open original message ${index}` : undefined}
+      title={gutter ? "Open original message" : undefined}
+    >
+      {gutter ? "{}" : "Open original message"}
+    </a>
+  )
+}
+
+/** The archive validates counts, but only the original establishes which part a label describes. */
+function matchesOutline(outline: Outline, original: Outline | null): boolean {
+  if (!original) return false
+  const { parts, ...labels } = outline
+  const { parts: originalParts, ...originalLabels } = original
+  const expected = parts ?? []
+  const actual = originalParts ?? []
+  const sameLabels = (left: object, right: Document) => {
+    const entries = Object.entries(left).filter(([, value]) => value != null)
+    return entries.length === Object.values(right).filter(value => value != null).length &&
+      entries.every(([key, value]) => right[key] === value)
+  }
+  return sameLabels(labels, originalLabels) && expected.length === actual.length &&
+    expected.every((part, index) => sameLabels(part, actual[index]))
+}
+
+function Evidence({
+  message,
+  render,
+}: {
+  message: MessageView
+  render: (message: OriginalMessage) => ReactNode
+}) {
+  const { load, reload } = useContext(Details)!
+  const { index, original, role, outline } = message
+  const [attempt, setAttempt] = useState(0)
+  const [result, setResult] = useState<{ original: OriginalMessage } | { error: unknown }>()
+  useEffect(() => {
+    if (original) return
+    let mounted = true
+    void load(index).then(
+      (original) => { if (mounted) setResult({ original }) },
+      (error: unknown) => { if (mounted) setResult({ error }) },
+    )
+    return () => { mounted = false }
+  }, [load, index, original, attempt])
+
+  if (original) return render(original)
+  if (!result) return <p className="detail-note" role="status">Loading details…</p>
+  if ("original" in result) {
+    if (role === result.original.role && (!outline || matchesOutline(outline, result.original.outline)))
+      return render(result.original)
+    return (
+      <>
+        <p className="detail-note">These details don’t match the conversation.</p>
+        <OriginalMessageLink index={index} />
+      </>
+    )
+  }
+  const status = result.error instanceof ArchiveError && result.error.status
+  const reloadRequired = status === 409 || status === 404
+  return (
+    <div className="detail-error">
+      <p className="detail-note" role="alert">
+        {status === 409
+          ? "This session changed. Reload it to see the latest details."
+          : status === 404
+            ? "This message is no longer available."
+            : "Couldn’t load these details."}
+      </p>
+      <button className="text-button" onClick={reloadRequired ? reload : () => {
+        setResult(undefined)
+        setAttempt((attempt) => attempt + 1)
+      }}>
+        {reloadRequired ? "Reload session" : "Try again"}
+      </button>
+    </div>
+  )
+}
+
+type Detail = Exclude<Marker, { kind: "text" }>
+type Part = { position: number } & (Detail | { kind: "text"; text: string } | { kind: "details" })
+
+type MessageView = {
+  id: string
+  index: number
+  role: string
+  outline: Outline | null
+  parts: Part[]
+  original?: OriginalMessage
+}
+
+/** Bind prose to its place in the original message once, before grouping turns.
+ * Without an outline we know the Markdown boundaries but not where tools ran. */
+function messageView(
+  { id, index }: Pick<ConversationMessage, "id" | "index">,
+  content: Conversation | OriginalMessage,
+): MessageView {
+  const { role, prose, outline } = content
+  const parts: Part[] = []
+  if (role === "user" || !outline?.parts) {
+    for (const [position, text] of prose.entries()) parts.push({ kind: "text", position, text })
+  }
+  if (outline?.parts) {
+    let span = 0
+    for (const [position, marker] of outline.parts.entries()) {
+      if (marker.kind === "text") parts.push({ kind: "text", position, text: prose[span++]! })
+      else parts.push({ ...marker, position })
+    }
+  } else if (role === "assistant" || role === "user") {
+    parts.push({ kind: "details", position: prose.length })
+  }
+  return { id, index, role, outline, parts, original: "raw" in content ? content : undefined }
+}
 
 function MessageFrame({
-  index,
   linked,
   message,
   className = "",
   children,
-}: MessageLink & { className?: string; children: ReactNode }) {
+}: {
+  linked: boolean
+  message: MessageView
+  className?: string
+  children: ReactNode
+}) {
+  const { index, id } = message
   return (
     <article
       id={String(index)}
       className={`message-frame ${className}${linked ? " linked" : ""}`}
-      data-message-id={message.id}
-      aria-label={message.type === "user" ? "Your message" : undefined}
+      data-message-id={id}
+      aria-label={message.role === "user" ? "Your message" : undefined}
     >
       <a className="message-link" href={`#${index}`} aria-label={`Link to message ${index}`}>
         #{index}
       </a>
+      <OriginalMessageLink index={index} gutter />
       {children}
     </article>
   )
 }
 
-const Message = memo(function Message(props: MessageLink) {
-  const content = body(props.message)
-  return content && (
-    <MessageFrame {...props} className={content.className}>
-      {content.children}
+function ToolLabel({ name, preview }: { name: string; preview?: string }) {
+  return <>
+    <span className="tool-name">{name}</span>
+    {preview && <span className="tool-preview">{preview}</span>}
+  </>
+}
+
+function partLabel(part: Detail): ReactNode {
+  switch (part.kind) {
+    case "tool": return <ToolLabel name={part.name} preview={part.preview} />
+    case "file": return part.name || "File attachment"
+    case "reasoning": return "Thinking"
+    case "error": return "Assistant error"
+    case "other": return "Message content"
+  }
+}
+
+function PartDetail({ part, children }: { part: Detail; children: ReactNode }) {
+  const failed = part.kind === "error" || (part.kind === "tool" && part.failed)
+  const classes = [part.kind === "tool" && "tool", failed && "failed"].filter(Boolean).join(" ")
+  const meta = part.kind === "file" ? part.mime : part.kind === "tool" && failed ? "Failed" : undefined
+  return (
+    <Disclosure label={partLabel(part)} meta={meta} className={classes}>
+      {children}
+    </Disclosure>
+  )
+}
+
+function MessagePart({ message, part }: { message: MessageView; part: Part }) {
+  if (part.kind === "text") return message.role === "user"
+    ? <div className="user-text">{part.text}</div>
+    : <Markdown text={part.text} />
+  if (part.kind === "details") return (
+    <Disclosure label="Message details">
+      <Evidence message={message} render={(evidence) => {
+        const original = messageView(message, evidence)
+        const details = original.parts.filter(item => item.kind !== "text" && item.kind !== "details")
+        if (!details.length) return <Code value={evidence.raw} />
+        return <>
+          {original.outline?.agent && <span className="agent-label">{original.outline.agent}</span>}
+          {details.map(item => <MessagePart key={item.position} message={original} part={item} />)}
+        </>
+      }} />
+    </Disclosure>
+  )
+  return (
+    <PartDetail part={part}>
+      <Evidence message={message} render={({ raw }) => {
+        const items = message.role === "user" ? raw.files : raw.content
+        const value = part.kind === "error" ? raw.error : Array.isArray(items) ? items[part.position] : undefined
+        if (value === undefined) return <Code value={raw} />
+        if (part.kind === "tool") return <ToolDetails tool={value} />
+        if (part.kind === "reasoning" && object(value) && typeof value.text === "string")
+          return <Markdown text={value.text} />
+        return <Code value={value} />
+      }} />
+    </PartDetail>
+  )
+}
+
+const Message = memo(function Message({ message, linked }: { message: MessageView; linked: boolean }) {
+  const { role, outline } = message
+  if (role === "user")
+    return (
+      <MessageFrame message={message} linked={linked} className="message user-message">
+        <div className="user-prompt">
+          <div className="message-label" aria-hidden="true">You</div>
+          {message.parts.map(part =>
+            <MessagePart key={`${part.kind}:${part.position}`} message={message} part={part} />,
+          )}
+        </div>
+      </MessageFrame>
+    )
+
+  const context = ["compaction", "synthetic", "system", "shell"].includes(role)
+  const meta = role === "compaction" ? outline?.reason : role === "shell" ? outline?.status : undefined
+  return (
+    <MessageFrame message={message} linked={linked}
+      className={context ? "message context-message" : "session-event"}>
+      <Disclosure label={contextLabel(role, outline)} meta={meta} className={outline?.status === "failed" ? "failed" : ""}>
+        <Evidence message={message} render={(original) => {
+          const labels = !outline && original.outline
+          return <>
+            {labels && <h4>{contextLabel(role, labels)}</h4>}
+            {contextDetails(role, original.raw, outline)}
+          </>
+        }} />
+      </Disclosure>
     </MessageFrame>
   )
 })
 
-type AssistantMessage = ArchivedMessage & { content: unknown[] }
-type AssistantEntry = { index: number; message: AssistantMessage }
-
-function isAssistant(message: ArchivedMessage): message is AssistantMessage {
-  return message.type === "assistant" && Array.isArray(message.content)
-}
-
-function isText(part: unknown): part is { type: "text"; text: string } {
-  return object(part) && part.type === "text" && typeof part.text === "string"
-}
-
-function AssistantTurn({ entries, target }: { entries: AssistantEntry[]; target: number | null }) {
+function AssistantTurn({ entries, target }: { entries: MessageView[]; target: number | null }) {
   const blocks: ReactNode[] = []
   let activity: ReactNode[] = []
   let lastActivity = ""
   let tools = 0
   let thoughts = 0
+  let details = 0
   let failures = 0
 
   function flush() {
@@ -362,6 +481,7 @@ function AssistantTurn({ entries, target }: { entries: AssistantEntry[]; target:
       const counts: string[] = []
       if (tools) counts.push(`${tools} tool ${tools === 1 ? "call" : "calls"}`)
       if (thoughts) counts.push(`${thoughts} ${thoughts === 1 ? "thought" : "thoughts"}`)
+      if (details) counts.push(`${details} ${details === 1 ? "detail" : "details"}`)
       blocks.push(
         <Disclosure
           key={`activity:${lastActivity}`}
@@ -375,71 +495,46 @@ function AssistantTurn({ entries, target }: { entries: AssistantEntry[]; target:
       )
     }
     activity = []
-    tools = thoughts = failures = 0
+    tools = thoughts = details = failures = 0
   }
 
-  for (const { message, index } of entries) {
-    const { content } = message
+  for (const message of entries) {
+    const parts = message.parts.filter(part => part.kind !== "text" || part.text.trim())
     // Cite a mixed message from its reply. A tool-only message is cited inside activity.
-    const reply = content.findIndex((part) => isText(part) && part.text.trim() !== "")
-    let hasAnchor = false
-    function append(position: number, child: ReactNode, kind?: "tool" | "thought", failed = false) {
-      const key = `${message.id}:${position}`
-      const citeHere = reply === -1 ? !hasAnchor : reply === position
-      hasAnchor ||= citeHere
-      const row = citeHere ? (
-        <MessageFrame key={`part:${key}`} index={index} linked={index === target} message={message}>
+    const anchor = parts.find((part) => part.kind === "text") ?? parts[0]
+    if (!anchor) {
+      flush()
+      blocks.push(<MessageFrame key={message.id} linked={message.index === target} message={message}>
+        {message.index === target && <span className="muted">No visible content</span>}
+      </MessageFrame>)
+    }
+    for (const part of parts) {
+      const child = <MessagePart message={message} part={part} />
+      const key = `${message.id}:${part.position}`
+      const row = part === anchor ? (
+        <MessageFrame key={`part:${key}`} linked={message.index === target} message={message}>
           {child}
         </MessageFrame>
       ) : (
         <div key={`part:${key}`}>{child}</div>
       )
-      if (!kind) {
+      if (part.kind === "text" || part.kind === "error" || part.kind === "file") {
         flush()
         blocks.push(row)
-        return
+        continue
       }
       activity.push(row)
       lastActivity = key
-      if (kind === "tool") tools++
-      else thoughts++
-      if (failed) failures++
+      if (part.kind === "tool") {
+        tools++
+        if (part.failed) failures++
+      } else if (part.kind === "reasoning") thoughts++
+      else details++
     }
-
-    for (const [position, part] of content.entries()) {
-      if (isText(part)) {
-        if (part.text.trim()) append(position, <Markdown text={part.text} />)
-      } else if (object(part) && part.type === "reasoning" && typeof part.text === "string") {
-        append(
-          position,
-          <Disclosure label="Thinking">
-            <Markdown text={part.text} />
-          </Disclosure>,
-          "thought",
-        )
-      } else if (object(part) && part.type === "tool") {
-        append(position, <Tool tool={part} />, "tool", object(part.state) && part.state.status === "error")
-      } else {
-        append(
-          position,
-          <Disclosure label="Message content">
-            <Code value={part} />
-          </Disclosure>,
-        )
-      }
-    }
-    if (message.error)
-      append(
-        content.length,
-        <Disclosure label="Assistant error" className="failed">
-          <Code value={message.error} />
-        </Disclosure>,
-      )
-    if (!hasAnchor) append(content.length, null)
   }
   flush()
 
-  const agent = entries[0]?.message.agent
+  const agent = entries[0]?.outline?.agent
   return (
     <div className="message assistant-turn">
       <div className="message-label">
@@ -456,34 +551,59 @@ function AssistantTurn({ entries, target }: { entries: AssistantEntry[]; target:
 
 /** Activity can continue across archived assistant messages until the next visible reply. */
 export const TranscriptMessages = memo(function TranscriptMessages({
-  messages,
-  firstIndex,
+  transcript,
   target,
+  signal,
+  reload,
 }: {
-  messages: ArchivedMessage[]
-  firstIndex: number
+  transcript: Transcript
   target: number | null
+  signal: AbortSignal
+  reload: () => void
 }) {
+  const { source_id, session_id, revision, messages } = transcript
+  const details = useMemo(() => {
+    const path = (index: number) => messageDetailPath({ source_id, session_id, revision }, index)
+    const requests = new Map<number, Promise<OriginalMessage>>()
+    return {
+      path,
+      reload,
+      load(index: number) {
+        let request = requests.get(index)
+        if (!request) {
+          request = read<Document>(path(index), signal).then(originalMessage).catch((error: unknown) => {
+            requests.delete(index)
+            throw error
+          })
+          requests.set(index, request)
+        }
+        return request
+      },
+    }
+  }, [source_id, session_id, revision, signal, reload])
+  const views = useMemo(() => messages.map(message =>
+    messageView(message, "raw" in message ? originalMessage(message.raw) : message),
+  ), [messages])
   const rows: ReactNode[] = []
-  let turn: AssistantEntry[] = []
+  let turn: MessageView[] = []
 
   function flush() {
     const last = turn.at(-1)
     if (!last) return
     // Earlier pages can extend a turn at the front without remounting it.
-    rows.push(<AssistantTurn key={last.message.id} entries={turn} target={target} />)
+    rows.push(<AssistantTurn key={last.id} entries={turn} target={target} />)
     turn = []
   }
 
-  for (const [offset, message] of messages.entries()) {
-    const index = firstIndex + offset
-    if (isAssistant(message)) {
-      turn.push({ index, message })
+  for (const message of views) {
+    if (message.role === "assistant") {
+      if (turn.at(-1)?.outline?.agent !== message.outline?.agent) flush()
+      turn.push(message)
     } else {
       flush()
-      rows.push(<Message key={message.id} message={message} index={index} linked={target === index} />)
+      rows.push(<Message key={message.id} message={message} linked={target === message.index} />)
     }
   }
   flush()
-  return <div className="messages">{rows}</div>
+  return <Details.Provider value={details}><div className="messages">{rows}</div></Details.Provider>
 })

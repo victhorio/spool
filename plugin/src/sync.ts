@@ -185,20 +185,27 @@ export class Sync {
       return
     }
     this.operation = "snapshot_upload"
+    const snapshot = {
+      base_revision: base,
+      format: this.source.format,
+      upstream_version: this.source.version,
+      collector_version: "0.1.0",
+      captured_at: new Date().toISOString(),
+      info: transcript.info,
+      message_order: transcript.messages.map((message) => message.id),
+      rewinds: transcript.rewinds,
+      upsert_messages: upserts,
+      retrieval: projectRetrieval(transcript, upserts, repository),
+    }
+    let body = JSON.stringify(snapshot)
+    // An optional outline must never push a previously valid capture over the upload limit.
+    const limit = 64 * 1024 * 1024
+    if (body.length > limit / 3 && Buffer.byteLength(body) > limit) {
+      for (const message of snapshot.retrieval.messages) delete message.outline
+      body = JSON.stringify(snapshot)
+    }
     const result = await this.request<{ revision: string; changed: boolean }>(`sessions/${encodeURIComponent(id)}/snapshot`, {
-      method: "POST",
-      body: JSON.stringify({
-        base_revision: base,
-        format: this.source.format,
-        upstream_version: this.source.version,
-        collector_version: "0.1.0",
-        captured_at: new Date().toISOString(),
-        info: transcript.info,
-        message_order: transcript.messages.map((message) => message.id),
-        rewinds: transcript.rewinds,
-        upsert_messages: upserts,
-        retrieval: projectRetrieval(transcript, upserts, repository),
-      }),
+      method: "POST", body,
     })
     this.revisions.set(id, result.revision)
     this.operation = "checkpoint_write"
