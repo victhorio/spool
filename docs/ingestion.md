@@ -15,8 +15,11 @@ JSON bytes: `jsonb` rejects valid escaped NUL strings and changes formatting.
 Each message keeps its original ID and position. Three views share the same
 snapshot and revision:
 
-- **Conversation.** User and assistant prose, including progress updates.
-  The plugin also supplies an optional outline. Each assistant text marker
+- **Timeline.** The archive derives ordered speech, delegation, compaction,
+  and activity from the accepted original. The reader and discovery use this
+  view. Scoped search can also match tool passages derived from the same original.
+- **Legacy conversation.** The plugin supplies prose and an optional outline.
+  Each assistant text marker
   consumes the next conversation span. The other markers identify tools,
   reasoning, files and errors in content order. User outlines list files
   in attachment order. The reader and plugin share the interpretation of
@@ -24,9 +27,6 @@ snapshot and revision:
 - **Details.** The original export, including captured file data, and a
   readable text rendering for agents. Clients can request evidence for the
   same message without contacting the source.
-- **Search.** [Indexes](retrieval.md) cover conversation and optional tool
-  text. An activity label alone doesn't make a tool searchable in a
-  conversation query.
 
 The server checks marker counts against the conversation and tool spans and
 bounds labels and previews. The collector omits outlines over 4 KiB and drops
@@ -43,7 +43,7 @@ its other metadata.
 ### Stored details
 
 The [storage setting](deployment.md#compressed-details-migration-14) only
-affects the server. Each projected message has one of two layouts:
+affects the server. Each message has one evidence location:
 
 - `payload` (PostgreSQL `json`) and `retrieval_text` (text).
 - `detail` (`bytea`): version byte `1` followed by one checksummed Zstd
@@ -54,11 +54,14 @@ affects the server. Each projected message has one of two layouts:
   archive limit. PostgreSQL can move the value out of line without trying
   to compress it again.
 
-Both layouts keep `payload_hash` over the original JSON. An export without
-a projection always uses `payload` alone. Uploads can mix with older rows:
+All layouts keep `payload_hash` over the original JSON. Projected records
+captured after migration 16 also keep a digest of the stored rendering and both
+span lists, independent of placement. Older captures
+without a stored rendering use `payload`; their derived agent view lives in
+the timeline and does not change their verified export. Uploads can mix with older rows:
 each supplied projection travels with its original export, while reorders
 and metadata-only updates leave the stored details intact. Search fields,
-outlines and revision rules are common to both layouts.
+outlines and revision rules are independent of placement.
 
 Reading one packed detail decodes the JSON and rendering together. To bound
 repeated work on paged agent reads, pairs larger than 512 KiB before compression
@@ -77,8 +80,8 @@ Imported session IDs in different sources remain separate archives.
 
 A token is `spool_v1.<source-uuid>.<secret>`; only the secret's SHA-256 is
 stored. Any valid token may read the whole archive, but cannot administer it.
-Operator commands (`spool-server source add|rotate|revoke`, `session purge|unpack`,
-`artifact purge`) use direct database access, not a public endpoint.
+Operator commands for sources, session purge, timeline rebuild, evidence
+unpacking and artifact purge use direct database access, not a public endpoint.
 Revoking a source cancels pending messages and starts to and from that
 source and clears their payloads. Work already offered to a plugin may
 have run; its receipt reports `uncertain` until the receipt expires.
@@ -109,11 +112,11 @@ exports again; it never relabels an old payload with a new revision. Lost
 acknowledgements recover the same way, so no upload ledger or durable queue is
 needed.
 
-A session becomes searchable only once every current message has a projection.
-An upload without projections is still accepted, but makes the session
-unsearchable until a complete one arrives. Repository identity is kept unless an
-upload supplies a new nonempty one, so a collector that loses its checkpoint
-cannot erase a known association.
+Discovery processes accepted originals asynchronously, including uploads without
+collector projections. Legacy search still requires a complete collector
+projection. Repository identity is kept unless an upload supplies a new
+nonempty one, so a collector that loses its checkpoint cannot erase a known
+association.
 
 The archived part of an upload is limited to 16 MiB and the whole upload,
 including projections, to 64 MiB. These bound decoding and database memory, not

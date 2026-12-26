@@ -63,6 +63,9 @@ try {
   // Older projections still have conversation text but no outline.
   await stack.sql(`UPDATE messages SET outline = NULL
     WHERE source_id = '${sources.laptop!.source_id}' AND session_id = 'ses_reader'`)
+  await waitFor("archive timeline projections", async () =>
+    await stack.sql("SELECT count(*) FROM timeline_entries WHERE items IS NULL") === "0" || undefined,
+    30_000, stack.signal)
   // The first maintenance pass should expire this never-opened artifact.
   await stack.sql(`INSERT INTO artifacts
     (id, source_id, session_id, title, media_type, revision, size, text_content, created_at, updated_at)

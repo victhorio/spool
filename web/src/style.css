@@ -217,10 +217,21 @@ a {
 .session-row:hover:not(.selected) {
   background: var(--block);
 }
-.session-title {
+.session-row-text {
+  min-width: 0;
+}
+.session-title,
+.session-excerpt {
+  display: block;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.session-excerpt {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 16px;
 }
 .more-sessions {
   margin: 8px 9px 0;
@@ -354,6 +365,32 @@ a {
   color: var(--muted);
   font-size: 12px;
   line-height: 1.6;
+}
+.transcript-download.text-button {
+  padding: 0;
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.evidence-search {
+  margin-top: 8px;
+}
+.evidence-search form {
+  display: flex;
+  gap: 8px;
+}
+.evidence-search input {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 5px;
+  background: var(--block);
+  color: var(--ink);
+  font: inherit;
+}
+.evidence-search li {
+  overflow-wrap: anywhere;
 }
 .conversation-lineage {
   display: flex;
@@ -694,6 +731,15 @@ pre code {
 }
 .linked > .message-link {
   color: var(--accent);
+}
+
+.cited-passage {
+  margin: 0 0 12px;
+  padding-inline-start: 12px;
+  border-inline-start: 2px solid currentColor;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  scroll-margin-block-start: 16px;
 }
 .user-message.linked {
   box-shadow: none;

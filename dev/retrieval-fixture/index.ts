@@ -5,6 +5,7 @@ const sdk = "@opencode/plugin"
 const { Model, Plugin, Provider } = await import(sdk) as typeof import("../../plugin/node_modules/@opencode/plugin/dist/promise/index.js")
 
 export const toolNames = ["spool_find_sessions", "spool_search_messages", "spool_read_messages",
+  "spool_save_transcript",
   "spool_create_artifact", "spool_update_artifact", "spool_edit_artifact", "spool_find_artifacts", "spool_read_artifact",
   "spool_send_message", "spool_list_machines", "spool_start_session", "spool_delivery_status"]
 export const remoteTask = "Perform the synthetic remote delivery task."
@@ -95,9 +96,16 @@ export default Plugin.define({
             const searched = JSON.parse(resultText(toolNames[1]!))
             assert.ok(searched.matches.length > 0)
             if (!results.some((part) => part.toolName === toolNames[2])) return call(toolNames[2]!, { cursor: searched.matches[0].read_cursor })
-            const read = JSON.parse(resultText(toolNames[2]!))
-            assert.ok(read.messages.some((message: { text: string }) => message.text.includes(String(ctx.options.expectedText))))
-            return text(`Fixture evidence: ${session.session} message ${read.messages[0].index}; ${ctx.options.expectedText}`)
+             const read = JSON.parse(resultText(toolNames[2]!))
+             assert.ok(read.messages.some((message: { text: string }) => message.text.includes(String(ctx.options.expectedText))))
+             if (!results.some((part) => part.toolName === "spool_save_transcript")) {
+               return call("spool_save_transcript", { session: session.session, revision: session.revision })
+             }
+             const saved = JSON.parse(resultText("spool_save_transcript"))
+             assert.equal(saved.revision, session.revision)
+             assert.equal(saved.count, session.message_count)
+             assert.equal(saved.verified, true)
+             return text(`Fixture evidence: ${session.session} message ${read.messages[0].index}; ${ctx.options.expectedText}. Transcript verified.`)
           })()
           return { stream: new ReadableStream({ start(controller) { events.forEach((item) => controller.enqueue(item)); controller.close() } }) }
         },

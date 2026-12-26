@@ -66,6 +66,14 @@ impl ApiError {
         }
     }
 
+    pub fn passage_changed() -> Self {
+        Self::new(StatusCode::CONFLICT, "passage_changed")
+    }
+
+    pub fn timeline_pending() -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, "timeline_pending")
+    }
+
     pub fn ambiguous_session(candidates: Vec<String>, more: bool) -> Self {
         Self {
             detail: Detail::Candidates(candidates, more),

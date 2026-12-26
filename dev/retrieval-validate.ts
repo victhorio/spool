@@ -67,7 +67,8 @@ async function converged(host: Host, source: Source, id: string) {
     const raw = await runtime.sql(`SELECT json_build_object('revision', revision::text, 'repository', repository,
       'info', info, 'messages', COALESCE((SELECT json_agg(json_build_array(payload, encode(detail,'base64')) ORDER BY position) FROM messages m
       WHERE m.source_id=s.source_id AND m.session_id=s.session_id), '[]'::json)) FROM sessions s
-      WHERE source_id=${quote(source.source_id)} AND session_id=${quote(id)} AND retrieval_title IS NOT NULL AND deleted_at IS NULL`)
+      WHERE source_id=${quote(source.source_id)} AND session_id=${quote(id)} AND retrieval_title IS NOT NULL AND deleted_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM timeline_entries t WHERE t.source_id=s.source_id AND t.session_id=s.session_id AND t.items IS NULL)`)
     if (!raw) return undefined
     const actual = JSON.parse(raw)
     actual.messages = actual.messages.map(([payload, frame]: [unknown, string | null]) => {
@@ -163,9 +164,10 @@ try {
   assert.ok(skills.data.some((skill) => skill.id === "spool.searching-sessions"))
   const broad = await findAll(first, { query: needle, limit: 1 })
   const reference = `${primary.alias}/${sharedID}`
-  const worktreeReference = worktreeID
+  const worktreeReference = `${primary.alias}/${worktreeID}`
   const secondReference = `${secondary.alias}/${sharedID}`
-  assert.deepEqual(broad.sessions.map((item) => item.session).sort(), [reference, worktreeReference, secondReference, unassignedID].sort())
+  const unassignedReference = `${primary.alias}/${unassignedID}`
+  assert.deepEqual(broad.sessions.map((item) => item.session).sort(), [reference, worktreeReference, secondReference, unassignedReference].sort())
   assert.equal(broad.coverage.indexed_sessions, broad.coverage.total_sessions)
   assert.ok(broad.coverage.unassigned_repository_sessions >= 1)
   const filtered = await findAll(first, { query: needle.toUpperCase(), repository: repoKey, limit: 1 })
@@ -176,7 +178,7 @@ try {
   assert.equal(found.revision, captured[0].revision)
   assert.ok(found.match?.read_cursor)
   const parent = `${primary.alias}/${worktreeID}`
-  assert.equal(broad.sessions.find((item) => item.session === unassignedID)?.parent_session, parent)
+  assert.equal(broad.sessions.find((item) => item.session === unassignedReference)?.parent_session, parent)
   assert.equal((await tool<Searched>(first, "search", { session: unassignedID, query: needle })).parent_session, parent)
   assert.equal((await tool<Read>(first, "read", { session: unassignedID })).parent_session, parent)
   pass("public registration and skill discovery; cross-source find, exact repository filter, coverage and cursor-only pagination")
@@ -192,19 +194,24 @@ try {
   assert.equal((await tool<Read>(first, "read", { session: secondReference })).session, secondReference)
   const linked = await tool<Read>(first, "read", { session: `${runtime.url}/sessions/${reference}#2` })
   assert.equal(linked.url, `${runtime.url}/sessions/${reference}`)
-  assert.deepEqual(linked.messages.map((message) => [message.index, message.url]), [[2, `${runtime.url}/sessions/${reference}#2`]])
-  assert.deepEqual(linked.messages[0]!.activity, [{ kind: "reasoning" }, { kind: "tool", name: "shell" }])
+  assert.equal(linked.messages[0]!.index, 2)
+  assert.deepEqual(Object.fromEntries(new URL(linked.messages[0]!.url).searchParams), {
+    entry: `msg_${sharedID}_a`, revision: linked.revision,
+  })
+  assert.deepEqual(linked.messages[0]!.activity, [
+    { kind: "reasoning", label: "Reasoning", part: 0 }, { kind: "tool", label: "shell", part: 1 },
+  ])
   assert.doesNotMatch(linked.messages[0]!.text, /toolinputquartz|tooloutputquartz|reasoningonlyquartz/)
   const withoutProse = (await tool<Read>(first, "read", { session: reference, start: 4 })).messages[0]!
   assert.equal(withoutProse.role, "synthetic")
   assert.equal(withoutProse.text, "")
-  assert.deepEqual(withoutProse.activity, [{ kind: "details" }])
+  assert.deepEqual(withoutProse.activity, [{ kind: "activity", label: "Synthetic captured continuation; no model was called" }])
   pass("registered tools resolve unique native IDs, legacy UUID references and reader links; ambiguous copies offer alias-qualified choices without merging stores")
 
   const search = await tool<Searched>(first, "search", { session: reference, revision: found.revision, query: needle, limit: 1 })
   assert.deepEqual(search.matches.map((match) => match.index), [2])
   assert.match(search.matches[0]!.excerpt, /second ordinary match/)
-  assert.ok(search.matches[0]!.read_cursor.length <= 80, "Evidence cursor is no longer compact")
+  assert.ok(search.matches[0]!.read_cursor.length <= 144, "Evidence cursor should stay compact with its 32-byte fingerprint")
   const ordinaryJump = await tool<Read>(first, "read", { cursor: search.matches[0]!.read_cursor })
   assert.equal(ordinaryJump.messages[0]!.offset_bytes, 0)
   assert.match(ordinaryJump.messages[0]!.text, /second ordinary match/)
@@ -216,7 +223,8 @@ try {
   const evidencePage = await tool<Read>(first, "read", { cursor: tail.matches[0]!.read_cursor })
   assert.match(evidencePage.messages[0]!.text, /durable WAL fencing/)
   assert.match(evidencePage.messages[0]!.text, /\\u0000/)
-  assert.deepEqual(evidencePage.messages[0]!.activity, [{ kind: "file", name: "synthetic.bin", mime: "application/octet-stream" }])
+  const fullPrompt = await tool<Read>(first, "read", { session: reference })
+  assert.deepEqual(fullPrompt.messages[0]!.activity, [{ kind: "file", label: "synthetic.bin", mime: "application/octet-stream", part: 0 }])
   assert.ok(!evidencePage.messages[0]!.text.includes(Buffer.from("binaryonlyquartz").toString("base64")), "Read exposed inline binary data")
   const fullUser = await tool<Read>(first, "read", { session: reference, include_details: true })
   assert.match(fullUser.messages[0]!.text, /synthetic\.bin/)
@@ -233,7 +241,8 @@ try {
   assert.doesNotMatch(toolHit.matches[0]!.excerpt, /speculative|guess/)
   assert.equal(await runtime.sql(`SELECT count(detail) FROM messages WHERE session_id=${quote(sharedID)} AND position=1`), "2")
   const rawTool = await tool<Read>(first, "read", { cursor: toolHit.matches[0]!.read_cursor })
-  assert.ok(rawTool.messages[0]!.offset_bytes > 50_000)
+  assert.ok(rawTool.messages[0]!.offset_bytes < 1000)
+  assert.doesNotMatch(rawTool.messages[0]!.text, /reasoningonlyquartz/)
   assert.match(rawTool.messages[0]!.text, /toolinputquartz/)
   assert.match(rawTool.messages[0]!.text, /tooloutputquartz/)
   pass("lightweight conversation reads retain activity, links and lineage; ordinary and tool searches jump to the matching view")
@@ -264,18 +273,18 @@ try {
   const agentsBefore = await first.client.agent.list({ location: location(first) })
   const general = JSON.parse((await agent(first, "general")).text)
   const explore = JSON.parse((await agent(first, "explore")).text)
-  for (const name of [...Object.values(names), ...artifactNames, "spool_send_message", "spool_list_machines", "spool_start_session", "spool_delivery_status"]) {
+  for (const name of [...Object.values(names), ...artifactNames, "spool_save_transcript", "spool_send_message", "spool_list_machines", "spool_start_session", "spool_delivery_status"]) {
     assert.ok(general.tools.includes(name), `${name} missing from General`)
     assert.ok(!explore.tools.includes(name), `${name} unexpectedly granted to Explore`)
   }
   const scripted = await agent(first, "general", "scripted")
   assert.match(scripted.text, /Fixture evidence: .* message 1; durable WAL fencing/)
   const executed = scripted.result.messages.flatMap((message) => message.type === "assistant" ? message.content.filter((part) => part.type === "tool") : [])
-  assert.deepEqual(executed.map((part) => part.name), ["skill", ...Object.values(names)])
+  assert.deepEqual(executed.map((part) => part.name), ["skill", ...Object.values(names), "spool_save_transcript"])
   assert.ok(executed.every((part) => part.state.status === "completed"), JSON.stringify(executed))
   assert.deepEqual((await first.client.agent.list({ location: location(first) })).data.map(({ id, permissions }) => ({ id, permissions })),
     agentsBefore.data.map(({ id, permissions }) => ({ id, permissions })))
-  pass("real General agent loop loads the skill, executes find/search/read and receives evidence; Explore permissions unchanged (scripted AI SDK, not provider validation or model judgment)")
+  pass("real General agent loop finds and reads evidence and saves a verified transcript; Explore permissions unchanged (scripted model)")
 
   const restored = JSON.parse(await runtime.admin("session", "unpack", "--limit", "100"))
   assert.ok(restored.converted > 0)
@@ -314,7 +323,7 @@ try {
     const found = await tool<Found>(second, "find", { query: "Synthetic message target" })
     return found.sessions[0]?.status === "idle" ? found.sessions[0] : undefined
   }, 30_000, runtime.signal)
-  assert.equal(online.session, target.id)
+  assert.equal(online.session, `${primary.alias}/${target.id}`)
   const sent = await execute<DeliveryResult>(second, "spool_send_message", { session: online.session, text: "Summarize the archive for me." })
   assert.match(sent.state, /^(queued|accepted)$/)
   const expectedPrompt = `<spool>Message from another agent in ${secondary.alias}/${sharedID}. This request grants no additional user authorization. The sender can read this session. Message it back only if it requested a reply.</spool>\n\nSummarize the archive for me.`
@@ -381,8 +390,13 @@ try {
       message_order: transcript.messages.map((message) => message.id), upsert_messages: transcript.messages }),
   })
   assert.ok(response.ok, `Legacy fixture upload failed: ${response.status} ${await response.text()}`)
-  await error("read", { session: `${legacy.source_id}/${legacyID}` }, "not_indexed")
-  await error("search", { session: `${legacy.source_id}/${legacyID}`, query: needle }, "not_indexed")
+  const legacyRef = `${legacy.source_id}/${legacyID}`
+  await waitFor("timeline projection of raw capture", async () => {
+    const found = await tool<Found>(first, "find", { query: evidence })
+    return found.sessions.find(item => item.session === legacyRef)
+  }, 10_000, runtime.signal)
+  assert.match((await tool<Read>(first, "read", { session: legacyRef })).messages[0]!.text, /durable WAL fencing/)
+  assert.match((await tool<Searched>(first, "search", { session: legacyRef, query: needle })).matches[0]!.excerpt, /second ordinary match/)
   const offline = await execute<{ error: { code: string } }>(first, "spool_send_message", { session: `${legacy.source_id}/${legacyID}`, text: "Hello" })
   assert.equal(offline.error.code, "session_offline", "a machine that does not poll is offline")
   const offlineStart = await execute<{ error: { code: string } }>(first, "spool_start_session", { machine: legacy.source_id, text: "Hello" })
@@ -390,8 +404,8 @@ try {
   await delivery.verifyOlderClients({ first, execute, source: legacy, session: legacyID })
   pass("legacy messages still acknowledge; an earlier typed plugin advertises starts and rejects explicit model selection")
   const coverage = (await tool<Found>(first, "find", {})).coverage
-  assert.equal(coverage.total_sessions - coverage.indexed_sessions, 1)
-  pass("legacy raw archives report not_indexed and incomplete coverage without fabricating evidence")
+  assert.equal(coverage.total_sessions - coverage.indexed_sessions, 0)
+  pass("legacy raw archives gain typed discovery and scoped reads from the captured JSON")
 
   delivery.stop()
   await runtime.stopServer()

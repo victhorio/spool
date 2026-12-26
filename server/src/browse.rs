@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeSeq};
 use serde_json::value::RawValue;
-use sqlx::{AssertSqlSafe, FromRow, PgConnection, PgPool};
+use sqlx::{FromRow, PgConnection, PgPool, QueryBuilder};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
@@ -23,10 +23,15 @@ use crate::{
     delivery::{self, Status},
     detail,
     error::ApiError,
+    lineage::Metadata,
     page,
-    reference::{self, LIVE_SESSIONS, Named, Reference, valid_id},
-    request::{Path, Query},
+    reference::{self, Focus, Named, Passage, PassageText, Reference, valid_id},
+    request::{self, Path, Query},
+    timeline,
 };
+
+#[derive(Clone)]
+pub(crate) struct SessionSearch(pub PgPool);
 
 /// Mounted only in the reader, behind Cloudflare Access; reads only.
 pub(crate) fn reader_routes() -> Router<PgPool> {
@@ -42,12 +47,19 @@ struct TranscriptQuery {
     cursor: Option<String>,
     limit: Option<u16>,
     view: Option<TranscriptView>,
+    entry: Option<String>,
+    revision: Option<i64>,
+    passage: Option<String>,
+    part: Option<i32>,
+    kind: Option<String>,
+    offset: Option<i64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum TranscriptView {
     Conversation,
+    Timeline,
 }
 
 #[derive(Deserialize)]
@@ -72,6 +84,12 @@ enum Cursor {
         revision: i64,
         position: i32,
     },
+    AfterMessages {
+        source_id: Uuid,
+        session_id: String,
+        revision: i64,
+        position: i32,
+    },
 }
 
 #[derive(FromRow)]
@@ -86,6 +104,10 @@ struct SessionRow {
     info: String,
     received_at: DateTime<Utc>,
     status: Status,
+    #[sqlx(default, json(nullable))]
+    hit: Option<SearchHit>,
+    #[sqlx(default)]
+    hit_fingerprint: Option<[u8; 32]>,
 }
 
 impl Named for SessionRow {
@@ -110,10 +132,29 @@ struct Session {
     session: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     parent_session: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fork_session: Option<String>,
     revision: String,
     info: Box<RawValue>,
     received_at: DateTime<Utc>,
     status: Status,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hit: Option<Hit>,
+}
+
+#[derive(Serialize)]
+struct Hit {
+    excerpt: String,
+    passage: String,
+}
+
+#[derive(Deserialize)]
+struct SearchHit {
+    index: i32,
+    kind: String,
+    excerpt: String,
+    part: Option<i32>,
+    offset: i64,
 }
 
 fn raw(value: String) -> Result<Box<RawValue>, ApiError> {
@@ -122,17 +163,44 @@ fn raw(value: String) -> Result<Box<RawValue>, ApiError> {
 
 impl SessionRow {
     fn response(self) -> Result<Session, ApiError> {
+        let hit = self
+            .hit
+            .as_ref()
+            .zip(self.hit_fingerprint)
+            .map(|(hit, fingerprint)| Hit {
+                excerpt: hit.excerpt.clone(),
+                passage: Passage {
+                    source: self.source_id,
+                    session: self.session_id.clone(),
+                    revision: self.revision,
+                    index: hit.index,
+                    focus: Focus {
+                        kind: hit.kind.clone(),
+                        part: hit.part,
+                    },
+                    offset: hit.offset,
+                    fingerprint,
+                }
+                .encode(),
+            });
         Ok(Session {
             session: reference::format(
                 self.source_id,
                 self.alias.as_deref(),
                 &self.session_id,
-                self.shared,
+                self.shared || self.hit.is_some(),
             ),
             parent_session: reference::parent(
                 self.source_id,
                 self.alias.as_deref(),
                 self.parent_id.as_deref(),
+            ),
+            fork_session: reference::parent(
+                self.source_id,
+                self.alias.as_deref(),
+                Metadata::parse(&self.info)
+                    .fork_id(&self.session_id)
+                    .as_deref(),
             ),
             source_id: self.source_id,
             source_label: self.source_label,
@@ -141,64 +209,38 @@ impl SessionRow {
             info: raw(self.info)?,
             received_at: self.received_at,
             status: self.status,
+            hit,
         })
     }
 }
 
-#[derive(Default, Deserialize)]
-struct Metadata<'a> {
-    #[serde(borrow)]
-    title: Option<&'a RawValue>,
-    #[serde(borrow)]
-    location: Option<&'a RawValue>,
-    #[serde(borrow)]
-    time: Option<&'a RawValue>,
+type SessionOrder = (i64, Uuid, String);
+
+fn activity(metadata: &Metadata<'_>, received_at: DateTime<Utc>) -> i64 {
+    metadata
+        .activity()
+        .unwrap_or_else(|| received_at.timestamp_millis())
 }
 
-impl Metadata<'_> {
-    fn title(&self) -> Option<String> {
-        self.title
-            .and_then(|title| serde_json::from_str(title.get()).ok())
+fn metadata_matches(
+    metadata: &Metadata<'_>,
+    session: &str,
+    source_label: &str,
+    search: &str,
+    terms: &[String],
+) -> bool {
+    if search.is_empty() {
+        return true;
     }
-}
-
-#[derive(Deserialize)]
-struct Location {
-    directory: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct Activity {
-    updated: Option<f64>,
-}
-
-impl SessionRow {
-    /// The session's activity time, if its title, directory or source label
-    /// contains `search`, which is lowercase.
-    fn overview(&self, search: &str) -> Option<i64> {
-        let metadata = serde_json::from_str::<Metadata<'_>>(&self.info).unwrap_or_default();
-        if !search.is_empty() {
-            let title = metadata.title().unwrap_or_default();
-            let directory = metadata
-                .location
-                .and_then(|location| serde_json::from_str::<Location>(location.get()).ok())
-                .and_then(|location| location.directory)
-                .unwrap_or_default();
-            let text = format!("{title} {directory} {}", self.source_label).to_lowercase();
-            if !text.contains(search) {
-                return None;
-            }
-        }
-        Some(
-            metadata
-                .time
-                .and_then(|time| serde_json::from_str::<Activity>(time.get()).ok())
-                .and_then(|time| time.updated)
-                .filter(|updated| updated.is_finite() && updated.abs() <= 8.64e15)
-                .map(|updated| updated as i64)
-                .unwrap_or_else(|| self.received_at.timestamp_millis()),
-        )
-    }
+    let title = metadata.archive_title(session).to_lowercase();
+    let directory = metadata.directory().unwrap_or_default();
+    let text = format!("{title} {directory} {source_label}").to_lowercase();
+    text.contains(search)
+        || (!terms.is_empty()
+            && (terms.iter().all(|term| title.contains(term)) || {
+                let id = session.to_lowercase();
+                terms.iter().all(|term| id.contains(term))
+            }))
 }
 
 #[derive(Serialize, FromRow)]
@@ -216,6 +258,7 @@ struct Sessions {
 
 async fn sessions(
     State(pool): State<PgPool>,
+    Extension(search_pool): Extension<SessionSearch>,
     Query(query): Query<SessionQuery>,
 ) -> Result<Json<Sessions>, ApiError> {
     let limit = page::limit(query.limit, 50, 500)?;
@@ -228,39 +271,26 @@ async fn sessions(
         None => None,
         _ => return Err(ApiError::malformed()),
     };
-    let search = query.q.as_deref().unwrap_or("").trim().to_lowercase();
-    // PostgreSQL JSON extraction rejects accepted escaped NUL even in unrelated
-    // fields. Rank the raw metadata here, retaining only one page of candidates.
-    let sql =
-        format!("{SESSION_COLUMNS}{LIVE_SESSIONS} AND ($1::uuid IS NULL OR s.source_id = $1)");
-    let mut stream = sqlx::query_as::<_, SessionRow>(AssertSqlSafe(sql))
-        .bind(query.source)
-        .fetch(&pool);
-    let mut recent = BTreeMap::new();
-    while let Some(row) = stream
-        .try_next()
-        .await
-        .map_err(ApiError::database("browse.sessions"))?
-    {
-        let Some(activity) = row.overview(&search) else {
-            continue;
-        };
-        let key = (activity, row.source_id, row.session_id.clone());
-        if after.as_ref().is_some_and(|after| &key >= after) {
-            continue;
-        }
-        recent.insert(key, row);
-        if recent.len() > usize::from(limit) + 1 {
-            recent.pop_first();
-        }
-    }
-    drop(stream);
-    let mut rows: Vec<_> = recent.into_iter().rev().collect();
-    let next_cursor = page::last(&mut rows, limit).map(|((activity, source, session), _)| {
+    let search = query.q.as_deref().unwrap_or("").trim();
+    let normalized = search.to_lowercase();
+    let mut rows = if let Ok(terms) = request::terms(search) {
+        search_sessions(
+            &search_pool.0,
+            query.source,
+            after.as_ref(),
+            &normalized,
+            &terms,
+            limit,
+        )
+        .await?
+    } else {
+        recent_sessions(&pool, query.source, after.as_ref(), &normalized, limit).await?
+    };
+    let next_cursor = page::last(&mut rows, limit).map(|row| {
         page::encode(&Cursor::Sessions {
-            activity: *activity,
-            source_id: *source,
-            session_id: session.clone(),
+            activity: activity(&Metadata::parse(&row.info), row.received_at),
+            source_id: row.source_id,
+            session_id: row.session_id.clone(),
         })
     });
     let sources = sqlx::query_as(
@@ -274,11 +304,143 @@ async fn sessions(
     Ok(Json(Sessions {
         sessions: rows
             .into_iter()
-            .map(|(_, row)| row.response())
+            .map(|row| row.response())
             .collect::<Result<_, _>>()?,
         sources,
         next_cursor,
     }))
+}
+
+async fn recent_sessions(
+    pool: &PgPool,
+    source: Option<Uuid>,
+    after: Option<&SessionOrder>,
+    normalized: &str,
+    limit: u16,
+) -> Result<Vec<SessionRow>, ApiError> {
+    let mut sql = QueryBuilder::new(SESSION_COLUMNS);
+    sql.push(reference::LIVE_SESSIONS);
+    if let Some(source) = source {
+        sql.push(" AND s.source_id = ").push_bind(source);
+    }
+    let mut stream = sql.build_query_as::<SessionRow>().fetch(pool);
+    let mut recent = BTreeMap::new();
+    while let Some(row) = stream
+        .try_next()
+        .await
+        .map_err(ApiError::database("browse.sessions"))?
+    {
+        let metadata = Metadata::parse(&row.info);
+        if !metadata_matches(
+            &metadata,
+            &row.session_id,
+            &row.source_label,
+            normalized,
+            &[],
+        ) {
+            continue;
+        }
+        let key = (
+            activity(&metadata, row.received_at),
+            row.source_id,
+            row.session_id.clone(),
+        );
+        if after.is_some_and(|after| &key >= after) {
+            continue;
+        }
+        recent.insert(key, row);
+        if recent.len() > usize::from(limit) + 1 {
+            recent.pop_first();
+        }
+    }
+    Ok(recent.into_values().rev().collect())
+}
+
+async fn search_sessions(
+    pool: &PgPool,
+    source: Option<Uuid>,
+    after: Option<&SessionOrder>,
+    normalized: &str,
+    terms: &[String],
+    limit: u16,
+) -> Result<Vec<SessionRow>, ApiError> {
+    let mut tx = consistent_read(pool).await?;
+    let mut inventory = QueryBuilder::new(
+        "SELECT s.source_id,s.session_id,s.info::text,s.received_at,sources.label",
+    );
+    inventory.push(reference::LIVE_SESSIONS);
+    if let Some(source) = source {
+        inventory.push(" AND s.source_id = ").push_bind(source);
+    }
+    let metadata_terms: Vec<_> = terms.iter().map(|term| term.to_lowercase()).collect();
+    let mut order = Vec::new();
+    // PostgreSQL's JSON extraction rejects even unrelated escaped NUL. Use the
+    // same metadata parser as browsing to rank the inventory before opening passages.
+    {
+        let mut rows = inventory
+            .build_query_as::<(Uuid, String, String, DateTime<Utc>, String)>()
+            .fetch(&mut *tx);
+        while let Some((source, session, info, received_at, label)) = rows
+            .try_next()
+            .await
+            .map_err(ApiError::database("browse.search_inventory"))?
+        {
+            let metadata = Metadata::parse(&info);
+            let key = (activity(&metadata, received_at), source, session);
+            if after.is_none_or(|after| &key < after) {
+                let matches =
+                    metadata_matches(&metadata, &key.2, &label, normalized, &metadata_terms);
+                order.push((key, matches));
+            }
+        }
+    }
+    if order.is_empty() {
+        return Ok(Vec::new());
+    }
+    order.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let mut sources = Vec::with_capacity(order.len());
+    let mut sessions = Vec::with_capacity(order.len());
+    let mut matched_metadata = Vec::with_capacity(order.len());
+    for ((_, source, session), matches) in order {
+        sources.push(source);
+        sessions.push(session);
+        matched_metadata.push(matches);
+    }
+    let mut sql = QueryBuilder::new("");
+    timeline::candidates(&mut sql, terms, source);
+    sql.push(", ranked AS MATERIALIZED (SELECT ranked.*,candidate.message_ids FROM unnest(")
+        .push_bind(sources)
+        .push("::uuid[],")
+        .push_bind(sessions)
+        .push("::text[],")
+        .push_bind(matched_metadata)
+        .push("::boolean[]) WITH ORDINALITY AS ranked(source_id,session_id,metadata,ordinal) \
+               LEFT JOIN content_candidates candidate USING (source_id,session_id) \
+               WHERE ranked.metadata OR candidate.message_ids IS NOT NULL ORDER BY ranked.ordinal), \
+               page AS MATERIALIZED (SELECT ranked.source_id,ranked.session_id,ranked.ordinal,latest.* \
+                  FROM ranked LEFT JOIN LATERAL ");
+    timeline::latest_hit(&mut sql, terms, "ranked");
+    sql.push(" latest ON true WHERE ranked.metadata OR latest.message_id IS NOT NULL \
+              ORDER BY ranked.ordinal LIMIT ")
+        .push_bind(i64::from(limit) + 1)
+        .push(") ")
+        .push(SESSION_COLUMNS)
+        .push(
+            ", CASE WHEN hit.message_id IS NOT NULL THEN jsonb_build_object( \
+              'index',hit.position + 1,'kind',hit.kind,'excerpt',hit.excerpt,'part',hit.part,'offset',hit.byte_offset) END AS hit, \
+              hit.fingerprint AS hit_fingerprint \
+             FROM page hit JOIN sessions s USING (source_id,session_id) JOIN sources ON sources.id = s.source_id \
+             ORDER BY hit.ordinal",
+        );
+    let rows = sql
+        .build_query_as::<SessionRow>()
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(ApiError::database("browse.search_sessions"))?;
+    tx.commit()
+        .await
+        .map_err(ApiError::database("browse.search_commit"))?;
+    Ok(rows)
 }
 
 #[derive(Serialize)]
@@ -289,7 +451,20 @@ struct Transcript {
     first_index: i32,
     earlier_cursor: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    later_cursor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    anchor_index: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    anchor_passage: Option<AnchoredPassage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     children: Option<Children>,
+}
+
+#[derive(Serialize)]
+struct AnchoredPassage {
+    part: Option<i32>,
+    kind: String,
+    excerpt: String,
 }
 
 const JSON_HEADERS: [(HeaderName, &str); 1] = [(CONTENT_TYPE, "application/json")];
@@ -364,6 +539,12 @@ struct ConversationMessage {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum ConversationBody {
+    Timeline {
+        role: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+        timeline: Box<RawValue>,
+    },
     Projected {
         role: String,
         prose: Prose,
@@ -412,19 +593,33 @@ struct ConversationRow {
     spans: Option<Vec<[usize; 2]>>,
     outline: Option<String>,
     payload: Option<String>,
+    payload_hash: Vec<u8>,
+    timeline_role: Option<String>,
+    timeline_agent: Option<String>,
+    timeline: Option<String>,
 }
 
 impl ConversationRow {
     fn encode(self) -> Result<Bytes, ApiError> {
-        let body = match (self.role, self.text, self.spans) {
-            (Some(role), Some(text), Some(spans)) => ConversationBody::Projected {
+        let body = if let (Some(role), Some(timeline)) = (self.timeline_role, self.timeline) {
+            ConversationBody::Timeline {
                 role,
-                prose: Prose { text, spans },
-                outline: self.outline.map(raw).transpose()?,
-            },
-            _ => ConversationBody::Legacy {
-                raw: raw(self.payload.ok_or_else(detail::invalid)?)?,
-            },
+                agent: self.timeline_agent,
+                timeline: raw(timeline)?,
+            }
+        } else {
+            match (self.role, self.text, self.spans) {
+                (Some(role), Some(text), Some(spans)) => ConversationBody::Projected {
+                    role,
+                    prose: Prose { text, spans },
+                    outline: self.outline.map(raw).transpose()?,
+                },
+                _ => {
+                    let payload = self.payload.ok_or_else(detail::invalid)?;
+                    detail::verify_payload(&payload, &self.payload_hash)?;
+                    ConversationBody::Legacy { raw: raw(payload)? }
+                }
+            }
         };
         serde_json::to_vec(&ConversationMessage {
             index: self.position + 1,
@@ -448,35 +643,20 @@ struct Child {
     title: String,
 }
 
-#[derive(FromRow)]
-struct Evidence {
-    payload: Option<String>,
-    detail: Option<Vec<u8>>,
-}
-
-impl Evidence {
-    fn encode(self) -> Result<Bytes, ApiError> {
-        let payload = match (self.payload, self.detail) {
-            (Some(payload), None) => payload,
-            (None, Some(bytes)) => detail::decode(&bytes)
-                .map_err(|_| detail::invalid())?
-                .into_payload(),
-            _ => return Err(detail::invalid()),
-        };
-        let json = Box::<str>::from(raw(payload)?);
-        Ok(Bytes::from(String::from(json)))
-    }
+fn raw_evidence(evidence: detail::Evidence) -> Result<Bytes, ApiError> {
+    let json = Box::<str>::from(raw(evidence.open()?.into_payload())?);
+    Ok(Bytes::from(String::from(json)))
 }
 
 enum Messages {
-    Raw(Vec<Evidence>),
+    Raw(Vec<detail::Evidence>),
     Conversation(Vec<ConversationRow>),
 }
 
 impl Messages {
     fn encode(self) -> Result<Vec<Bytes>, ApiError> {
         match self {
-            Self::Raw(rows) => rows.into_iter().map(Evidence::encode).collect(),
+            Self::Raw(rows) => rows.into_iter().map(raw_evidence).collect(),
             Self::Conversation(rows) => rows.into_iter().map(ConversationRow::encode).collect(),
         }
     }
@@ -506,39 +686,51 @@ impl MessageSize {
 async fn message_page(
     connection: &mut PgConnection,
     session: &SessionRow,
-    before: i32,
+    boundary: i32,
     limit: u16,
-    conversation: bool,
-) -> Result<(Option<i32>, Option<String>), ApiError> {
+    view: Option<TranscriptView>,
+    forward: bool,
+    budget: usize,
+) -> Result<(Option<i32>, bool), ApiError> {
     // Select the page before fetching its bodies. A projected row needs only its
     // prose, span boundaries and outline; the raw view budgets both halves of a frame.
     // Prose can escape to six JSON bytes per source byte. Span cost covers both
     // the PostgreSQL JSON representation and the decoded boundary pairs.
-    let rows: Vec<MessageSize> = sqlx::query_as(
+    let (operator, direction) = if forward {
+        (">=", "ASC")
+    } else {
+        ("<", "DESC")
+    };
+    let sql = format!(
         "SELECT position, \
-         CASE WHEN projected THEN 6 * octet_length(conversation_text)::bigint \
+         CASE WHEN timeline IS NOT NULL THEN octet_length(timeline::text)::bigint \
+         WHEN projected THEN 6 * octet_length(conversation_text)::bigint \
            + 48 * jsonb_array_length(conversation_spans)::bigint \
            + coalesce(octet_length(outline::text), 0) \
          WHEN detail IS NULL THEN octet_length(payload::text)::bigint \
          ELSE octet_length(detail)::bigint END AS bytes, \
-         CASE WHEN NOT projected THEN substring(detail FOR $6) END AS header \
-         FROM (SELECT position, conversation_text, conversation_spans, outline, payload, detail, \
+         CASE WHEN NOT projected AND timeline IS NULL THEN substring(detail FOR $6) END AS header \
+          FROM (SELECT position, conversation_text, conversation_spans, outline, payload, detail, \
+             CASE WHEN $7 THEN t.items END AS timeline, \
              $5 AND retrieval_role IS NOT NULL AND conversation_text IS NOT NULL \
                 AND conversation_spans IS NOT NULL AS projected \
-           FROM messages WHERE source_id = $1 AND session_id = $2 AND position < $3 \
-           ORDER BY position DESC LIMIT $4) candidates \
-         ORDER BY position DESC",
-    )
-    .bind(session.source_id)
-    .bind(&session.session_id)
-    .bind(before)
-    .bind(i64::from(limit) + 1)
-    .bind(conversation)
-    .bind(DETAIL_HEADER_BYTES)
-    .fetch_all(connection)
-    .await
-    .map_err(ApiError::database("browse.message_sizes"))?;
-    let mut remaining = MESSAGE_PAGE_BYTES;
+           FROM messages m LEFT JOIN timeline_entries t USING (source_id,session_id,message_id) \
+            WHERE m.source_id = $1 AND m.session_id = $2 AND position {operator} $3 \
+            ORDER BY position {direction} LIMIT $4) candidates \
+          ORDER BY position {direction}"
+    );
+    let rows: Vec<MessageSize> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(session.source_id)
+        .bind(&session.session_id)
+        .bind(boundary)
+        .bind(i64::from(limit) + 1)
+        .bind(view.is_some())
+        .bind(DETAIL_HEADER_BYTES)
+        .bind(matches!(view, Some(TranscriptView::Timeline)))
+        .fetch_all(connection)
+        .await
+        .map_err(ApiError::database("browse.message_sizes"))?;
+    let mut remaining = budget;
     let mut count = 0;
     for row in rows.iter().take(usize::from(limit)) {
         let cost = row.cost();
@@ -548,16 +740,10 @@ async fn message_page(
         remaining = remaining.saturating_sub(cost);
         count += 1;
     }
-    let first = rows[..count].last().map(|row| row.position);
-    let earlier = first.filter(|_| count < rows.len()).map(|position| {
-        page::encode(&Cursor::Messages {
-            source_id: session.source_id,
-            session_id: session.session_id.clone(),
-            revision: session.revision,
-            position,
-        })
-    });
-    Ok((first, earlier))
+    Ok((
+        rows[..count].last().map(|row| row.position),
+        count < rows.len(),
+    ))
 }
 
 async fn session(
@@ -568,62 +754,176 @@ async fn session(
 ) -> Result<Response, ApiError> {
     let reference = Reference::parse(&reference)?;
     let limit = page::limit(query.limit, 100, 200)?;
-    let before = match query.cursor.as_deref().map(page::decode).transpose()? {
+    let cursor = match query.cursor.as_deref().map(page::decode).transpose()? {
         Some(Cursor::Messages {
             source_id,
             session_id,
             revision,
             position,
-        }) if revision > 0 && position > 0 => Some((source_id, session_id, revision, position)),
+        }) if revision > 0 && position > 0 => {
+            Some((source_id, session_id, revision, position, false))
+        }
+        Some(Cursor::AfterMessages {
+            source_id,
+            session_id,
+            revision,
+            position,
+        }) if revision > 0 && position > 0 => {
+            Some((source_id, session_id, revision, position, true))
+        }
         None => None,
         _ => return Err(ApiError::malformed()),
     };
     let permit = transcript_permit(slots).await?;
     let mut tx = consistent_read(&pool).await?;
     let row: SessionRow = reference.resolve(SESSION_COLUMNS, &mut *tx).await?;
-    let position = match before {
-        Some((source, session, revision, position))
+    let mut anchor_passage = None;
+    let anchor = if let Some(token) = query.passage {
+        if cursor.is_some()
+            || query.entry.is_some()
+            || query.kind.is_some()
+            || query.part.is_some()
+            || query.offset.is_some()
+        {
+            return Err(ApiError::malformed());
+        }
+        let passage = Passage::decode(&token)?;
+        if passage.source != row.source_id
+            || passage.session != row.session_id
+            || query.revision != Some(passage.revision)
+        {
+            return Err(ApiError::malformed());
+        }
+        if row.revision != passage.revision {
+            return Err(ApiError::session_changed(row.revision));
+        }
+        let text = PassageText::read(&mut tx, &passage, 4 * 300).await?;
+        passage.verify(text.fingerprint)?;
+        let bytes = text.chunk.ok_or_else(ApiError::passage_changed)?;
+        let excerpt = reference::utf8_page(&bytes)?.chars().take(300).collect();
+        anchor_passage = Some(AnchoredPassage {
+            part: passage.focus.part,
+            kind: passage.focus.kind,
+            excerpt,
+        });
+        Some(passage.index)
+    } else {
+        match (&query.entry, query.revision) {
+            (Some(entry), Some(revision))
+                if valid_id(entry) && revision > 0 && cursor.is_none() =>
+            {
+                if row.revision != revision {
+                    return Err(ApiError::session_changed(row.revision));
+                }
+                if query.kind.is_some() || query.part.is_some() || query.offset.is_some() {
+                    return Err(ApiError::passage_changed());
+                }
+                Some(reference::entry_index(&mut *tx, row.source_id, &row.session_id, entry).await?)
+            }
+            (None, None)
+                if query.part.is_none() && query.kind.is_none() && query.offset.is_none() =>
+            {
+                None
+            }
+            _ => return Err(ApiError::malformed()),
+        }
+    };
+    let (position, forward) = match cursor {
+        Some((source, session, revision, position, forward))
             if source == row.source_id && session == row.session_id =>
         {
             if revision != row.revision {
                 return Err(ApiError::conflict(Some(row.revision)));
             }
-            position
+            (position, forward)
         }
         Some(_) => return Err(ApiError::malformed()),
-        None => i32::MAX,
+        None => (anchor.unwrap_or(i32::MAX), false),
     };
-    let conversation = matches!(query.view, Some(TranscriptView::Conversation));
-    let (first, earlier_cursor) =
-        message_page(&mut tx, &row, position, limit, conversation).await?;
+    let conversation = query.view.is_some();
+    let typed = matches!(query.view, Some(TranscriptView::Timeline));
+    let budget = if anchor.is_some() {
+        MESSAGE_PAGE_BYTES / 2
+    } else {
+        MESSAGE_PAGE_BYTES
+    };
+    let (edge, more) =
+        message_page(&mut tx, &row, position, limit, query.view, forward, budget).await?;
+    let (first, mut end, earlier, mut later) = if forward {
+        (
+            edge.map(|_| position),
+            edge.map_or(position, |edge| edge + 1),
+            false,
+            more,
+        )
+    } else {
+        (edge, position, more, false)
+    };
+    if anchor.is_some() {
+        let (last, more) = message_page(
+            &mut tx,
+            &row,
+            position,
+            limit.min(20),
+            query.view,
+            true,
+            budget,
+        )
+        .await?;
+        end = last.map_or(position, |last| last + 1);
+        later = more;
+    }
+    let earlier_cursor = first.filter(|_| earlier).map(|position| {
+        page::encode(&Cursor::Messages {
+            source_id: row.source_id,
+            session_id: row.session_id.clone(),
+            revision: row.revision,
+            position,
+        })
+    });
+    let later_cursor = later.then(|| {
+        page::encode(&Cursor::AfterMessages {
+            source_id: row.source_id,
+            session_id: row.session_id.clone(),
+            revision: row.revision,
+            position: end,
+        })
+    });
     let messages = match (first, conversation) {
         (Some(first), true) => Messages::Conversation(
             sqlx::query_as(
-                "SELECT position, message_id, retrieval_role AS role, conversation_text AS text, \
-                 conversation_spans AS spans, outline::text AS outline, \
-                 CASE WHEN retrieval_role IS NULL OR conversation_text IS NULL OR \
-                      conversation_spans IS NULL THEN payload::text END AS payload \
-                 FROM messages WHERE source_id = $1 AND session_id = $2 AND position >= $3 AND position < $4 \
+                "SELECT m.position, m.message_id, m.retrieval_role AS role, \
+                 CASE WHEN t.items IS NULL THEN m.conversation_text END AS text, \
+                 CASE WHEN t.items IS NULL THEN m.conversation_spans END AS spans, \
+                 CASE WHEN t.items IS NULL THEN m.outline::text END AS outline, \
+                  CASE WHEN t.items IS NULL AND (retrieval_role IS NULL OR conversation_text IS NULL OR \
+                       conversation_spans IS NULL) THEN m.payload::text END AS payload, \
+                  m.payload_hash, \
+                 t.role AS timeline_role, t.agent AS timeline_agent, t.items::text AS timeline \
+                 FROM messages m LEFT JOIN timeline_entries t \
+                    ON $5 AND (m.source_id,m.session_id,m.message_id) = (t.source_id,t.session_id,t.message_id) \
+                 WHERE m.source_id = $1 AND m.session_id = $2 AND position >= $3 AND position < $4 \
                  ORDER BY position",
             )
             .bind(row.source_id)
             .bind(&row.session_id)
             .bind(first)
-            .bind(position)
+            .bind(end)
+            .bind(typed)
             .fetch_all(&mut *tx)
             .await
             .map_err(ApiError::database("browse.conversation"))?,
         ),
         (Some(first), false) => Messages::Raw(
             sqlx::query_as(
-                "SELECT payload::text AS payload, detail FROM messages \
+                "SELECT payload::text AS payload, NULL::text AS retrieval_text, detail, payload_hash FROM messages \
                  WHERE source_id = $1 AND session_id = $2 AND position >= $3 AND position < $4 \
                  ORDER BY position",
             )
             .bind(row.source_id)
             .bind(&row.session_id)
             .bind(first)
-            .bind(position)
+            .bind(end)
             .fetch_all(&mut *tx)
             .await
             .map_err(ApiError::database("browse.messages"))?,
@@ -642,6 +942,9 @@ async fn session(
         session: row.response()?,
         first_index: first.map_or(1, |position| position + 1),
         earlier_cursor,
+        later_cursor,
+        anchor_index: anchor,
+        anchor_passage,
         children,
     };
     let chunks = prepare(&permit, move || messages.encode()).await?;
@@ -672,11 +975,7 @@ async fn children(
                 session: reference::format(parent.source_id, parent.alias.as_deref(), &id, true),
                 title: title
                     .filter(|title| !title.trim().is_empty())
-                    .or_else(|| {
-                        serde_json::from_str::<Metadata>(info.as_deref()?)
-                            .ok()?
-                            .title()
-                    })
+                    .or_else(|| Metadata::parse(info.as_deref()?).title())
                     .filter(|title| !title.trim().is_empty())
                     .unwrap_or(id),
             })
@@ -703,36 +1002,36 @@ async fn message_detail(
     }
     let permit = transcript_permit(slots).await?;
     // Check the revision and read the position in one database snapshot.
-    let (revision, found, payload, packed): (i64, bool, Option<String>, Option<Vec<u8>>) =
-        sqlx::query_as(
-            "SELECT s.revision, m.position IS NOT NULL, m.payload::text, m.detail \
+    #[derive(FromRow)]
+    struct DetailRow {
+        revision: i64,
+        found: bool,
+        #[sqlx(flatten)]
+        evidence: detail::Evidence,
+    }
+    let DetailRow { revision, found, evidence } = sqlx::query_as(
+        "SELECT s.revision, m.position IS NOT NULL AS found, m.payload::text, NULL::text AS retrieval_text, \
+          m.detail, coalesce(m.payload_hash, ''::bytea) AS payload_hash \
          FROM sessions s LEFT JOIN messages m \
          ON m.source_id = s.source_id AND m.session_id = s.session_id AND m.position = $4 \
          AND s.revision = $3 \
          WHERE s.source_id = $1 AND s.session_id = $2 AND s.deleted_at IS NULL",
-        )
-        .bind(query.source)
-        .bind(query.session)
-        .bind(query.revision)
-        .bind(query.index - 1)
-        .fetch_optional(&pool)
-        .await
-        .map_err(ApiError::database("browse.message_detail"))?
-        .ok_or_else(ApiError::not_found)?;
+    )
+    .bind(query.source)
+    .bind(query.session)
+    .bind(query.revision)
+    .bind(query.index - 1)
+    .fetch_optional(&pool)
+    .await
+    .map_err(ApiError::database("browse.message_detail"))?
+    .ok_or_else(ApiError::not_found)?;
     if revision != query.revision {
         return Err(ApiError::conflict(Some(revision)));
     }
     if !found {
         return Err(ApiError::not_found());
     }
-    let evidence = prepare(&permit, move || {
-        Evidence {
-            payload,
-            detail: packed,
-        }
-        .encode()
-    })
-    .await?;
+    let evidence = prepare(&permit, move || raw_evidence(evidence)).await?;
     Ok(json_response(vec![evidence], permit))
 }
 

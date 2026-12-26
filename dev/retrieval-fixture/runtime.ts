@@ -42,6 +42,7 @@ export class RetrievalRuntime {
     await Promise.all(["home", "config", "data", "state", "cache", "tmp"].map((name) => mkdir(path.join(this.root, name), { recursive: true })))
     const results = await Promise.allSettled([
       command(["cargo", "build", "--locked", "-p", "spool-server"], this.repository),
+      command([process.execPath, "build", "--compile", "scripts/timeline-worker.ts", "--outfile", path.join(this.root, "spool-timeline")], this.repository),
       command(["docker", "run", "--detach", "--name", this.container,
         "--publish", "127.0.0.1::5432", "--tmpfs", "/var/lib/postgresql/data:rw,nosuid",
         "--memory", "512m", "-e", "POSTGRES_USER=spool", "-e", "POSTGRES_DB=spool",
@@ -66,7 +67,10 @@ export class RetrievalRuntime {
     const filename = path.join(this.root, `${label}.log`)
     const log = openSync(filename, "a", 0o600)
     const child = Bun.spawn([path.join(this.repository, "target", "debug", "spool-server"), ...args], {
-      cwd: this.root, env: { ...this.env, DATABASE_URL: this.database, BIND_ADDR: "127.0.0.1", PORT: "0", SPOOL_COMPRESS_DETAILS: "1" },
+      cwd: this.root, env: {
+        ...this.env, DATABASE_URL: this.database, BIND_ADDR: "127.0.0.1", PORT: "0", SPOOL_COMPRESS_DETAILS: "1",
+        SPOOL_TIMELINE_WORKER: path.join(this.root, "spool-timeline"),
+      },
       stdin: "ignore", stdout: log, stderr: log,
     })
     closeSync(log)

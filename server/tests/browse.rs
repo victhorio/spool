@@ -23,7 +23,8 @@ use ring::{
 };
 use serde_json::{Value, json};
 use spool_server::{
-    Access, Reader, ShareOrigin, admin, connect, connect_read, connect_search, migrate, router,
+    Access, Reader, ShareOrigin, admin, connect, connect_discovery, connect_read, connect_search,
+    migrate, router,
 };
 use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use tokio::{io::AsyncWriteExt, net::TcpStream, task::JoinHandle, time};
@@ -178,6 +179,7 @@ fn app(
         pool.clone(),
         read.clone(),
         search.clone(),
+        search.clone(),
         Some(Reader {
             access,
             assets: assets.0.clone(),
@@ -263,6 +265,7 @@ async fn access_assertions_and_origin_guards() {
         pool.clone(),
         pool.clone(),
         pool.clone(),
+        pool.clone(),
         Some(Reader {
             access: team.access(),
             assets: assets.0.join("missing"),
@@ -344,6 +347,8 @@ async fn access_assertions_and_origin_guards() {
         "/api",
         "/api/sessions",
         "/api/message-detail",
+        "/api/session-evidence",
+        "/api/transcript-export",
         "//api/sessions",
         "/API/sessions",
         "/assets/test.js",
@@ -422,6 +427,7 @@ async fn access_assertions_and_origin_guards() {
     for (method, path, status) in [
         ("GET", "/healthz", StatusCode::SERVICE_UNAVAILABLE),
         ("GET", "/v1/sync/sessions", StatusCode::UNAUTHORIZED),
+        ("GET", "/v1/transcript-export", StatusCode::UNAUTHORIZED),
         ("POST", "/v1/agent/find", StatusCode::UNAUTHORIZED),
         ("GET", "/v1/agent/find", StatusCode::UNAUTHORIZED),
         (
@@ -441,7 +447,11 @@ async fn access_assertions_and_origin_guards() {
         assert_eq!(response.status(), status, "{method} {path}");
     }
     // Each credential opens only its own routes.
-    for (method, path) in [("GET", "/v1/sync/sessions"), ("POST", "/v1/agent/find")] {
+    for (method, path) in [
+        ("GET", "/v1/sync/sessions"),
+        ("GET", "/v1/transcript-export"),
+        ("POST", "/v1/agent/find"),
+    ] {
         let response = client
             .request(method.parse().unwrap(), format!("{url}{path}"))
             .send()
@@ -522,7 +532,8 @@ async fn access_assertions_and_origin_guards() {
     task.abort();
     let _ = task.await;
 
-    let (url, task) = serve(router(pool.clone(), pool.clone(), pool.clone(), None).unwrap()).await;
+    let (url, task) =
+        serve(router(pool.clone(), pool.clone(), pool.clone(), pool.clone(), None).unwrap()).await;
     for path in ["/", "/index.html", "/api/sessions"] {
         let response = client.get(format!("{url}{path}")).send().await.unwrap();
         assert_eq!(
@@ -565,6 +576,7 @@ async fn postgres_browse_contract() {
         migrate(&pool).await.unwrap();
         let read = connect_read(database_url.as_str()).await.unwrap();
         let search = connect_search(database_url.as_str()).unwrap();
+        let discovery = connect_discovery(database_url.as_str()).unwrap();
         read_only_connections(&read).await;
         let assets = Assets::new();
         let team = Team::start().await;
@@ -573,6 +585,7 @@ async fn postgres_browse_contract() {
                 pool.clone(),
                 read.clone(),
                 search.clone(),
+                discovery.clone(),
                 Some(Reader {
                     access: team.access(),
                     assets: assets.0.clone(),
@@ -611,6 +624,7 @@ async fn postgres_browse_contract() {
         task.abort();
         let _ = task.await;
         search.close().await;
+        discovery.close().await;
         pool.close().await;
     })
     .await;
@@ -697,6 +711,23 @@ async fn search_isolation(client: &Client, url: &str, pool: &PgPool, search: &Pg
             response.text().await.unwrap()
         );
         assert!(get(client, &format!("{url}/api/sessions")).await["sessions"].is_array());
+        let discover = client
+            .post(format!("{url}/v1/agent/discover"))
+            .bearer_auth(&token)
+            .json(&json!({"query":"isolation"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(discover.status(), StatusCode::OK);
+        assert!(
+            discover.json::<Value>().await.unwrap()["sessions"][0]["session"]
+                .as_str()
+                .is_some_and(|reference| reference.ends_with("/isolation"))
+        );
+        assert_eq!(
+            get(client, &format!("{url}/api/sessions?q=isolation")).await["sessions"][0]["session_id"],
+            "isolation"
+        );
         assert!(get(client, &format!("{url}/api/artifacts")).await["artifacts"].is_array());
         assert_eq!(
             get(client, &format!("{url}/api/sessions/isolation")).await["session_id"],
@@ -817,7 +848,7 @@ async fn search_error(response: Response, code: &str) {
 }
 
 async fn insert_session(pool: &PgPool, source: Uuid, id: &str, info: &str) {
-    sqlx::query("INSERT INTO sessions (source_id, session_id, revision, format, info, info_sha256, upstream_version, collector_version, captured_at, received_at) VALUES ($1, $2, 1, 'opencode.v2', $3::json, decode(repeat('ab',32),'hex'), 'test','test','2026-11-08T00:00:00Z','2026-11-08T01:00:00Z')")
+    sqlx::query("INSERT INTO sessions (source_id, session_id, revision, format, info, info_sha256, upstream_version, collector_version, captured_at, received_at) VALUES ($1, $2, 1, 'opencode.v2', $3::text::json, sha256(convert_to($3,'UTF8')), 'test','test','2026-11-08T00:00:00Z','2026-11-08T01:00:00Z')")
         .bind(source).bind(id).bind(info).execute(pool).await.unwrap();
 }
 
@@ -844,7 +875,7 @@ async fn seed(pool: &PgPool) {
         (1, "m1", json!({"id":"m1","future":true}).to_string()),
         (2, "m2", json!({"id":"m2","text":"third"}).to_string()),
     ] {
-        sqlx::query("INSERT INTO messages (source_id,session_id,message_id,position,payload,payload_hash) VALUES ($1,'same',$2,$3,$4::json,decode(repeat('ab',32),'hex'))")
+        sqlx::query("INSERT INTO messages (source_id,session_id,message_id,position,payload,payload_hash) VALUES ($1,'same',$2,$3,$4::text::json,sha256(convert_to($4,'UTF8')))")
             .bind(A).bind(id).bind(position).bind(payload).execute(pool).await.unwrap();
     }
 }
@@ -1046,6 +1077,28 @@ async fn api_contract(client: &Client, url: &str, pool: &PgPool) {
     let all = get(client, &path).await;
     assert_eq!(all["messages"].as_array().unwrap().len(), 3);
     assert_eq!(all["messages"][0]["id"], "m3");
+    sqlx::query(
+        "UPDATE messages SET payload='{\"id\":\"m3\",\"different\":true}'::json \
+        WHERE source_id=$1 AND session_id='same' AND position=0",
+    )
+    .bind(A)
+    .execute(pool)
+    .await
+    .unwrap();
+    error(
+        client
+            .get(format!(
+                "{url}/api/message-detail?source={A}&session=same&revision=1&index=1"
+            ))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "invalid_archive",
+    )
+    .await;
+    sqlx::query("UPDATE messages SET payload=$2::json WHERE source_id=$1 AND session_id='same' AND position=0")
+        .bind(A).bind(RAW_MESSAGE).execute(pool).await.unwrap();
     let other = get(client, &format!("{url}/api/sessions/{B}/same")).await;
     assert_eq!(other["info"]["source"], B.to_string());
     assert_eq!(other["messages"], json!([]));
@@ -1248,9 +1301,12 @@ async fn snapshot_consistency(client: &Client, url: &str, pool: &PgPool) {
     })
     .await
     .unwrap();
-    sqlx::query("UPDATE sessions SET revision = 3, info = '{\"id\":\"same\",\"generation\":3}'::json WHERE source_id = $1 AND session_id = 'same'")
+    sqlx::query("UPDATE sessions SET revision=3, info=body, info_sha256=sha256(convert_to(body::text,'UTF8')) \
+        FROM (SELECT '{\"id\":\"same\",\"generation\":3}'::json AS body) replacement WHERE source_id=$1 AND session_id='same'")
         .bind(A).execute(&mut *writer).await.unwrap();
-    sqlx::query("UPDATE messages SET payload = '{\"id\":\"new\",\"generation\":3}'::json WHERE source_id = $1 AND session_id = 'same'")
+    sqlx::query("UPDATE messages SET payload=json_build_object('id',message_id,'generation',3), \
+        payload_hash=sha256(convert_to(json_build_object('id',message_id,'generation',3)::text,'UTF8')) \
+        WHERE source_id=$1 AND session_id='same'")
         .bind(A).execute(&mut *writer).await.unwrap();
     writer.commit().await.unwrap();
     let response = request.await.unwrap();
@@ -1280,7 +1336,7 @@ async fn snapshot_consistency(client: &Client, url: &str, pool: &PgPool) {
 async fn limits(client: &Client, url: &str, pool: &PgPool) {
     sqlx::query("INSERT INTO sessions (source_id, session_id, revision, format, info, info_sha256, upstream_version, collector_version, captured_at) SELECT $1, 'limit_' || lpad(n::text,3,'0'), 1, 'opencode.v2', json_build_object('id', 'limit_' || lpad(n::text,3,'0')), decode(repeat('ab',32),'hex'), 'test','test',now() FROM generate_series(0,204) AS n")
         .bind(B).execute(pool).await.unwrap();
-    sqlx::query("INSERT INTO messages (source_id,session_id,message_id,position,payload,payload_hash) SELECT $1,'limit_000','m' || n,n,json_build_object('id','m' || n),decode(repeat('ab',32),'hex') FROM generate_series(0,204) AS n")
+    sqlx::query("INSERT INTO messages (source_id,session_id,message_id,position,payload,payload_hash) SELECT $1,'limit_000','m' || n,n,body,sha256(convert_to(body::text,'UTF8')) FROM generate_series(0,204) AS n CROSS JOIN LATERAL (SELECT json_build_object('id','m' || n) AS body) m")
         .bind(B).execute(pool).await.unwrap();
     let sessions = get(client, &format!("{url}/api/sessions")).await;
     assert_eq!(sessions["sessions"].as_array().unwrap().len(), 50);

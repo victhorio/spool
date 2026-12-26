@@ -206,6 +206,7 @@ struct Message {
 /// The fields that can be queried without opening a message's detail.
 struct Projection {
     role: String,
+    rendering_digest: [u8; 32],
     conversation: String,
     tools: String,
     conversation_spans: Vec<[usize; 2]>,
@@ -236,8 +237,11 @@ impl Message {
         {
             return Err(ApiError::manifest());
         }
+        let rendering_digest =
+            detail::rendering_digest(&input.text, &input.conversation_spans, &input.tool_spans);
         *text = Some(input.text);
         self.projection = Some(Projection {
+            rendering_digest,
             role: input.role,
             conversation: input.conversation,
             tools: input.tools,
@@ -380,6 +384,7 @@ struct Upserts<'a> {
     conversation_spans: Vec<Option<String>>,
     tool_spans: Vec<Option<String>>,
     outlines: Vec<Option<&'a str>>,
+    rendering_digests: Vec<Option<&'a [u8]>>,
 }
 
 impl<'a> Upserts<'a> {
@@ -388,6 +393,8 @@ impl<'a> Upserts<'a> {
         self.positions.push(position);
         self.hashes.push(&message.hash);
         let projection = message.projection.as_ref();
+        self.rendering_digests
+            .push(projection.map(|projection| projection.rendering_digest.as_slice()));
         let (payload, text, detail) = match &message.body {
             detail::Stored::Plain { payload, text } => {
                 (Some(payload.as_str()), text.as_deref(), None)
@@ -435,7 +442,7 @@ pub(crate) async fn accept(
         sqlx::query(
             "INSERT INTO sessions \
              (source_id, session_id, revision, format, info, info_sha256, upstream_version, collector_version, captured_at) \
-             VALUES ($1, $2, 1, $8, $3::json, $4, $5, $6, $7) \
+             VALUES ($1, $2, next_archive_revision(0), $8, $3::json, $4, $5, $6, $7) \
              ON CONFLICT (source_id, session_id) DO NOTHING",
         )
         .bind(source)
@@ -474,12 +481,13 @@ pub(crate) async fn accept(
         return Err(ApiError::conflict(Some(current.revision)));
     }
     let revision = if created {
-        1
+        current.revision
     } else {
-        current
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "revision_exhausted"))?
+        sqlx::query_scalar("SELECT next_archive_revision($1)")
+            .bind(current.revision)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(ApiError::database("snapshot.revision"))?
     };
     let rows: Vec<MessageRow> = sqlx::query_as(
         "SELECT message_id, position, payload_hash FROM messages WHERE source_id = $1 AND session_id = $2",
@@ -555,31 +563,33 @@ pub(crate) async fn accept(
         // outline only while its source and the projection it describes agree.
         sqlx::query(
             "INSERT INTO messages (source_id, session_id, message_id, position, payload, payload_hash, \
-             retrieval_role, retrieval_text, conversation_text, tool_text, conversation_spans, tool_spans, outline, detail) \
+              retrieval_role, retrieval_text, conversation_text, tool_text, conversation_spans, tool_spans, outline, detail, rendering_digest) \
              SELECT $1, $2, batch.id, batch.position, batch.payload::json, batch.hash, \
              batch.role, batch.text, batch.conversation, batch.tools, \
-             batch.conversation_spans::jsonb, batch.tool_spans::jsonb, batch.outline::jsonb, batch.detail \
+              batch.conversation_spans::jsonb, batch.tool_spans::jsonb, batch.outline::jsonb, batch.detail, batch.rendering_digest \
              FROM unnest($3::text[], $4::integer[], $5::text[], $6::bytea[], \
-             $7::text[], $8::text[], $9::text[], $10::text[], $11::text[], $12::text[], $13::text[], $14::bytea[]) \
-             AS batch(id, position, payload, hash, role, text, conversation, tools, conversation_spans, tool_spans, outline, detail) \
+              $7::text[], $8::text[], $9::text[], $10::text[], $11::text[], $12::text[], $13::text[], $14::bytea[], $15::bytea[]) \
+              AS batch(id, position, payload, hash, role, text, conversation, tools, conversation_spans, tool_spans, outline, detail, rendering_digest) \
              ON CONFLICT (source_id, session_id, message_id) DO UPDATE \
              SET position = EXCLUDED.position, payload = EXCLUDED.payload, payload_hash = EXCLUDED.payload_hash, \
              retrieval_role = EXCLUDED.retrieval_role, retrieval_text = EXCLUDED.retrieval_text, \
              conversation_text = EXCLUDED.conversation_text, tool_text = EXCLUDED.tool_text, \
-             conversation_spans = EXCLUDED.conversation_spans, tool_spans = EXCLUDED.tool_spans, \
-             detail = EXCLUDED.detail, \
+              conversation_spans = EXCLUDED.conversation_spans, tool_spans = EXCLUDED.tool_spans, \
+              rendering_digest = EXCLUDED.rendering_digest, \
+               detail = EXCLUDED.detail, \
              outline = CASE WHEN EXCLUDED.outline IS NULL AND messages.outline IS NOT NULL AND \
                (messages.payload_hash, messages.retrieval_role, messages.conversation_text, messages.tool_text, \
                 messages.conversation_spans, messages.tool_spans) = \
                (EXCLUDED.payload_hash, EXCLUDED.retrieval_role, EXCLUDED.conversation_text, EXCLUDED.tool_text, \
                 EXCLUDED.conversation_spans, EXCLUDED.tool_spans) \
                THEN messages.outline ELSE EXCLUDED.outline END \
-             WHERE (messages.position, messages.payload_hash, messages.retrieval_role, messages.retrieval_text, \
-                    messages.conversation_text, messages.tool_text, messages.conversation_spans, \
-                    messages.tool_spans, messages.outline, messages.detail) \
+              WHERE (messages.position, messages.payload_hash, messages.retrieval_role, messages.retrieval_text, \
+                     messages.conversation_text, messages.tool_text, messages.conversation_spans, \
+                      messages.tool_spans, messages.outline, messages.rendering_digest, \
+                      messages.detail) \
              IS DISTINCT FROM (EXCLUDED.position, EXCLUDED.payload_hash, EXCLUDED.retrieval_role, EXCLUDED.retrieval_text, \
                     EXCLUDED.conversation_text, EXCLUDED.tool_text, EXCLUDED.conversation_spans, \
-                     EXCLUDED.tool_spans, COALESCE(EXCLUDED.outline, messages.outline), EXCLUDED.detail)",
+                      EXCLUDED.tool_spans, COALESCE(EXCLUDED.outline, messages.outline), EXCLUDED.rendering_digest, EXCLUDED.detail)",
         )
         .bind(source)
         .bind(session)
@@ -595,6 +605,7 @@ pub(crate) async fn accept(
         .bind(upserted.tool_spans)
         .bind(upserted.outlines)
         .bind(upserted.details)
+        .bind(upserted.rendering_digests)
         .execute(&mut *tx)
         .await
         .map_err(ApiError::database("snapshot.upsert"))?;
@@ -615,15 +626,17 @@ pub(crate) async fn accept(
     }
     // A session is indexed only once every message has its projection.
     let retrieval = snapshot.retrieval.as_ref();
+    let metadata = lineage::Metadata::parse(envelope.info.get());
     sqlx::query(
         "UPDATE sessions SET revision = $3, \
          info = CASE WHEN info_sha256 IS DISTINCT FROM $5 THEN $4::json ELSE info END, \
          info_sha256 = $5, upstream_version = $6, collector_version = $7, captured_at = $8, received_at = now(), \
          retrieval_title = CASE WHEN NOT EXISTS \
          (SELECT 1 FROM messages WHERE source_id = $1 AND session_id = $2 AND \
-         (retrieval_role IS NULL OR (retrieval_text IS NULL AND detail IS NULL) OR conversation_text IS NULL OR tool_text IS NULL \
+           (retrieval_role IS NULL OR (retrieval_text IS NULL AND detail IS NULL) OR conversation_text IS NULL OR tool_text IS NULL \
          OR conversation_spans IS NULL OR tool_spans IS NULL)) \
-         THEN $9 ELSE NULL END, repository = COALESCE(NULLIF($10, ''), repository), activity = $11, parent_id = $12 \
+          THEN $9 ELSE NULL END, repository = COALESCE(NULLIF($10, ''), repository), activity = $11, parent_id = $12, \
+          archive_title = $13, archive_activity = $14, fork_id = $15 \
          WHERE source_id = $1 AND session_id = $2",
     )
     .bind(source)
@@ -638,6 +651,9 @@ pub(crate) async fn accept(
     .bind(retrieval.and_then(|retrieval| retrieval.repository.as_deref()))
     .bind(retrieval.map(|retrieval| retrieval.activity as i64))
     .bind(lineage::parent_id(session, envelope.info.get()))
+    .bind(metadata.archive_title(session))
+    .bind(metadata.activity())
+    .bind(metadata.fork_id(session))
     .execute(&mut *tx)
     .await
     .map_err(ApiError::database("snapshot.update"))?;

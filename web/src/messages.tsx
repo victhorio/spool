@@ -10,7 +10,8 @@ import {
 import DOMPurify from "dompurify"
 import { Marked } from "marked"
 import { conversation, fileMarker, type Conversation, type Marker, type Outline } from "../../plugin/src/outline"
-import { ArchiveError, messageDetailPath, object, read, type ConversationMessage, type Document, type Transcript } from "./api"
+import { ArchiveError, messageDetailPath, object, read, sessionHref, type ConversationMessage, type Document, type Transcript } from "./api"
+import { plainClick } from "./shell"
 
 const escape = (text: string) =>
   text
@@ -221,9 +222,12 @@ const Details = createContext<{
   path: (index: number) => string
   load: (index: number) => Promise<OriginalMessage>
   reload: () => void
+  source: string
+  citation: (entry: string) => string
+  followCitation: (entry: string) => void
 } | null>(null)
 
-function OriginalMessageLink({ index, gutter = false }: { index: number; gutter?: boolean }) {
+function OriginalMessageLink({ index, gutter = false, label = "Open original message" }: { index: number; gutter?: boolean; label?: string }) {
   const { path } = useContext(Details)!
   return (
     <a
@@ -234,7 +238,7 @@ function OriginalMessageLink({ index, gutter = false }: { index: number; gutter?
       aria-label={gutter ? `Open original message ${index}` : undefined}
       title={gutter ? "Open original message" : undefined}
     >
-      {gutter ? "{}" : "Open original message"}
+      {gutter ? "{}" : label}
     </a>
   )
 }
@@ -310,13 +314,17 @@ function Evidence({
 }
 
 type Detail = Exclude<Marker, { kind: "text" }>
-type Part = { position: number } & (Detail | { kind: "text"; text: string } | { kind: "details" })
+type Part = { position: number } & (
+  Detail | { kind: "text"; text: string } | { kind: "details" } |
+  { kind: "activity"; label: string; preview?: string } | { kind: "more_activity" } | { kind: "event"; label: string; child?: string }
+)
 
 type MessageView = {
   id: string
   index: number
   role: string
   outline: Outline | null
+  agent?: string
   parts: Part[]
   original?: OriginalMessage
 }
@@ -344,26 +352,54 @@ function messageView(
   return { id, index, role, outline, parts, original: "raw" in content ? content : undefined }
 }
 
+function timelineView(message: Extract<ConversationMessage, { timeline: unknown }>): MessageView {
+  const parts = message.timeline.map<Part>((item, ordinal) => {
+    const position = ("part" in item ? item.part : undefined) ?? -ordinal - 1
+    switch (item.kind) {
+      case "speech": return { kind: "text", position, text: item.text }
+      case "tool": return { kind: "tool", position, name: item.label, failed: item.failed, preview: item.preview }
+      case "file": return { kind: "file", position, name: item.label, mime: item.mime }
+      case "reasoning": return { kind: "reasoning", position }
+      case "error": return { kind: "error", position }
+      case "activity": return { kind: "activity", position, label: item.label, preview: item.preview }
+      case "more_activity": return { kind: "more_activity", position }
+      case "compaction": return { kind: "event", position, label: item.text }
+      case "delegation_call":
+      case "delegation_report": return { kind: "event", position, label: item.text, child: item.child }
+    }
+  })
+  return { id: message.id, index: message.index, role: message.role, outline: null, agent: message.agent, parts }
+}
+
 function MessageFrame({
   linked,
   message,
+  part,
   className = "",
   children,
 }: {
   linked: boolean
   message: MessageView
+  part?: number
   className?: string
   children: ReactNode
 }) {
   const { index, id } = message
+  const { citation, followCitation } = useContext(Details)!
   return (
     <article
       id={String(index)}
       className={`message-frame ${className}${linked ? " linked" : ""}`}
       data-message-id={id}
-      aria-label={message.role === "user" ? "Your message" : undefined}
+      data-part-message={part === undefined ? undefined : index}
+      data-part-index={part}
+      aria-label={message.role === "user" ? "Prompt" : undefined}
     >
-      <a className="message-link" href={`#${index}`} aria-label={`Link to message ${index}`}>
+      <a className="message-link" href={citation(id)} aria-label={`Link to message ${index}`} onClick={event => {
+        if (!plainClick(event)) return
+        event.preventDefault()
+        followCitation(id)
+      }}>
         #{index}
       </a>
       <OriginalMessageLink index={index} gutter />
@@ -401,9 +437,23 @@ function PartDetail({ part, children }: { part: Detail; children: ReactNode }) {
 }
 
 function MessagePart({ message, part }: { message: MessageView; part: Part }) {
+  const { source } = useContext(Details)!
   if (part.kind === "text") return message.role === "user"
     ? <div className="user-text">{part.text}</div>
     : <Markdown text={part.text} />
+  if (part.kind === "more_activity") return <OriginalMessageLink index={message.index} label="More activity in original message" />
+  if (part.kind === "activity" || part.kind === "event") return (
+    <Disclosure label={part.kind === "activity" && part.preview
+      ? <ToolLabel name={part.label} preview={part.preview} /> : part.label}>
+      {part.kind === "event" && part.child && (
+        <p><a href={sessionHref(`${source}/${part.child}`)}>Referenced session</a></p>
+      )}
+      <Evidence message={message} render={({ raw }) => {
+        const selected = Array.isArray(raw.content) && raw.content[part.position]
+        return selected ? <Code value={selected} /> : contextDetails(message.role, raw, message.outline)
+      }} />
+    </Disclosure>
+  )
   if (part.kind === "details") return (
     <Disclosure label="Message details">
       <Evidence message={message} render={(evidence) => {
@@ -432,13 +482,18 @@ function MessagePart({ message, part }: { message: MessageView; part: Part }) {
   )
 }
 
-const Message = memo(function Message({ message, linked }: { message: MessageView; linked: boolean }) {
+function CitedPassage({ text }: { text: string }) {
+  return <blockquote className="cited-passage" aria-label="Cited passage" data-cited-passage>{text}</blockquote>
+}
+
+const Message = memo(function Message({ message, linked, excerpt }: { message: MessageView; linked: boolean; excerpt?: string }) {
   const { role, outline } = message
   if (role === "user")
     return (
       <MessageFrame message={message} linked={linked} className="message user-message">
+        {excerpt !== undefined && <CitedPassage text={excerpt} />}
         <div className="user-prompt">
-          <div className="message-label" aria-hidden="true">You</div>
+          <div className="message-label" aria-hidden="true">Prompt</div>
           {message.parts.map(part =>
             <MessagePart key={`${part.kind}:${part.position}`} message={message} part={part} />,
           )}
@@ -451,7 +506,10 @@ const Message = memo(function Message({ message, linked }: { message: MessageVie
   return (
     <MessageFrame message={message} linked={linked}
       className={context ? "message context-message" : "session-event"}>
-      <Disclosure label={contextLabel(role, outline)} meta={meta} className={outline?.status === "failed" ? "failed" : ""}>
+      {excerpt !== undefined && <CitedPassage text={excerpt} />}
+      {message.parts.some((part) => part.kind === "activity" || part.kind === "event") ?
+        message.parts.map((part) => <MessagePart key={`${part.kind}:${part.position}`} message={message} part={part} />) :
+        <Disclosure label={contextLabel(role, outline)} meta={meta} className={outline?.status === "failed" ? "failed" : ""}>
         <Evidence message={message} render={(original) => {
           const labels = !outline && original.outline
           return <>
@@ -459,12 +517,12 @@ const Message = memo(function Message({ message, linked }: { message: MessageVie
             {contextDetails(role, original.raw, outline)}
           </>
         }} />
-      </Disclosure>
+        </Disclosure>}
     </MessageFrame>
   )
 })
 
-function AssistantTurn({ entries, target }: { entries: MessageView[]; target: number | null }) {
+function AssistantTurn({ entries, target, passage }: { entries: MessageView[]; target: number | null; passage?: Transcript["anchor_passage"] }) {
   const blocks: ReactNode[] = []
   let activity: ReactNode[] = []
   let lastActivity = ""
@@ -502,23 +560,29 @@ function AssistantTurn({ entries, target }: { entries: MessageView[]; target: nu
     const parts = message.parts.filter(part => part.kind !== "text" || part.text.trim())
     // Cite a mixed message from its reply. A tool-only message is cited inside activity.
     const anchor = parts.find((part) => part.kind === "text") ?? parts[0]
+    const cited = message.index === target ? passage : undefined
+    const citedPart = cited && (parts.find(part => part.position === cited.part) ?? anchor)
     if (!anchor) {
       flush()
       blocks.push(<MessageFrame key={message.id} linked={message.index === target} message={message}>
-        {message.index === target && <span className="muted">No visible content</span>}
+        {cited ? <CitedPassage text={cited.excerpt} /> : message.index === target && <span className="muted">No visible content</span>}
       </MessageFrame>)
     }
     for (const part of parts) {
-      const child = <MessagePart message={message} part={part} />
+      const child = <>
+        {cited && citedPart === part && <CitedPassage text={cited.excerpt} />}
+        <MessagePart message={message} part={part} />
+      </>
       const key = `${message.id}:${part.position}`
       const row = part === anchor ? (
-        <MessageFrame key={`part:${key}`} linked={message.index === target} message={message}>
+        <MessageFrame key={`part:${key}`} linked={cited ? citedPart === part : message.index === target} message={message} part={part.position}>
           {child}
         </MessageFrame>
       ) : (
-        <div key={`part:${key}`}>{child}</div>
+        <div key={`part:${key}`} className={citedPart === part ? "linked" : undefined}
+          data-part-message={message.index} data-part-index={part.position}>{child}</div>
       )
-      if (part.kind === "text" || part.kind === "error" || part.kind === "file") {
+      if (part.kind === "text" || part.kind === "event" || part.kind === "error" || part.kind === "file" || part.kind === "more_activity") {
         flush()
         blocks.push(row)
         continue
@@ -534,7 +598,7 @@ function AssistantTurn({ entries, target }: { entries: MessageView[]; target: nu
   }
   flush()
 
-  const agent = entries[0]?.outline?.agent
+  const agent = entries[0]?.agent ?? entries[0]?.outline?.agent
   return (
     <div className="message assistant-turn">
       <div className="message-label">
@@ -555,11 +619,13 @@ export const TranscriptMessages = memo(function TranscriptMessages({
   target,
   signal,
   reload,
+  onCitation,
 }: {
   transcript: Transcript
   target: number | null
   signal: AbortSignal
   reload: () => void
+  onCitation: (citation: { entry: string; revision: string }) => void
 }) {
   const { source_id, session_id, revision, messages } = transcript
   const details = useMemo(() => {
@@ -567,6 +633,9 @@ export const TranscriptMessages = memo(function TranscriptMessages({
     const requests = new Map<number, Promise<OriginalMessage>>()
     return {
       path,
+      source: source_id,
+      citation: (entry: string) => sessionHref(`${source_id}/${session_id}`, undefined, { entry, revision }),
+      followCitation: (entry: string) => onCitation({ entry, revision }),
       reload,
       load(index: number) {
         let request = requests.get(index)
@@ -580,28 +649,32 @@ export const TranscriptMessages = memo(function TranscriptMessages({
         return request
       },
     }
-  }, [source_id, session_id, revision, signal, reload])
+  }, [source_id, session_id, revision, signal, reload, onCitation])
   const views = useMemo(() => messages.map(message =>
-    messageView(message, "raw" in message ? originalMessage(message.raw) : message),
+    "timeline" in message ? timelineView(message) :
+      messageView(message, "raw" in message ? originalMessage(message.raw) : message),
   ), [messages])
   const rows: ReactNode[] = []
+  const passage = target === transcript.anchor_index ? transcript.anchor_passage : undefined
   let turn: MessageView[] = []
 
   function flush() {
     const last = turn.at(-1)
     if (!last) return
     // Earlier pages can extend a turn at the front without remounting it.
-    rows.push(<AssistantTurn key={last.id} entries={turn} target={target} />)
+    rows.push(<AssistantTurn key={last.id} entries={turn} target={target} passage={passage} />)
     turn = []
   }
 
   for (const message of views) {
     if (message.role === "assistant") {
-      if (turn.at(-1)?.outline?.agent !== message.outline?.agent) flush()
+      const previous = turn.at(-1)
+      if ((previous?.agent ?? previous?.outline?.agent) !== (message.agent ?? message.outline?.agent)) flush()
       turn.push(message)
     } else {
       flush()
-      rows.push(<Message key={message.id} message={message} linked={target === message.index} />)
+      rows.push(<Message key={message.id} message={message} linked={target === message.index}
+        excerpt={target === message.index ? passage?.excerpt : undefined} />)
     }
   }
   flush()

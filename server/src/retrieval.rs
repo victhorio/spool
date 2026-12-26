@@ -7,9 +7,9 @@ use axum::{
     routing::post,
 };
 use chrono::{DateTime, Utc};
-use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::{
     AssertSqlSafe, Connection, FromRow, PgPool, Postgres, QueryBuilder, pool::PoolConnection,
 };
@@ -21,12 +21,16 @@ use crate::{
     detail,
     error::ApiError,
     outline, page,
-    reference::{self, Named, Reference, valid_id},
-    request,
+    reference::{self, Focus, Named, Passage, PassageText, Reference, valid_id},
+    request::{self, Query},
+    timeline,
 };
 
 mod cursor;
+mod legacy;
+mod range;
 use cursor::{Cursor, FindKey, ReadPosition};
+use range::Range;
 
 const MAX_POSITION: i32 = 100_000;
 const MAX_BODY: usize = 16 * 1024;
@@ -39,6 +43,14 @@ pub(crate) fn search_routes() -> Router<PgPool> {
     Router::new()
         .route("/v1/agent/find", post(find))
         .route("/v1/agent/search", post(search))
+}
+
+pub(crate) fn discovery_routes() -> Router<PgPool> {
+    Router::new().route("/v1/agent/discover", post(discover))
+}
+
+pub(crate) fn reader_search_routes() -> Router<PgPool> {
+    Router::new().route("/api/session-evidence", axum::routing::get(reader_search))
 }
 
 async fn search_connection(
@@ -126,22 +138,8 @@ struct Search {
     #[serde(default)]
     include_tools: bool,
     limit: Option<u16>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Read {
-    session: String,
-    revision: Option<String>,
-    start: Option<i32>,
-    end: Option<i32>,
-    #[serde(default = "legacy_read")]
-    include_details: bool,
-}
-
-// Older clients ask for full text by omitting the field.
-fn legacy_read() -> bool {
-    true
+    #[serde(default)]
+    timeline: bool,
 }
 
 fn matches(sql: &mut QueryBuilder<Postgres>, column: &str, terms: &[String]) {
@@ -157,52 +155,20 @@ fn matches(sql: &mut QueryBuilder<Postgres>, column: &str, terms: &[String]) {
     sql.push(")");
 }
 
-fn metadata_matches(sql: &mut QueryBuilder<Postgres>, terms: &[String]) {
+fn metadata_matches(sql: &mut QueryBuilder<Postgres>, terms: &[String], discovery: bool) {
     sql.push("(");
-    matches(sql, "s.retrieval_title", terms);
+    matches(
+        sql,
+        if discovery {
+            "s.archive_title"
+        } else {
+            "s.retrieval_title"
+        },
+        terms,
+    );
     sql.push(" OR ");
     matches(sql, "s.session_id", terms);
     sql.push(")");
-}
-
-fn search_column(include_tools: bool) -> &'static str {
-    if include_tools {
-        "(m.conversation_text || E'\\n' || m.tool_text)"
-    } else {
-        "m.conversation_text"
-    }
-}
-
-fn passage(sql: &mut QueryBuilder<Postgres>, first_term: &str, include_tools: bool) {
-    // Both views cite a single span. Each projection joins its spans with one LF;
-    // only detailed cursors need the original byte position in the full rendering.
-    sql.push(
-        " CROSS JOIN LATERAL (WITH projections(priority, bytes, spans) AS MATERIALIZED (VALUES \
-         (0, convert_to(m.conversation_text, 'UTF8'), m.conversation_spans)",
-    );
-    if include_tools {
-        sql.push(", (1, convert_to(m.tool_text, 'UTF8'), m.tool_spans)");
-    }
-    sql.push(") SELECT ")
-        .push(if include_tools { "ranges.start" } else { "ranges.preceding_bytes" })
-        .push(" + octet_length(left(span.text, hit.start))::bigint AS hit_offset, \
-         substring(span.text FROM hit.start + 1 FOR 300) AS hit_excerpt \
-         FROM projections p CROSS JOIN LATERAL ( \
-         SELECT ordinal, start, length, \
-           coalesce(sum(length + 1) OVER (ORDER BY ordinal ROWS BETWEEN \
-             UNBOUNDED PRECEDING AND 1 PRECEDING), 0)::integer AS preceding_bytes \
-         FROM jsonb_array_elements(p.spans) WITH ORDINALITY items(value, ordinal) \
-         CROSS JOIN LATERAL (SELECT (value->>0)::integer AS start, \
-           (value->>1)::integer - (value->>0)::integer AS length) bounds \
-         ) ranges CROSS JOIN LATERAL (SELECT \
-           convert_from(substring(p.bytes FROM ranges.preceding_bytes + 1 FOR ranges.length), 'UTF8') AS text \
-         ) span CROSS JOIN LATERAL (SELECT strpos(lower(span.text), lower(")
-        .push_bind(first_term.to_owned())
-        .push(
-            ")) AS position) found CROSS JOIN LATERAL \
-            (SELECT greatest(found.position - 129, 0) AS start) hit WHERE found.position > 0 \
-            ORDER BY p.priority, ranges.ordinal LIMIT 1) evidence ",
-        );
 }
 
 #[derive(FromRow, Serialize)]
@@ -212,23 +178,13 @@ struct Coverage {
     unassigned_repository_sessions: i64,
 }
 
-async fn coverage(connection: &mut sqlx::PgConnection) -> Result<Coverage, ApiError> {
-    let query = sqlx::query_as(
-        "SELECT count(*) AS total_sessions, \
-         count(retrieval_title) AS indexed_sessions, \
-         count(*) FILTER (WHERE repository IS NULL) AS unassigned_repository_sessions \
-         FROM sessions WHERE deleted_at IS NULL",
-    )
-    .fetch_one(connection);
-    search_query("retrieval.coverage", query).await
-}
-
 #[derive(FromRow)]
 struct FindRow {
     source_id: Uuid,
     alias: Option<String>,
     session_id: String,
     parent_id: Option<String>,
+    fork_id: Option<String>,
     revision: i64,
     title: String,
     repository: Option<String>,
@@ -241,6 +197,10 @@ struct FindRow {
     hit_position: Option<i32>,
     hit_offset: Option<i64>,
     hit_excerpt: Option<String>,
+    hit_id: Option<String>,
+    hit_kind: Option<String>,
+    hit_part: Option<i32>,
+    hit_fingerprint: Option<[u8; 32]>,
 }
 
 /// The reader's public URL, which the plugin sends so results can link to it.
@@ -271,19 +231,58 @@ impl ReaderUrl {
             .as_deref()
             .map(|reader| reference::link(reader, reference, index))
     }
+
+    fn entry(&self, reference: &str, id: &str, revision: i64) -> Option<String> {
+        self.0
+            .as_deref()
+            .map(|reader| reference::entry_link(reader, reference, id, revision))
+    }
 }
 
 fn fits(value: &Value) -> bool {
     serde_json::to_vec(value).expect("serializable page").len() <= PAGE_BYTES
 }
 
+fn passage_hit(reader: &ReaderUrl, entry: &str, passage: Passage, excerpt: String) -> Value {
+    json!({
+        "index": passage.index, "entry": entry, "kind": passage.focus.kind, "part": passage.focus.part,
+        "offset": passage.offset, "excerpt": excerpt,
+        "url": reader.0.as_deref().map(|reader| passage.url(reader)),
+        "read_cursor": passage.encode(),
+    })
+}
+
 async fn find(State(pool): State<PgPool>, request: Request) -> Result<Json<Value>, ApiError> {
+    find_sessions(pool, request, false).await
+}
+
+async fn discover(State(pool): State<PgPool>, request: Request) -> Result<Json<Value>, ApiError> {
+    find_sessions(pool, request, true).await
+}
+
+async fn find_sessions(
+    pool: PgPool,
+    request: Request,
+    discovery: bool,
+) -> Result<Json<Value>, ApiError> {
     let reader = ReaderUrl::from_headers(request.headers())?;
     let (query, after) = match request::json(request, MAX_BODY).await? {
         Input::Initial(query) => (query, None),
-        Input::Continuation(value) => match page::decode(&value.cursor)? {
+        Input::Continuation(value) => match page::decode(if discovery {
+            value
+                .cursor
+                .strip_prefix("d.")
+                .ok_or_else(ApiError::malformed)?
+        } else {
+            &value.cursor
+        })? {
             Cursor::Find { query, after }
-                if valid_id(&after.session) && (0..=2).contains(&after.score) =>
+                if !discovery && valid_id(&after.session) && (0..=2).contains(&after.score) =>
+            {
+                (query, Some(after))
+            }
+            Cursor::Discover { query, after }
+                if discovery && valid_id(&after.session) && (0..=2).contains(&after.score) =>
             {
                 (query, Some(after))
             }
@@ -297,18 +296,35 @@ async fn find(State(pool): State<PgPool>, request: Request) -> Result<Json<Value
         .transpose()?
         .unwrap_or_default();
     let limit = usize::from(page::limit(query.limit, 10, 50)?);
-    if query
-        .repository
-        .as_ref()
-        .is_some_and(|value| value.is_empty() || value.len() > 1024 || value.contains('\0'))
+    if (discovery && query.include_tools)
+        || query
+            .repository
+            .as_ref()
+            .is_some_and(|value| value.is_empty() || value.len() > 1024 || value.contains('\0'))
     {
         return Err(ApiError::malformed());
     }
-    // Rank and page the sessions first, then look up details and evidence for
-    // only the page: a common term can match nearly every session.
-    let mut sql = QueryBuilder::new(concat!(
-        "WITH ranked AS (SELECT s.source_id, sources.alias, s.session_id, s.parent_id, s.revision, \
-         s.retrieval_title AS title, s.repository, s.captured_at, s.activity, ",
+    let content_search = discovery && !terms.is_empty();
+    let mut sql = QueryBuilder::new("");
+    if content_search {
+        timeline::candidates(&mut sql, &terms, None);
+        sql.push(", ");
+    } else {
+        sql.push("WITH ");
+    }
+    sql.push(if content_search {
+        "ranked AS MATERIALIZED ("
+    } else {
+        "ranked AS ("
+    });
+    sql.push("SELECT s.source_id,sources.alias,s.session_id,s.parent_id,s.fork_id,s.revision,s.repository,s.captured_at, ");
+    sql.push(if discovery {
+        "coalesce(s.archive_title,s.session_id) AS title, coalesce(s.archive_activity,"
+    } else {
+        "s.retrieval_title AS title, coalesce(s.activity,"
+    })
+    .push(concat!(
+        "(extract(epoch FROM s.received_at)*1000)::bigint) AS activity, ",
         delivery::status!(),
         " AS status, "
     ));
@@ -316,27 +332,52 @@ async fn find(State(pool): State<PgPool>, request: Request) -> Result<Json<Value
         sql.push("0");
     } else {
         sql.push("CASE WHEN ");
-        metadata_matches(&mut sql, &terms);
+        metadata_matches(&mut sql, &terms, discovery);
         sql.push(" THEN 2 ELSE 1 END");
     }
-    sql.push(
-        "::integer AS score FROM sessions s JOIN sources ON sources.id = s.source_id \
-        WHERE s.deleted_at IS NULL AND s.retrieval_title IS NOT NULL",
-    );
+    sql.push("::integer AS score");
+    if content_search {
+        sql.push(", candidate.message_ids");
+    }
+    sql.push(" FROM sessions s JOIN sources ON sources.id = s.source_id");
+    if content_search {
+        sql.push(" LEFT JOIN content_candidates candidate USING (source_id,session_id)");
+    }
+    sql.push(" WHERE s.deleted_at IS NULL");
+    if !discovery {
+        sql.push(" AND s.retrieval_title IS NOT NULL");
+    }
     if let Some(repository) = &query.repository {
         sql.push(" AND s.repository = ")
             .push_bind(repository.clone());
     }
     if !terms.is_empty() {
         sql.push(" AND (");
-        metadata_matches(&mut sql, &terms);
-        sql.push(" OR EXISTS (SELECT 1 FROM messages m WHERE m.source_id = s.source_id AND m.session_id = s.session_id AND ");
-        matches(&mut sql, search_column(query.include_tools), &terms);
-        sql.push("))");
+        metadata_matches(&mut sql, &terms, discovery);
+        if content_search {
+            sql.push(" OR candidate.session_id IS NOT NULL)");
+        } else {
+            sql.push(" OR EXISTS (SELECT 1 FROM messages m WHERE m.source_id = s.source_id AND m.session_id = s.session_id AND ");
+            matches(&mut sql, legacy::column(query.include_tools), &terms);
+            sql.push("))");
+        }
     }
-    sql.push("), page AS (SELECT * FROM ranked s");
+    if content_search {
+        // PostgreSQL 17 can preserve the materialized rank through the lateral
+        // check, so a page need only open enough candidates to fill its limit.
+        sql.push(" ORDER BY score DESC, activity DESC, s.source_id DESC, s.session_id DESC), \
+                  page AS (SELECT s.*, hit.position AS hit_position, hit.byte_offset AS hit_offset, \
+                     hit.excerpt AS hit_excerpt, hit.message_id AS hit_id, hit.kind AS hit_kind, hit.part AS hit_part, \
+                     hit.fingerprint AS hit_fingerprint \
+                  FROM ranked s LEFT JOIN LATERAL ");
+        timeline::latest_hit(&mut sql, &terms, "s");
+        sql.push(" hit ON true WHERE (s.score=2 OR hit.message_id IS NOT NULL)");
+    } else {
+        sql.push("), page AS (SELECT * FROM ranked s");
+    }
     if let Some(after) = after {
-        sql.push(" WHERE (s.score, s.activity, s.source_id, s.session_id) < (")
+        sql.push(if content_search { " AND " } else { " WHERE " })
+            .push("(s.score, s.activity, s.source_id, s.session_id) < (")
             .push_bind(after.score)
             .push(", ")
             .push_bind(after.activity)
@@ -350,19 +391,31 @@ async fn find(State(pool): State<PgPool>, request: Request) -> Result<Json<Value
         " ORDER BY s.score DESC, s.activity DESC, s.source_id DESC, s.session_id DESC";
     sql.push(ORDER).push(" LIMIT ").push_bind(limit as i64 + 1);
     sql.push(concat!(
-        ") SELECT s.*, (SELECT count(*) FROM messages m WHERE m.source_id = s.source_id \
+        ") SELECT s.source_id,s.alias,s.session_id,s.parent_id,s.fork_id,s.revision,s.repository, \
+         s.captured_at,s.title,s.activity,s.status,s.score, \
+         (SELECT count(*) FROM messages m WHERE m.source_id = s.source_id \
          AND m.session_id = s.session_id) AS message_count, ",
         reference::shared!("s"),
-        " AS shared, "
+        " AS shared"
     ));
     if terms.is_empty() {
-        sql.push("NULL::integer AS hit_position, NULL::bigint AS hit_offset, NULL::text AS hit_excerpt FROM page s");
+        sql.push(
+            ", NULL::integer AS hit_position, NULL::bigint AS hit_offset, NULL::text AS hit_excerpt, \
+             NULL::text AS hit_id, NULL::text AS hit_kind, NULL::integer AS hit_part, NULL::bytea AS hit_fingerprint FROM page s",
+        );
+    } else if content_search {
+        sql.push(
+            ", s.hit_position,s.hit_offset,s.hit_excerpt,s.hit_id,s.hit_kind,s.hit_part,s.hit_fingerprint FROM page s",
+        );
     } else {
-        sql.push("hit.position AS hit_position, hit.hit_offset, hit.hit_excerpt FROM page s LEFT JOIN LATERAL \
-            (SELECT m.position, evidence.hit_offset, evidence.hit_excerpt FROM messages m");
-        passage(&mut sql, &terms[0], query.include_tools);
+        sql.push(
+            ", hit.position AS hit_position, hit.hit_offset, hit.hit_excerpt, \
+             NULL::text AS hit_id, NULL::text AS hit_kind, NULL::integer AS hit_part, NULL::bytea AS hit_fingerprint FROM page s LEFT JOIN LATERAL \
+            (SELECT m.position, evidence.hit_offset, evidence.hit_excerpt FROM messages m",
+        );
+        legacy::passage(&mut sql, &terms[0], query.include_tools);
         sql.push(" WHERE m.source_id = s.source_id AND m.session_id = s.session_id AND ");
-        matches(&mut sql, search_column(query.include_tools), &terms);
+        matches(&mut sql, legacy::column(query.include_tools), &terms);
         sql.push(" ORDER BY m.position DESC LIMIT 1) hit ON true");
     }
     sql.push(ORDER);
@@ -372,7 +425,17 @@ async fn find(State(pool): State<PgPool>, request: Request) -> Result<Json<Value
         "retrieval.find"
     };
     let mut connection = search_connection(&pool, operation).await?;
-    let coverage = coverage(&mut connection).await?;
+    let coverage = if discovery {
+        search_query("timeline.coverage", sqlx::query_as(
+            "SELECT count(*) AS total_sessions, count(*) FILTER (WHERE archive_title IS NOT NULL AND NOT EXISTS ( \
+                SELECT 1 FROM timeline_entries t WHERE t.source_id=s.source_id AND t.session_id=s.session_id \
+                AND t.items IS NULL)) AS indexed_sessions, \
+                count(*) FILTER (WHERE repository IS NULL) AS unassigned_repository_sessions \
+             FROM sessions s WHERE deleted_at IS NULL",
+        ).fetch_one(&mut *connection)).await?
+    } else {
+        legacy::coverage(&mut connection).await?
+    };
     let rows = search_query(
         operation,
         sql.build_query_as::<FindRow>().fetch_all(&mut *connection),
@@ -390,10 +453,41 @@ async fn find(State(pool): State<PgPool>, request: Request) -> Result<Json<Value
             row.source_id,
             row.alias.as_deref(),
             &row.session_id,
-            row.shared,
+            discovery || row.shared,
         );
-        let matched = match (row.hit_position, row.hit_offset, row.hit_excerpt) {
-            (Some(position), Some(offset), Some(excerpt)) => json!({
+        let matched = match (
+            row.hit_position,
+            row.hit_offset,
+            row.hit_excerpt,
+            row.hit_id,
+            row.hit_kind,
+            row.hit_fingerprint,
+        ) {
+            (
+                Some(position),
+                Some(offset),
+                Some(excerpt),
+                Some(id),
+                Some(kind),
+                Some(fingerprint),
+            ) => passage_hit(
+                &reader,
+                &id,
+                Passage {
+                    source: row.source_id,
+                    session: row.session_id.clone(),
+                    revision: row.revision,
+                    index: position + 1,
+                    offset,
+                    focus: Focus {
+                        kind,
+                        part: row.hit_part,
+                    },
+                    fingerprint,
+                },
+                excerpt,
+            ),
+            (Some(position), Some(offset), Some(excerpt), _, _, _) => json!({
                 "index": position + 1, "url": reader.link(&session, Some(position + 1)), "excerpt": excerpt,
                 "read_cursor": ReadPosition {
                     source: row.source_id, session: row.session_id.clone(), revision: row.revision,
@@ -402,21 +496,40 @@ async fn find(State(pool): State<PgPool>, request: Request) -> Result<Json<Value
             }),
             _ => Value::Null,
         };
-        let cursor = page::encode(&Cursor::Find {
-            query: query.clone(),
-            after: FindKey {
-                score: row.score,
-                activity: row.activity,
-                source: row.source_id,
-                session: row.session_id,
-            },
-        });
-        response["sessions"].as_array_mut().unwrap().push(json!({
+        let after = FindKey {
+            score: row.score,
+            activity: row.activity,
+            source: row.source_id,
+            session: row.session_id,
+        };
+        let cursor = if discovery {
+            format!(
+                "d.{}",
+                page::encode(&Cursor::Discover {
+                    query: query.clone(),
+                    after,
+                })
+            )
+        } else {
+            page::encode(&Cursor::Find {
+                query: query.clone(),
+                after,
+            })
+        };
+        let mut found = json!({
             "session": session, "url": reader.link(&session, None), "title": row.title.chars().take(512).collect::<String>(),
             "repository": row.repository, "revision": row.revision.to_string(),
             "parent_session": reference::parent(row.source_id, row.alias.as_deref(), row.parent_id.as_deref()),
             "captured_at": row.captured_at, "message_count": row.message_count, "status": row.status, "match": matched,
-        }));
+        });
+        if discovery && let Some(fork) = row.fork_id.as_deref() {
+            found["fork_session"] = json!(reference::parent(
+                row.source_id,
+                row.alias.as_deref(),
+                Some(fork)
+            ));
+        }
+        response["sessions"].as_array_mut().unwrap().push(found);
         // Reserve the continuation before accepting an entry: it can be several KiB.
         response["next_cursor"] = json!(cursor);
         if !fits(&response) {
@@ -435,6 +548,7 @@ struct Session {
     source_id: Uuid,
     session_id: String,
     parent_id: Option<String>,
+    fork_id: Option<String>,
     alias: Option<String>,
     revision: i64,
     captured_at: DateTime<Utc>,
@@ -450,21 +564,28 @@ impl Named for Session {
 }
 
 impl Session {
-    fn reference(&self) -> String {
+    fn reference(&self, always_qualify: bool) -> String {
         reference::format(
             self.source_id,
             self.alias.as_deref(),
             &self.session_id,
-            self.shared,
+            self.shared || always_qualify,
         )
     }
 
-    fn parent(&self) -> Option<String> {
-        reference::parent(
-            self.source_id,
-            self.alias.as_deref(),
-            self.parent_id.as_deref(),
-        )
+    fn response(&self, reader: &ReaderUrl, reference: &str, typed: bool) -> Value {
+        let related = |id: &Option<String>| {
+            reference::parent(self.source_id, self.alias.as_deref(), id.as_deref())
+        };
+        let mut response = json!({
+            "session": reference, "url": reader.link(reference, None), "revision": self.revision.to_string(),
+            "captured_at": self.captured_at, "message_count": self.message_count, "parent_session": related(&self.parent_id),
+            "next_cursor": null,
+        });
+        if typed && let Some(fork) = related(&self.fork_id) {
+            response["fork_session"] = json!(fork);
+        }
+        response
     }
 }
 
@@ -475,6 +596,7 @@ async fn session(
     input: &str,
     source: Option<Uuid>,
     expected: Option<i64>,
+    require_legacy_index: bool,
 ) -> Result<Session, ApiError> {
     let reference = match source {
         Some(source) => Reference::exact(source, input)?,
@@ -483,7 +605,7 @@ async fn session(
     let session: Session = reference
         .resolve(
             concat!(
-                "SELECT s.source_id, s.session_id, s.parent_id, sources.alias, s.revision, s.captured_at, s.retrieval_title, \
+                "SELECT s.source_id, s.session_id, s.parent_id, s.fork_id, sources.alias, s.revision, s.captured_at, s.retrieval_title, \
                  (SELECT count(*) FROM messages m WHERE m.source_id = s.source_id AND m.session_id = s.session_id) AS message_count, ",
                 reference::shared!("s"),
                 " AS shared"
@@ -494,7 +616,7 @@ async fn session(
     if expected.is_some_and(|revision| revision != session.revision) {
         return Err(ApiError::session_changed(session.revision));
     }
-    if session.retrieval_title.is_none() {
+    if require_legacy_index && session.retrieval_title.is_none() {
         return Err(not_indexed());
     }
     Ok(session)
@@ -507,23 +629,70 @@ fn not_indexed() -> ApiError {
 #[derive(FromRow)]
 struct Match {
     position: i32,
+    entry: String,
     hit_offset: i64,
     hit_excerpt: String,
+    kind: Option<String>,
+    part: Option<i32>,
+    fingerprint: Option<[u8; 32]>,
 }
 
 async fn search(State(pool): State<PgPool>, request: Request) -> Result<Json<Value>, ApiError> {
     let reader = ReaderUrl::from_headers(request.headers())?;
-    let (query, source, expected, before) =
-        match request::json::<Input<Search>>(request, MAX_BODY).await? {
-            Input::Initial(query) => {
-                let revision = query
-                    .revision
-                    .as_deref()
-                    .map(request::revision)
-                    .transpose()?;
-                (query, None, revision, MAX_POSITION)
-            }
-            Input::Continuation(value) => match page::decode(&value.cursor)? {
+    search_messages(pool, reader, request::json(request, MAX_BODY).await?, false).await
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum EvidenceQuery {
+    Search {
+        session: String,
+        revision: String,
+        q: String,
+    },
+    Cursor(Continuation),
+}
+
+async fn reader_search(
+    State(pool): State<PgPool>,
+    Query(query): Query<EvidenceQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let input = match query {
+        EvidenceQuery::Search {
+            session,
+            revision,
+            q,
+        } => Input::Initial(Search {
+            session,
+            query: q,
+            revision: Some(revision),
+            include_tools: true,
+            limit: Some(20),
+            timeline: true,
+        }),
+        EvidenceQuery::Cursor(cursor) => Input::Continuation(cursor),
+    };
+    search_messages(pool, ReaderUrl(Some(String::new())), input, true).await
+}
+
+async fn search_messages(
+    pool: PgPool,
+    reader: ReaderUrl,
+    input: Input<Search>,
+    evidence_only: bool,
+) -> Result<Json<Value>, ApiError> {
+    let (query, source, expected, before) = match input {
+        Input::Initial(query) => {
+            let revision = query
+                .revision
+                .as_deref()
+                .map(request::revision)
+                .transpose()?;
+            (query, None, revision, MAX_POSITION)
+        }
+        Input::Continuation(value) => {
+            let scoped = value.cursor.strip_prefix("e.");
+            match page::decode(scoped.unwrap_or(&value.cursor))? {
                 Cursor::Search {
                     source,
                     session,
@@ -539,14 +708,19 @@ async fn search(State(pool): State<PgPool>, request: Request) -> Result<Json<Val
                         revision: None,
                         include_tools,
                         limit,
+                        timeline: scoped.is_some(),
                     },
                     Some(source),
                     Some(revision),
                     before,
                 ),
                 _ => return Err(ApiError::malformed()),
-            },
-        };
+            }
+        }
+    };
+    if evidence_only && (!query.include_tools || !query.timeline) {
+        return Err(ApiError::malformed());
+    }
     let terms = request::terms(&query.query)?;
     let limit = usize::from(page::limit(query.limit, 20, 100)?);
     let mut connection = search_connection(&pool, "retrieval.search").await?;
@@ -554,20 +728,50 @@ async fn search(State(pool): State<PgPool>, request: Request) -> Result<Json<Val
         .begin_with(CONSISTENT_READ)
         .await
         .map_err(ApiError::database("retrieval.search_begin"))?;
-    let state = session(&mut tx, &query.session, source, expected).await?;
-    let reference = state.reference();
-    let mut sql = QueryBuilder::new(
-        "SELECT m.position, evidence.hit_offset, evidence.hit_excerpt FROM messages m",
-    );
-    passage(&mut sql, &terms[0], query.include_tools);
-    sql.push(" WHERE m.source_id = ")
+    let state = session(&mut tx, &query.session, source, expected, !query.timeline).await?;
+    let reference = state.reference(query.timeline);
+    let coverage = if query.timeline {
+        let (pending, incomplete): (bool, bool) = sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE t.items IS NULL AND NOT coalesce(t.invalid_evidence OR t.unsupported,false)) > 0, \
+                    count(*) FILTER (WHERE t.invalid_evidence OR t.unsupported OR ($3 AND t.items IS NOT NULL AND t.tools IS NULL)) > 0 \
+             FROM messages m LEFT JOIN timeline_entries t USING (source_id,session_id,message_id) \
+             WHERE m.source_id=$1 AND m.session_id=$2",
+        )
+        .bind(state.source_id)
+        .bind(&state.session_id)
+        .bind(query.include_tools)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(ApiError::database("retrieval.pending"))?;
+        Some(json!({"pending": pending, "incomplete": incomplete}))
+    } else {
+        None
+    };
+    let mut sql = QueryBuilder::new(if query.timeline {
+        "SELECT m.position, m.message_id AS entry, item.byte_offset AS hit_offset, item.excerpt AS hit_excerpt, item.kind, item.part, \
+           item.fingerprint \
+         FROM messages m JOIN timeline_entries t USING (source_id,session_id,message_id)"
+    } else {
+        "SELECT m.position, m.message_id AS entry, evidence.hit_offset, evidence.hit_excerpt, \
+          NULL::text AS kind, NULL::integer AS part, NULL::bytea AS fingerprint FROM messages m"
+    });
+    if query.timeline {
+        timeline::hit(&mut sql, &terms, query.include_tools);
+        sql.push(" AND ");
+    } else {
+        legacy::passage(&mut sql, &terms[0], query.include_tools);
+        sql.push(" WHERE ");
+    }
+    sql.push("m.source_id = ")
         .push_bind(state.source_id)
         .push(" AND m.session_id = ")
         .push_bind(state.session_id.clone())
         .push(" AND m.position < ")
-        .push_bind(before)
-        .push(" AND ");
-    matches(&mut sql, search_column(query.include_tools), &terms);
+        .push_bind(before);
+    if !query.timeline {
+        sql.push(" AND ");
+        matches(&mut sql, legacy::column(query.include_tools), &terms);
+    }
     sql.push(" ORDER BY m.position DESC LIMIT ")
         .push_bind(limit as i64 + 1);
     let rows = search_query(
@@ -579,11 +783,11 @@ async fn search(State(pool): State<PgPool>, request: Request) -> Result<Json<Val
         .await
         .map_err(ApiError::database("retrieval.commit"))?;
     drop(connection);
-    let mut response = json!({
-        "session": reference, "url": reader.link(&reference, None), "revision": state.revision.to_string(),
-        "captured_at": state.captured_at, "message_count": state.message_count, "parent_session": state.parent(),
-        "matches": [], "next_cursor": null,
-    });
+    let mut response = state.response(&reader, &reference, query.timeline);
+    if let Some(coverage) = coverage {
+        response["coverage"] = coverage;
+    }
+    response["matches"] = json!([]);
     let mut last_cursor = None;
     for row in rows {
         if response["matches"].as_array().unwrap().len() == limit {
@@ -599,13 +803,45 @@ async fn search(State(pool): State<PgPool>, request: Request) -> Result<Json<Val
             limit: query.limit,
             before: row.position,
         });
-        response["matches"].as_array_mut().unwrap().push(json!({
-            "index": row.position + 1, "url": reader.link(&reference, Some(row.position + 1)), "excerpt": row.hit_excerpt,
-            "read_cursor": ReadPosition {
-                source: state.source_id, session: state.session_id.clone(), revision: state.revision,
-                start: row.position + 1, end: row.position + 1, offset: row.hit_offset,
-            }.encode(query.include_tools),
-        }));
+        let cursor = if query.timeline {
+            format!("e.{cursor}")
+        } else {
+            cursor
+        };
+        let position = ReadPosition {
+            source: state.source_id,
+            session: state.session_id.clone(),
+            revision: state.revision,
+            start: row.position + 1,
+            end: row.position + 1,
+            offset: row.hit_offset,
+        };
+        let matched = if let (Some(kind), Some(fingerprint)) = (row.kind, row.fingerprint) {
+            passage_hit(
+                &reader,
+                &row.entry,
+                Passage {
+                    source: position.source,
+                    session: position.session,
+                    revision: position.revision,
+                    index: position.start,
+                    offset: position.offset,
+                    focus: Focus {
+                        kind,
+                        part: row.part,
+                    },
+                    fingerprint,
+                },
+                row.hit_excerpt,
+            )
+        } else {
+            json!({
+                "index": row.position + 1, "excerpt": row.hit_excerpt,
+                "url": reader.link(&reference, Some(row.position + 1)),
+                "read_cursor": position.encode(query.include_tools),
+            })
+        };
+        response["matches"].as_array_mut().unwrap().push(matched);
         response["next_cursor"] = json!(cursor);
         if !fits(&response) {
             response["matches"].as_array_mut().unwrap().pop();
@@ -624,23 +860,34 @@ struct Chunk {
     message_id: String,
     role: Option<String>,
     total_bytes: Option<i64>,
+    fingerprint: Option<[u8; 32]>,
     chunk: Option<Vec<u8>>,
     detail: Option<Vec<u8>>,
+    payload_hash: Vec<u8>,
     #[sqlx(json(nullable))]
     outline: Option<outline::Outline>,
+    #[sqlx(json(nullable))]
+    timeline_activity: Option<Value>,
     has_tools: bool,
+    // Present only when the archive timeline is required but not ready.
+    pending: Option<bool>,
 }
 
-async fn unpack_chunk(bytes: Vec<u8>, offset: i64) -> Result<(Vec<u8>, i64), ApiError> {
+async fn unpack_chunk(
+    evidence: detail::Evidence,
+    offset: i64,
+    typed: bool,
+) -> Result<(Vec<u8>, i64, Option<[u8; 32]>), ApiError> {
     tokio::task::spawn_blocking(move || {
-        let decoded = detail::decode(&bytes).map_err(|_| detail::invalid())?;
-        let text = decoded.text();
+        let decoded = evidence.open()?;
+        let text = decoded.rendering().ok_or_else(detail::invalid)?;
         let rest = text
             .get(offset as usize..)
             .ok_or_else(ApiError::malformed)?;
         Ok((
             rest.as_bytes()[..rest.len().min(PAGE_BYTES)].to_vec(),
             text.len() as i64,
+            typed.then(|| Sha256::digest(text.as_bytes()).into()),
         ))
     })
     .await
@@ -649,150 +896,170 @@ async fn unpack_chunk(bytes: Vec<u8>, offset: i64) -> Result<(Vec<u8>, i64), Api
 
 async fn read(State(pool): State<PgPool>, request: Request) -> Result<Json<Value>, ApiError> {
     let reader = ReaderUrl::from_headers(request.headers())?;
-    let (input, source, expected, start, end, offset, include_details) =
-        match request::json::<Input<Read>>(request, MAX_BODY).await? {
-            Input::Initial(query) => {
-                let start = query.start.unwrap_or(1);
-                (
-                    query.session,
-                    None,
-                    query
-                        .revision
-                        .as_deref()
-                        .map(request::revision)
-                        .transpose()?,
-                    start,
-                    query.end.unwrap_or(start),
-                    0,
-                    query.include_details,
-                )
-            }
-            Input::Continuation(value) => {
-                let (position, include_details) = match page::decode(&value.cursor)? {
-                    Cursor::Read(position) => (position, true),
-                    Cursor::Conversation(position) => (position, false),
-                    _ => return Err(ApiError::malformed()),
-                };
-                if position.revision <= 0 {
-                    return Err(ApiError::malformed());
-                }
-                (
-                    position.session,
-                    Some(position.source),
-                    Some(position.revision),
-                    position.start,
-                    position.end,
-                    position.offset,
-                    include_details,
-                )
-            }
-        };
-    if start < 1 || end < start || end > MAX_POSITION || !(0..=64 * 1024 * 1024).contains(&offset) {
-        return Err(ApiError::malformed());
-    }
+    let mut range = Range::parse(request).await?;
+    let typed = range.view.typed();
+    let include_details = range.view.details();
     let mut tx = consistent_read(&pool).await?;
-    let state = session(&mut tx, &input, source, expected).await?;
-    let reference = state.reference();
-    let end = end.min(state.message_count as i32);
-    let mut response = json!({
-        "session": reference, "url": reader.link(&reference, None), "revision": state.revision.to_string(),
-        "captured_at": state.captured_at, "message_count": state.message_count, "parent_session": state.parent(),
-        "messages": [], "next_cursor": null,
-    });
-    let (text, activity, packed) = if include_details {
-        // Don't transfer up to 200 large frames for a single 24 KiB page.
-        // A large frame after the first row starts its own page.
-        (
-            "retrieval_text",
-            "NULL::jsonb AS outline, false AS has_tools",
-            "CASE WHEN position = $3 OR octet_length(detail) <= $6 THEN detail END",
-        )
+    let state = session(
+        &mut tx,
+        &range.session,
+        range.source,
+        range.revision,
+        !typed,
+    )
+    .await?;
+    if let Some(entry) = &range.entry {
+        range.start =
+            reference::entry_index(&mut *tx, state.source_id, &state.session_id, entry).await?;
+        range.end = range.start;
+    }
+    let start = range.start;
+    let end = range.end.min(state.message_count as i32);
+    let offset = range.offset;
+    let passage = range.view.passage();
+    let reference = state.reference(typed);
+    let mut response = state.response(&reader, &reference, typed);
+    response["messages"] = json!([]);
+    let rows = if let Some(passage) = passage {
+        let row = PassageText::read(&mut tx, passage, PAGE_BYTES as i32).await?;
+        passage.verify(row.fingerprint)?;
+        vec![Chunk {
+            position: start - 1,
+            message_id: row.entry,
+            role: row.role,
+            chunk: row.chunk,
+            total_bytes: row.total,
+            fingerprint: None,
+            detail: None,
+            payload_hash: Vec::new(),
+            outline: None,
+            timeline_activity: None,
+            has_tools: false,
+            pending: None,
+        }]
     } else {
-        (
-            "conversation_text",
-            // Old projections still tell us when a reply included tools.
-            "CASE WHEN position <> $3 OR $5 = 0 THEN outline END AS outline, \
-             octet_length(tool_text) > 0 AS has_tools",
-            "NULL::bytea",
-        )
+        sqlx::query_as::<_, Chunk>(AssertSqlSafe(range.view.sql()))
+            .bind(state.source_id)
+            .bind(&state.session_id)
+            .bind(start - 1)
+            .bind(end)
+            .bind(offset)
+            .bind(PAGE_BYTES as i32)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(ApiError::database("retrieval.read"))?
     };
-    let sql = format!(
-        "SELECT position, message_id, retrieval_role AS role, {activity}, {packed} AS detail, \
-         octet_length({text})::bigint AS total_bytes, \
-         substring(convert_to({text}, 'UTF8') FROM \
-           (CASE WHEN position = $3 THEN $5 ELSE 0 END)::integer + 1 FOR $6) AS chunk \
-         FROM messages WHERE source_id = $1 AND session_id = $2 \
-         AND position >= $3 AND position < $4 ORDER BY position LIMIT 200"
-    );
-    let mut stream = sqlx::query_as::<_, Chunk>(AssertSqlSafe(sql))
-        .bind(state.source_id)
-        .bind(state.session_id.clone())
-        .bind(start - 1)
-        .bind(end)
-        .bind(offset)
-        .bind(PAGE_BYTES as i32)
-        .fetch(&mut *tx);
+    tx.commit()
+        .await
+        .map_err(ApiError::database("retrieval.commit"))?;
+    if range.fingerprint.is_some() && rows.is_empty() {
+        return Err(ApiError::passage_changed());
+    }
     // A tiny frame can expand into a large attachment. Limit cumulative
     // decoded bytes independently of the response and transfer limits.
     let mut remaining = 1024 * 1024usize;
-    while let Some(row) = stream
-        .try_next()
-        .await
-        .map_err(ApiError::database("retrieval.read"))?
-    {
+    for row in rows {
+        if let Some(pending) = row.pending {
+            if row.position > start - 1 {
+                // The preceding message already set the continuation to this entry.
+                break;
+            }
+            return Err(if pending {
+                ApiError::timeline_pending()
+            } else {
+                detail::invalid()
+            });
+        }
+        let evidence = detail::Evidence {
+            payload: None,
+            retrieval_text: None,
+            detail: row.detail,
+            payload_hash: row.payload_hash,
+        };
         let role = row.role.ok_or_else(not_indexed)?;
         let offset = if row.position == start - 1 { offset } else { 0 };
-        let (bytes, total) = match (row.chunk, row.total_bytes, row.detail) {
-            (Some(bytes), Some(total), None) => (bytes, total),
-            (None, None, Some(frame)) => {
-                let size = detail::decoded_size(&frame).map_err(|_| detail::invalid())?;
-                if size > remaining && row.position > start - 1 {
-                    break;
+        let (bytes, total, fingerprint) =
+            match (row.chunk, row.total_bytes, evidence.detail.as_deref()) {
+                (Some(bytes), Some(total), None) => (bytes, total, row.fingerprint),
+                (None, None, Some(frame)) => {
+                    let size = detail::decoded_size(frame).map_err(|_| detail::invalid())?;
+                    if size > remaining && row.position > start - 1 {
+                        break;
+                    }
+                    remaining = remaining.saturating_sub(size);
+                    unpack_chunk(evidence, offset, typed).await?
                 }
-                remaining = remaining.saturating_sub(size);
-                unpack_chunk(frame, offset).await?
-            }
-            // The preceding entry already set the continuation to this position.
-            (None, None, None) if include_details && row.position > start - 1 => break,
-            _ => return Err(not_indexed()),
-        };
+                // The preceding entry already set the continuation to this position.
+                (None, None, None) if include_details && row.position > start - 1 => break,
+                _ => return Err(not_indexed()),
+            };
+        if passage.is_none()
+            && row.position == start - 1
+            && range.fingerprint.is_some()
+            && range.fingerprint != fingerprint
+        {
+            return Err(ApiError::passage_changed());
+        }
         if offset > total {
             return Err(ApiError::malformed());
         }
-        let text = match std::str::from_utf8(&bytes) {
-            Ok(text) => text,
-            Err(error) if error.error_len().is_none() => {
-                std::str::from_utf8(&bytes[..error.valid_up_to()]).unwrap()
-            }
-            Err(_) => return Err(ApiError::malformed()),
-        };
+        let text = reference::utf8_page(&bytes)?;
         let mut boundaries: Vec<_> = text.char_indices().map(|(index, _)| index).collect();
         boundaries.push(text.len());
         let mut low = 0;
         let mut high = boundaries.len() - 1;
         let mut entry = json!({
-            "index": row.position + 1, "url": reader.link(&reference, Some(row.position + 1)),
+            "index": row.position + 1, "url": if let Some(passage) = passage {
+                reader.0.as_deref().map(|reader| passage.url(reader))
+            } else if typed { reader.entry(&reference, &row.message_id, state.revision) }
+                else { reader.link(&reference, Some(row.position + 1)) },
             "id": row.message_id, "role": role,
             "text": "", "offset_bytes": offset, "total_bytes": total,
         });
-        if !include_details && offset == 0 {
-            let hints = outline::activity(row.outline, row.has_tools, total == 0);
-            if !hints.is_empty() {
-                entry["activity"] = Value::Array(hints);
+        if let Some(passage) = passage {
+            entry["kind"] = json!(passage.focus.kind);
+            entry["part"] = json!(passage.focus.part);
+        } else if !include_details && offset == 0 {
+            // Hints share the response budget with actual evidence. Bound
+            // their encoded size so a read always has room to advance.
+            let hints = match row.timeline_activity {
+                Some(Value::Array(hints)) => hints,
+                _ => outline::activity(row.outline, row.has_tools, total == 0),
+            };
+            let mut available = 4096usize;
+            let mut kept = Vec::new();
+            for hint in hints {
+                let size = serde_json::to_vec(&hint).expect("serializable hint").len() + 1;
+                if size <= available {
+                    available -= size;
+                    kept.push(hint);
+                }
+            }
+            if !kept.is_empty() {
+                entry["activity"] = Value::Array(kept);
             }
         }
         response["messages"].as_array_mut().unwrap().push(entry);
         let last = response["messages"].as_array().unwrap().len() - 1;
         let cursor = |start, offset| {
-            ReadPosition {
-                source: state.source_id,
-                session: state.session_id.clone(),
-                revision: state.revision,
-                start,
-                end,
-                offset,
+            if let Some(passage) = passage {
+                return Passage {
+                    offset,
+                    ..passage.clone()
+                }
+                .encode();
             }
-            .encode(include_details)
+            range.view.cursor(
+                ReadPosition {
+                    source: state.source_id,
+                    session: state.session_id.clone(),
+                    revision: state.revision,
+                    start,
+                    end,
+                    offset,
+                },
+                fingerprint,
+            )
         };
         let continuation = |length: usize| {
             let next_offset = offset + length as i64;
@@ -818,6 +1085,12 @@ async fn read(State(pool): State<PgPool>, request: Request) -> Result<Json<Value
         response["messages"][last]["text"] = json!(&text[..length]);
         response["next_cursor"] = json!(continuation(length));
         if (low == 0 && !text.is_empty()) || !fits(&response) {
+            if last == 0 {
+                return Err(ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "response_too_large",
+                ));
+            }
             response["messages"].as_array_mut().unwrap().pop();
             response["next_cursor"] = json!(cursor(row.position + 1, offset));
             break;
@@ -826,10 +1099,6 @@ async fn read(State(pool): State<PgPool>, request: Request) -> Result<Json<Value
             break;
         }
     }
-    drop(stream);
-    tx.commit()
-        .await
-        .map_err(ApiError::database("retrieval.commit"))?;
     if !fits(&response) {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,

@@ -1,59 +1,78 @@
 # Agent retrieval
 
-The plugin registers three read-only tools that search the central archive
-across machines: `spool_find_sessions`, `spool_search_messages` and
-`spool_read_messages`, served by `/v1/agent/*`. They don't call a model. The
+The plugin registers `spool_find_sessions`, `spool_search_messages`,
+`spool_read_messages`, and `spool_save_transcript`. They don't call a model. The
 bundled `searching-sessions` skill tells agents how to use them. Registering
 tools does not change agent permissions: an agent whose configuration doesn't
 allow them, such as Explore by default, still can't use them.
 
 ## Search
 
-Queries are up to 16 literal terms, matched case-insensitively as substrings;
-all terms must occur in one title, session ID or message. There is no query
-language: `%`, `_` and punctuation are literal. Search covers user and
-assistant text by default, and tool inputs and outputs with `include_tools`.
-Reasoning and inline binary data are never searched.
+Archive-wide discovery searches title, session ID, visible speech, and
+recognized delegation and compaction events at any age. Queries are up to 16
+case-insensitive literal terms. All terms must occur in one title, session ID,
+the visible spans of one message, or one event. `%`, `_` and punctuation are
+literal. A completed delegation call and a later report are separate facts;
+neither implies all child work has stopped.
 
-Terms may occur in different spans of one message. The excerpt stays within
-the first span containing the first term, checking conversation spans before
-any tool spans. Matching uses trigram indexes on the searchable projections.
-Search can return excerpts without opening the stored details.
+Use `spool_search_messages` after selecting a session. Add
+`include_tools: true` to include its tool inputs and outputs alongside speech
+and timeline events. Reasoning and
+inline binary data are never searched. Older clients can still use the legacy
+`/v1/agent/find` contract; new clients use `/v1/agent/discover`.
 
-The match's `read_cursor` starts at the excerpt. Ordinary search counts bytes
-in the conversation, including one newline between spans. With `include_tools`,
-the cursor points into the full rendering, even when the excerpt is prose.
+Terms may occur in different speech or tool spans of one message. The excerpt
+stays within the first span containing the first term, checking speech before
+tool evidence. Archive-wide search uses a trigram prefilter and then checks the
+actual spans. Both scopes derive matches from the archived original.
+
+An archive-wide or scoped timeline match points to the evidence entry at the
+returned revision. `part`, when present, is the zero-based part in the original
+record. The passage kind distinguishes tool output from a delegation event at
+the same part. Pass `read_cursor` or the result's URL to read the passage
+starting at the excerpt. Offsets are UTF-8 bytes within that passage.
+The reference also pins the exact passage text. Rebuilding an identical
+passage keeps its citation valid; changing that text returns `passage_changed`
+even when the archive revision is unchanged.
 
 ## Read
 
-The read tool and CLI return user and assistant prose by default. The first
-chunk of a message can include up to six distinct activity hints such as tool
-names, failures and attachment names. Failures take priority when the sample
-fills up. Tool input previews are omitted.
+The read tool and CLI return visible speech and typed activity from the
+archive timeline by default. Tool inputs and outputs aren't included until
+requested.
 Older projections can indicate tool use without naming the tool. Messages
 without prose keep their role, index, ID and link.
 
-Pass `include_details: true` to the tool or CLI to read the full text, including
-tool evidence and any captured reasoning. Inline binary data stays out of agent
+Pass `include_details: true` to the tool or CLI to read the stored rendering,
+including tool evidence and any rendered reasoning. For raw-only captures it
+shows the archive's speech, events, and available tool text. Inline binary data stays out of agent
 reads. Direct HTTP clients get full text when `include_details` is omitted;
 send `false` to read just the conversation. A cursor by itself continues the
-view that issued it, including older full-text cursors.
+view that issued it, including older full-text cursors. If part of a range is
+still being indexed, the read returns the available prefix. Continuing at the
+first pending entry returns `timeline_pending` until that entry is ready.
 
 Every tool result is at most 24 KiB, because it lands in the agent's context.
 A page may hold fewer results than its limit, and a large message continues
 across pages rather than being truncated. Cursors are stateless, versioned
 binary tokens (`server/src/page.rs`) that every Spool listing uses. Search and
 read cursors pin the session's revision: if it changes in between, continuing
-returns `session_changed` rather than mixing two versions. `offset_bytes` and
+returns `session_changed` rather than mixing two versions. Continuations
+inside derived text also return `passage_changed` if the text changed.
+`offset_bytes` and
 `total_bytes` refer to the selected text alone, independently of activity hints.
 
-Find reports archive-wide `coverage` counts, which are not match counts. A
-repository filter excludes sessions without a known repository, so it doesn't
-cover a project's history exhaustively.
+Find reports archive-wide `coverage` counts, which are not match counts.
+Timeline projection runs after capture. Scoped search returns available
+matches, with `coverage.pending` if entries are still queued and
+`coverage.incomplete` if entries or requested tool details could not be
+indexed. A pinned read can return `timeline_pending` while its passage is
+being rebuilt. A repository filter excludes sessions without a known repository.
 
-Find and message search share one dedicated read-only Postgres connection.
-They wait at most half a second for it and have a four-second server deadline
-including authentication. PostgreSQL bounds each search statement to three
+Discovery has its own read-only Postgres connection. Scoped search and legacy
+find share a separate connection. Search requests wait at most half a second
+for a connection. Machine search has a four-second server deadline including
+authentication. PostgreSQL bounds each search statement to three
 seconds, so a statement started late can finish cleaning up after the HTTP
 deadline. Transcript and artifact reads use the ordinary archive read pool.
 
@@ -61,16 +80,44 @@ deadline. Transcript and artifact reads use the ordinary archive read pool.
 
 Spool keeps OpenCode session IDs and Antigravity conversation UUIDs. When
 several live sources archive the same ID, qualify it with the source's
-alias or UUID, such as `work-m5/ses_…`. Results use the shortest unambiguous
-reference, and the reader's links use the same references. A bare ID that
+alias or UUID, such as `work-m5/ses_…`. Evidence results qualify the source.
+A bare ID that
 matches several sources returns `ambiguous_session` with qualified candidates,
 never an arbitrary copy. A qualified reference or cursor keeps naming its source
 even if another copy of the ID is archived later.
 
-Results link to the reader as `{url}/sessions/{reference}#{index}`, using the
-reader URL the plugin sends in the `Spool-Reader-URL` header. Tools also accept
-such a link as `session`. When known, `parent_session` is a source-qualified
-reference to the parent, which may not have been archived.
+Discovery links qualify the source and carry the same opaque passage token as
+`read_cursor`. Ordinary entry links name `entry` and `revision`. A stale
+citation fails instead of reopening the same ordinal in a different revision.
+Older `{url}/sessions/{reference}#{index}` links still
+refer to the latest position. Tools also accept a reader link as `session`.
+When known, `parent_session` is a source-qualified
+reference to the parent, which may not have been archived. Discovery can also
+report a separate `fork_session` for the source of copied history.
+
+## Save a transcript
+
+`spool_save_transcript` saves one selected session to a private file on the
+invoking machine and returns its path and revision. Supply `revision` to require
+the current archive to match a citation. The NDJSON file contains ordered exact
+original JSON records (including captured inline attachments), stored renderings
+and spans where available, and a manifest with a SHA-256 footer covering the
+preceding LF-delimited lines. The server checks original records against their
+capture digests. New projected records also have a digest over the rendering
+and its spans. Each exported record reports `rendering_verified`: `true` when
+that digest matches, `false` for historical renderings without one, and `null`
+when the record has no stored rendering. The save command verifies completeness,
+order, and the stream digest before publishing the file and reports how many
+renderings lack a capture digest. A revision change, a digest mismatch, or an
+interrupted download fails the save. Rebuilding the timeline does not change
+the exported bytes.
+
+The manifest identifies `spool.transcript.v2`. Small fields are inline. A
+large field is an object `{"chunks": N}` followed by `N` JSON strings or span
+arrays on separate lines. For the manifest, the only such field is `info`.
+For a message, consume chunks in `original`, `rendering`, `conversation_spans`,
+`tool_spans` order, joining strings or concatenating arrays. A line, including
+its LF, is at most 256 KiB; the digest includes the chunk lines.
 
 ## Repository identity
 

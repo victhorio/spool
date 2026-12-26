@@ -45,15 +45,20 @@ bun run spool read <<'JSON'
 JSON
 ```
 
-- `find` searches across the archive and returns session references, links,
-  status and matching excerpts. All fields are optional: `query`, `repository`,
-  `include_tools` and `limit` (default 10, maximum 50).
+- `find` discovers sessions by conversation, delegation, and compaction. It
+  returns source-qualified references and direct evidence links. All fields
+  are optional: `query`, `repository`, and `limit` (default 10, maximum 50).
+  Existing scripts that pass `"include_tools": true` to `find` use the legacy
+  archive-wide tool search during the transition.
 - `search` finds matches within one session. It requires `session` and `query`.
   Optional fields are `include_tools`, `revision` and `limit` (default 20,
   maximum 100).
-- `read` returns conversation text with short activity hints. Use
-  `"include_details": true` for full text including tool calls and output. It
-  requires `session` and accepts `revision`, `start` and `end`. The range is
+- `read` returns conversation text with short activity markers. Use
+  `"include_details": true` for the stored rendering or available details for
+  raw-only records, including tool calls and output. It
+  requires `session` and accepts `revision`, `start` and `end`. To read a
+  specific entry, pass `entry` with `revision` instead. Use a hit's URL or
+  `read_cursor` for the exact passage. The range is
   one-based and inclusive. With no range, it reads the linked message or
   message 1. Supply the string `revision` from a search result to read that
   version or receive `session_changed` if the archive has moved on.
@@ -62,10 +67,25 @@ JSON
 from the configured URL. For an `ambiguous_session` error, choose the right
 reference from `error.candidates`. To continue any retrieval page, call the
 same command with only `{"cursor":"…"}` using the returned `next_cursor`.
-To jump to a match inside a long message, pass its `read_cursor` as the sole
-`cursor` argument to `read`. Cursors select the view automatically: conversation
-for ordinary search and full text for search with `include_tools`.
+To jump to a match inside a long message, pass its URL as `session`, or its
+`read_cursor` as the sole `cursor` argument to `read`. Both select the same
+passage and starting offset.
 See [Agent retrieval](retrieval.md) for matching and pagination rules.
+
+## Save a transcript
+
+```sh
+bun run spool save <<'JSON'
+{"session":"work-laptop/ses_example","revision":"12","path":"./transcript.ndjson"}
+JSON
+```
+
+Omit `revision` to pin the latest accepted capture when the save starts.
+Omit `path` to save in a private temporary directory. The CLI verifies the
+full stream before publishing the file, refuses to overwrite an existing
+destination, and prints a receipt. `renderings_without_capture_digest` counts
+historical renderings that the archive cannot check against capture. The
+archive keeps current revisions only.
 
 ## Send one message
 

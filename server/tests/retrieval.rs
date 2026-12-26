@@ -3,6 +3,7 @@ use std::{collections::BTreeMap, time::Duration};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use spool_server::{admin, connect, connect_read, migrate, router};
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
@@ -186,8 +187,17 @@ async fn private_repository_search_and_bounded_evidence() {
         let b = admin::add_source(&pool, "synthetic desktop").await.unwrap();
         let read = connect_read(database_url.as_str()).await.unwrap();
         let search = spool_server::connect_search(database_url.as_str()).unwrap();
-        let (url, task) =
-            serve(router(pool.clone(), read.clone(), search.clone(), None).unwrap()).await;
+        let (url, task) = serve(
+            router(
+                pool.clone(),
+                read.clone(),
+                search.clone(),
+                search.clone(),
+                None,
+            )
+            .unwrap(),
+        )
+        .await;
         let harness = Harness {
             pool: pool.clone(),
             client: Client::builder()
@@ -705,11 +715,22 @@ async fn bounded_detail_work(h: &Harness, a: &admin::Credential) {
         .map(|i| projection(&i.to_string(), "ok", "ok", ""))
         .collect();
     h.upload(&a.token, id, None, id, messages).await;
-    let payload = json!({"data":"x".repeat(400_000)}).to_string();
+    let (frames, hashes): (Vec<_>, Vec<_>) = (0..6)
+        .map(|position| {
+            let payload = json!({"id":position.to_string(),"data":"x".repeat(400_000)}).to_string();
+            (
+                detail::frame(&payload, "ok"),
+                Sha256::digest(payload.as_bytes()).to_vec(),
+            )
+        })
+        .unzip();
     sqlx::query(
-        "UPDATE messages SET detail=$1, payload=NULL, retrieval_text=NULL WHERE session_id=$2",
+        "UPDATE messages SET detail=b.frame, payload_hash=b.hash, payload=NULL, retrieval_text=NULL \
+         FROM unnest($1::bytea[], $2::bytea[]) WITH ORDINALITY b(frame,hash,n) \
+         WHERE session_id=$3 AND position=b.n - 1",
     )
-    .bind(detail::frame(&payload, "ok"))
+    .bind(frames)
+    .bind(hashes)
     .bind(id)
     .execute(&h.pool)
     .await

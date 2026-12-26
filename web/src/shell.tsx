@@ -61,7 +61,7 @@ const narrow = "(max-width: 720px)"
 
 /** Whether a click on a link is a plain one, which the page handles itself. */
 export function plainClick(event: MouseEvent): boolean {
-  return !(event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0)
+  return !(event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0)
 }
 
 /**

@@ -34,13 +34,16 @@ pub(super) async fn contract(client: &Client, url: &str, pool: &PgPool) {
              (source_id, session_id, position, message_id, payload, payload_hash,
               retrieval_role, conversation_text, retrieval_text, tool_text,
               conversation_spans, tool_spans)
-         VALUES
-             ($1, 'discussion', 0, 'old', '{\"id\":\"old\",\"text\":\"unprojected\"}',
-               decode(repeat('ab',32),'hex'), null, null, null, null, null, null),
-             ($1, 'discussion', 1, 'before-outline', '{\"id\":\"before-outline\",\"secret\":\"old detail\"}',
-               decode(repeat('ab',32),'hex'), 'user', 'Saved prompt', 'Saved prompt', '', '[[0,12]]', '[]'),
-             ($2, 'discussion', 2, 'other-reply', '{\"id\":\"other-reply\",\"secret\":\"other source\"}',
-               decode(repeat('ab',32),'hex'), 'assistant', 'Other reply', 'Other reply', '', '[[0,11]]', '[]')",
+         SELECT source, 'discussion', position, id, body::json, sha256(convert_to(body,'UTF8')),
+                role, speech, speech, tools, speech_spans::jsonb, tool_spans::jsonb
+         FROM (VALUES
+             ($1::uuid, 0, 'old', '{\"id\":\"old\",\"text\":\"unprojected\"}',
+               null, null, null, null, null),
+             ($1::uuid, 1, 'before-outline', '{\"id\":\"before-outline\",\"secret\":\"old detail\"}',
+               'user', 'Saved prompt', '', '[[0,12]]', '[]'),
+             ($2::uuid, 2, 'other-reply', '{\"id\":\"other-reply\",\"secret\":\"other source\"}',
+               'assistant', 'Other reply', '', '[[0,11]]', '[]')
+         ) v(source, position, id, body, role, speech, tools, speech_spans, tool_spans)",
     )
     .bind(A)
     .bind(B)
@@ -240,17 +243,16 @@ pub(super) async fn message_budgets(client: &Client, url: &str, pool: &PgPool) {
                 (source_id, session_id, position, message_id, payload, payload_hash, \
                  retrieval_role, conversation_text, retrieval_text, tool_text, \
                  conversation_spans, tool_spans) \
-             SELECT $1, $2, position, id, \
-                CASE WHEN $3 THEN json_build_object('id', id) \
-                ELSE json_build_object('id', id, 'text', text) END, \
-                decode(repeat('ab', 32), 'hex'), \
+              SELECT $1, $2, position, id, body, sha256(convert_to(body::text,'UTF8')), \
                 CASE WHEN $3 THEN 'assistant' END, CASE WHEN $3 THEN text END, \
                 CASE WHEN $3 THEN text END, CASE WHEN $3 THEN '' END, \
                 CASE WHEN $3 THEN jsonb_build_array(jsonb_build_array(0, octet_length(text))) END, \
                 CASE WHEN $3 THEN '[]'::jsonb END \
              FROM (SELECT n AS position, 'm' || n AS id, \
                     repeat('x', CASE WHEN n = 2 THEN $4 ELSE 10 END) AS text \
-                   FROM generate_series(0, 4) n) fixture",
+                   FROM generate_series(0, 4) n) fixture \
+              CROSS JOIN LATERAL (SELECT CASE WHEN $3 THEN json_build_object('id', id) \
+                 ELSE json_build_object('id', id, 'text', text) END AS body) data",
         )
         .bind(A)
         .bind(session)
@@ -261,24 +263,28 @@ pub(super) async fn message_budgets(client: &Client, url: &str, pool: &PgPool) {
         .unwrap();
     }
     insert_session(pool, A, "budget-packed", r#"{"id":"budget-packed"}"#).await;
-    let frames: Vec<_> = (0..5)
+    let (frames, hashes): (Vec<_>, Vec<_>) = (0..5)
         .map(|position| {
             let size = if position == 2 { LARGE as usize } else { 10 };
-            let payload = json!({"id":format!("m{position}"),"text":"x".repeat(size)});
-            fixture::frame(&payload.to_string(), "")
+            let payload = json!({"id":format!("m{position}"),"text":"x".repeat(size)}).to_string();
+            (
+                fixture::frame(&payload, ""),
+                Sha256::digest(payload.as_bytes()).to_vec(),
+            )
         })
-        .collect();
+        .unzip();
     assert!(frames[2].len() < 8 * 1024);
     sqlx::query(
         "INSERT INTO messages \
             (source_id, session_id, position, message_id, detail, payload_hash, \
              retrieval_role, conversation_text, tool_text, conversation_spans, tool_spans) \
-         SELECT $1, 'budget-packed', n - 1, 'm' || (n - 1), frame, \
-           decode(repeat('ab', 32), 'hex'), 'assistant', '', '', '[]', '[]' \
-         FROM unnest($2::bytea[]) WITH ORDINALITY AS t(frame, n)",
+          SELECT $1, 'budget-packed', n - 1, 'm' || (n - 1), frame, \
+            hash, 'assistant', '', '', '[]', '[]' \
+          FROM unnest($2::bytea[], $3::bytea[]) WITH ORDINALITY AS t(frame, hash, n)",
     )
     .bind(A)
     .bind(frames)
+    .bind(hashes)
     .execute(pool)
     .await
     .unwrap();

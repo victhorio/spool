@@ -13,8 +13,10 @@ export function validSession(value: unknown, qualifiedOnly = false): value is st
     !!id && Buffer.byteLength(id) <= 512
 }
 
-/** The session reference and message index in a reader link, if `value` is one. */
-export function readerLink(archive: Archive, value: unknown): { session: string; index?: number } | undefined {
+export type ReaderLink = { session: string; index?: number; revision?: string; entry?: string; passage?: string; unverifiedPassage: boolean }
+
+/** The session reference and evidence coordinates in a reader link. */
+export function readerLink(archive: Archive, value: unknown): ReaderLink | undefined {
   const prefix = `${archive.url}/sessions/`
   if (typeof value !== "string" || !value.startsWith(prefix)) return
   try {
@@ -22,7 +24,16 @@ export function readerLink(archive: Archive, value: unknown): { session: string;
     const base = new URL(prefix).pathname
     if (!url.pathname.startsWith(base)) return
     const index = /^#([1-9][0-9]*)$/.exec(url.hash)?.[1]
-    return { session: url.pathname.slice(base.length).split("/").map(decodeURIComponent).join("/"), ...(index ? { index: Number(index) } : {}) }
+    const revision = url.searchParams.get("revision")
+    const entry = url.searchParams.get("entry")
+    return {
+      session: url.pathname.slice(base.length).split("/").map(decodeURIComponent).join("/"),
+      ...(index ? { index: Number(index) } : {}),
+      ...(revision ? { revision } : {}),
+      ...(entry ? { entry } : {}),
+      passage: url.searchParams.get("passage") ?? undefined,
+      unverifiedPassage: ["kind", "part", "offset"].some(key => url.searchParams.has(key)),
+    }
   } catch { return }
 }
 

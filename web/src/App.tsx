@@ -3,6 +3,7 @@ import {
   linkedSession,
   sessionHref,
   sessionKey,
+  type Citation,
   type Session,
   type SessionPage,
   type Transcript,
@@ -15,6 +16,7 @@ export function App() {
   const [query, setQuery] = useState("")
   const [source, setSource] = useState("")
   const [selection, setSelection] = useState(linkedSession)
+  const [citationQuery, setCitationQuery] = useState(() => window.location.search)
   // The source and session the selected reference resolved to, once loaded.
   const [opened, setOpened] = useState<{ reference: string; key: string }>()
   const sidebar = useSidebar()
@@ -29,23 +31,29 @@ export function App() {
   const sources = list.first?.sources ?? []
 
   useEffect(() => {
-    const onPopState = () => setSelection(linkedSession())
+    const onPopState = () => {
+      const reference = linkedSession()
+      setSelection(reference === opened?.key ? opened.reference : reference)
+      setCitationQuery(window.location.search)
+    }
     window.addEventListener("popstate", onPopState)
     return () => window.removeEventListener("popstate", onPopState)
-  }, [])
+  }, [opened])
 
   const selected =
     opened?.reference === selection
       ? list.items.find((session) => sessionKey(session) === opened.key)
       : list.items.find((session) => session.session === selection)
 
-  const navigate = useCallback((reference: string | null) => {
-    window.history.pushState(null, "", reference ? sessionHref(reference) : "/")
-    setSelection(reference)
-  }, [])
+  const navigate = useCallback((reference: string | null, citation?: Citation) => {
+    window.history.pushState(null, "", reference ? sessionHref(reference, undefined, citation) : "/")
+    setSelection(reference === opened?.key ? opened.reference : reference)
+    setCitationQuery(window.location.search)
+  }, [opened])
 
   const open = useCallback((reference: string, transcript: Transcript) => {
-    setOpened({ reference, key: sessionKey(transcript) })
+    const key = sessionKey(transcript)
+    setOpened(current => current?.reference === reference && current.key === key ? current : { reference, key })
   }, [])
 
   return (
@@ -75,27 +83,35 @@ export function App() {
       }
       list={{
         ...list,
-        children: list.items.map((session) => (
-          <a
-            className={`session-row ${session === selected ? "selected" : ""}`}
-            key={sessionKey(session)}
-            href={sessionHref(session.session)}
-            aria-current={session === selected ? "page" : undefined}
-            onClick={(event) => {
-              if (!plainClick(event)) return
-              event.preventDefault()
-              navigate(session.session)
-              sidebar.chose()
-            }}
-            title={`${title(session)}\n${session.source_label}`}
-          >
-            <ArchiveIcon section="sessions" />
-            <span className="session-title">{title(session)}</span>
-            {session.status === "running" && (
-              <span className="running-dot" role="img" aria-label="Running" />
-            )}
-          </a>
-        )),
+        children: list.items.map((session) => {
+          const reference = session.hit ? sessionKey(session) : session.session
+          const citation = session.hit && { ...session.hit, revision: session.revision }
+          return (
+            <a
+              className={`session-row ${session === selected ? "selected" : ""}`}
+              key={sessionKey(session)}
+              href={sessionHref(reference, undefined, citation)}
+              aria-label={title(session)}
+              aria-current={session === selected ? "page" : undefined}
+              onClick={(event) => {
+                if (!plainClick(event)) return
+                event.preventDefault()
+                navigate(reference, citation)
+                sidebar.chose()
+              }}
+              title={`${title(session)}\n${session.hit?.excerpt ?? session.source_label}`}
+            >
+              <ArchiveIcon section="sessions" />
+              <span className="session-row-text">
+                <span className="session-title">{title(session)}</span>
+                {session.hit && <span className="session-excerpt">{session.hit.excerpt}</span>}
+              </span>
+              {session.status === "running" && (
+                <span className="running-dot" role="img" aria-label="Running" />
+              )}
+            </a>
+          )
+        }),
       }}
       empty={
         <>
@@ -128,7 +144,7 @@ export function App() {
       title={selected ? title(selected) : selection ? "Session" : undefined}
     >
       {selection ? (
-        <Conversation key={selection} reference={selection} onOpen={open} onNavigate={navigate} />
+        <Conversation key={selection} reference={selection} citationQuery={citationQuery} onOpen={open} onNavigate={navigate} />
       ) : (
         <div className="empty-state">
           <SpoolMark large />

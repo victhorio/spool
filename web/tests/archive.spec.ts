@@ -1,5 +1,8 @@
 import { expect, test } from "@playwright/test"
+import { createHash } from "node:crypto"
+import { readFile } from "node:fs/promises"
 import path from "node:path"
+import { decodeExport, largeTranscript } from "../../dev/transcript-fixture"
 import { projectMessage } from "../../plugin/src/projection"
 import type { Transcript } from "../src/api"
 import { envelope, fixtures, primaryMessages } from "./fixtures"
@@ -59,10 +62,14 @@ test("links name sessions by ID, open a linked message and resolve shared IDs", 
   await expect(page.locator("[data-message-id]")).toHaveCount(200)
   await page.screenshot({ path: path.join(artifacts, "spool-linked-message.png") })
   await page.locator('[id="48"]').hover()
-  await page.getByRole("link", { name: "Link to message 48" }).click()
-  await expect(page).toHaveURL(`${selection("laptop", "ses_paged")}#48`)
+  const citation = page.getByRole("link", { name: "Link to message 48" })
+  await expect(citation).toHaveAttribute("href", /\/ses_paged\?entry=.+&revision=1$/)
+  await citation.click()
+  await expect(page).toHaveURL(/\/ses_paged\?entry=.+&revision=1$/)
   await expect(page.locator('[id="48"]')).toContainClass("linked")
-  await expect(linked).not.toContainClass("linked")
+  await expect(linked).toHaveCount(1)
+  await page.getByRole("button", { name: "Show later messages" }).click()
+  await expect(page.locator('[id="100"]')).toHaveCount(1)
 
   // An ID that several sources archived asks which one.
   await page.goto("/sessions/ses_reader")
@@ -71,13 +78,90 @@ test("links name sessions by ID, open a linked message and resolve shared IDs", 
   await expect(
     page.getByText("This conversation belongs to the laptop source.", { exact: true }),
   ).toBeVisible()
-  await page.locator(".assistant-turn summary:visible").filter({ hasText: "Message details" }).click()
-  await expect(page.getByText('"id": "other-answer"', { exact: false })).toBeVisible()
-  await page.locator("summary").filter({ hasText: "2 details" }).click()
+  const message = page.locator('[data-message-id="other-answer"]')
+  const original = await message.getByRole("link", { name: /Open original message/ }).getAttribute("href")
+  expect(await (await page.request.get(original!)).json()).toMatchObject({ id: "other-answer" })
+  await page.locator("summary").filter({ hasText: "2 tool calls" }).click()
   const second = page.locator('[data-message-id="other-second"]')
-  await second.locator("summary").click()
   await second.locator("summary").filter({ hasText: "shell" }).click()
   await expect(second.getByText("second result")).toBeVisible()
+})
+
+test("discover mid-turn speech, find scoped tool evidence and download its pinned transcript", async ({ page }) => {
+  const online = await page.request.post("/v1/poll", {
+    headers: { authorization: `Bearer ${sources.studio!.token}` },
+    data: { running: ["ses_reader"], delivered: [] },
+  })
+  expect(online.ok()).toBe(true)
+  await page.goto("/")
+  const global = page.getByRole("textbox", { name: "Find a session" })
+  await global.fill("Working tree clean")
+  await expect(page.getByText("No matching sessions.")).toBeVisible()
+  await global.fill("İstanbul")
+  await expect(page.getByRole("link", { name: /A quieter session browser/ })).toBeVisible()
+  await global.fill("Café 東京")
+  const hit = page.getByRole("link", { name: /A quieter session browser/ })
+  await expect(hit).toHaveAttribute("href", /\/ses_reader\?revision=1&passage=p\./)
+  await hit.click()
+  const cited = page.getByLabel("Cited passage")
+  await expect(cited).toContainText("Café 東京")
+  await expect(page.locator(".linked").filter({ has: cited })).toBeVisible()
+  await expect(page.locator('[data-message-id="message-response"]')).not.toHaveClass(/linked/)
+  const draft = page.getByRole("textbox", { name: "Message" })
+  await draft.fill("Keep this draft while investigating.")
+  await page.getByText("Search this transcript", { exact: true }).click()
+  await page.getByRole("searchbox", { name: "Search text and tool evidence" }).fill("Working tree clean")
+  await page.getByRole("button", { name: "Find", exact: true }).click()
+  const evidence = page.getByRole("link", { name: /#3 · .*Working tree clean/s })
+  await expect(evidence).toHaveAttribute("href", /\/ses_reader\?revision=1&passage=p\./)
+  await evidence.click()
+  const linked = page.locator('[data-message-id="message-preflight-1"]')
+  await expect(linked).toHaveClass(/linked/)
+  const tool = linked.locator("details.tool")
+  await expect(tool).toHaveAttribute("open", "")
+  await expect(tool.locator("summary")).toContainText("git diff --stat")
+  await expect(tool).toContainText("Working tree clean.")
+  await expect(draft).toHaveValue("Keep this draft while investigating.")
+  await expect(global).toHaveValue("Café 東京")
+  await expect(evidence).toBeVisible()
+  await expect(page.locator('[data-message-id="message-response"]')).toHaveCount(1)
+  const downloading = page.waitForEvent("download")
+  await page.getByRole("button", { name: "Download transcript" }).click()
+  const download = await downloading
+  const bytes = await readFile((await download.path())!)
+  const footerStart = bytes.lastIndexOf(10, bytes.length - 2) + 1
+  const footer = JSON.parse(bytes.subarray(footerStart).toString())
+  expect(footer).toEqual({
+    end: primaryMessages.length,
+    sha256: createHash("sha256").update(bytes.subarray(0, footerStart)).digest("hex"),
+  })
+  const [header, ...rows] = decodeExport(bytes.subarray(0, footerStart).toString())
+  expect(header).toMatchObject({ session: `${sources.studio!.source_id}/ses_reader`, revision: "1" })
+  expect(rows.map(row => row.original)).toEqual(primaryMessages.map(message => JSON.stringify(message)))
+  await page.route("**/api/transcript-export?**", route => route.fulfill({
+    status: 200, contentType: "application/x-ndjson",
+    body: bytes.subarray(0, footerStart).toString(),
+  }))
+  await page.getByRole("button", { name: "Download transcript" }).click()
+  await expect(page.getByRole("alert")).toContainText("Couldn’t verify the transcript")
+  await page.goto(`${selection("studio", "ses_reader")}?entry=message-response&revision=99`)
+  await expect(page.getByRole("alert")).toContainText("This session changed")
+  await expect(page.locator("[data-message-id]")).toHaveCount(0)
+  await page.getByRole("button", { name: "Reload session" }).click()
+  await expect(page.getByRole("heading", { name: "A quieter session browser" })).toBeVisible()
+})
+
+test("a partless shell hit opens its archived output", async ({ page }) => {
+  await page.goto(selection("laptop", "ses_errors"))
+  await page.getByText("Search this transcript", { exact: true }).click()
+  await page.getByRole("searchbox", { name: "Search text and tool evidence" }).fill("truncated")
+  await page.getByRole("button", { name: "Find", exact: true }).click()
+  const hit = page.getByRole("link", { name: /#3 · .*truncated/s })
+  await expect(hit).toHaveAttribute("href", /\/ses_errors\?revision=1&passage=p\./)
+  await hit.click()
+  const evidence = page.locator('[data-message-id="shell"] details')
+  await expect(evidence).toHaveAttribute("open", "")
+  await expect(evidence).toContainText("hello")
 })
 
 test("read replies and expand grouped activity, tool results and compaction", async ({
@@ -90,7 +174,7 @@ test("read replies and expand grouped activity, tool results and compaction", as
     if (url.pathname === "/api/message-detail") details.push(url)
   })
   const opened = page.waitForResponse((response) =>
-    response.url().includes("/api/sessions/") && response.url().endsWith("?view=conversation"),
+    response.url().includes("/api/sessions/") && response.url().endsWith("?view=timeline"),
   )
   await page.goto(selection("studio", "ses_reader"))
   await expect(page.getByRole("heading", { name: "Keep the conversation in focus" })).toBeVisible()
@@ -115,13 +199,14 @@ test("read replies and expand grouped activity, tool results and compaction", as
   await page.screenshot({ path: path.join(artifacts, "spool-conversation.png") })
   await summary.focus()
   await page.keyboard.press("Enter")
-  await expect(activity.getByText("git status --short", { exact: true })).toBeVisible()
+  await expect(activity.locator(".tool-preview").getByText("git status --short", { exact: true })).toBeVisible()
+  await expect(activity.locator("details.tool[open]")).toHaveCount(0)
   await expect(activity.locator(".disclosure-body summary")).toHaveText([
-    /git status --short/,
-    /git diff --stat/,
+    /shell/,
+    /shell/,
     /Thinking/,
-    /http\.rs/,
-    /cargo test --workspace/,
+    /read/,
+    /bash/,
   ])
   expect(details).toHaveLength(0)
   const thinking = page.locator("summary").filter({ hasText: /^›Thinking$/ })
@@ -139,7 +224,7 @@ test("read replies and expand grouped activity, tool results and compaction", as
     page.getByText("test result: ok. 12 passed; 0 failed", { exact: true }),
   ).toBeVisible()
   expect(details).toHaveLength(1)
-  await page.locator("summary").filter({ hasText: "Context compacted" }).click()
+  await page.locator("summary").filter({ hasText: "Compaction completed" }).click()
   await expect(page.getByRole("heading", { name: "Where we left off" })).toBeVisible()
   await page.setViewportSize({ width: 1440, height: 1600 })
   await page.locator(".conversation-scroll").evaluate((element) => {
@@ -316,7 +401,7 @@ test("errors, shell output and unfamiliar message types remain inspectable", asy
   await expect(page.getByText("hello", { exact: true })).toBeVisible()
   await expect(page.getByText("Exit code: 7")).toBeVisible()
   await expect(page.getByText("Output was truncated.")).toBeVisible()
-  await page.locator("summary").filter({ hasText: "Session event" }).click()
+  await page.locator('[data-message-id="future"] summary').filter({ hasText: "Session event" }).click()
   await expect(
     page.getByText("Future message fields remain readable.", { exact: false }),
   ).toBeVisible()
@@ -525,6 +610,11 @@ for (const format of ["raw", "before-outline", "current"]) {
       },
     })
     expect(result.status()).toBe(201)
+    await expect.poll(async () => {
+      const response = await request.get(`/api/sessions/${id}?view=timeline`)
+      const data: Transcript = await response.json()
+      return data.messages.filter(message => "timeline" in message).length
+    }).toBe(messages.length)
     const requests: string[] = []
     page.on("request", request => {
       const url = new URL(request.url())
@@ -536,11 +626,6 @@ for (const format of ["raw", "before-outline", "current"]) {
     await expect(page.locator('[id="2"] pre')).toHaveText("未完")
     expect(requests).toEqual([])
     const open = async (label: string) => page.locator("summary").filter({ hasText: label }).click()
-    if (format === "before-outline") {
-      for (const summary of await page.locator("summary").filter({ hasText: "Message details" }).all()) {
-        await summary.click()
-      }
-    }
     await open("second.png")
     await expect(page.getByText(/evidence-second\.png/)).toBeVisible()
     await expect(page.getByText(/evidence-first\.png/)).toHaveCount(0)
@@ -556,9 +641,9 @@ for (const format of ["raw", "before-outline", "current"]) {
     await expect(page.getByText(/evidence-nested\.png/)).toBeVisible()
     await open("Compaction")
     await expect(page.getByText("Summary failed.", { exact: true })).toBeVisible()
-    await expect(page.getByText("Compaction failed", { exact: true })).toBeVisible()
+    await expect(page.getByText(/^Compaction failed(?: · manual)?$/, { exact: true })).toBeVisible()
     expect(await page.locator(".conversation-scroll").evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true)
-    expect(requests.sort()).toEqual(format === "raw" ? [] : ["1", "2", "3"])
+    expect(requests.sort()).toEqual(["1", "2", "3"])
     await page.screenshot({ path: path.join(artifacts, `spool-mobile-evidence-${format}.png`) })
   })
 }
@@ -597,11 +682,13 @@ test("a linked tool stays visible when an earlier page joins its activity", asyn
 
 test("original messages stay exact and a mismatched outline cannot label another tool's result", async ({ page, request }) => {
   const session = selection("studio", "ses_reader")
-  await page.route(`**${session.replace("/sessions/", "/api/sessions/")}?view=conversation`, async route => {
-    const response = await route.fetch()
+  await page.route(`**${session.replace("/sessions/", "/api/sessions/")}?view=timeline`, async route => {
+    const url = new URL(route.request().url())
+    url.searchParams.set("view", "conversation")
+    const response = await route.fetch({ url: url.href })
     const transcript: Transcript = await response.json()
     const message = transcript.messages.find(message => message.index === 4)
-    if (!message || "raw" in message || !message.outline?.parts) throw new Error("Expected the projected fixture")
+    if (!message || "raw" in message || "timeline" in message || !message.outline?.parts) throw new Error("Expected the projected fixture")
     const [thinking, read, bash, ...reply] = message.outline.parts
     message.outline.parts = [thinking, bash, read, ...reply]
     await route.fulfill({ response, json: transcript })
@@ -615,9 +702,73 @@ test("original messages stay exact and a mismatched outline cannot label another
   expect(response.status()).toBe(200)
   expect(await response.text()).toBe(JSON.stringify(primaryMessages[3]))
   await page.locator("details.activity > summary").click()
-  const tool = page.locator("details.tool").filter({ hasText: "cargo test --workspace" })
+  const tool = page.locator("details.tool").filter({ hasText: "bash" })
   await tool.locator("summary").click()
   await expect(tool).toContainText("These details don’t match the conversation.")
   await expect(tool).not.toContainText("Router::new()")
   await expect(tool.getByRole("link", { name: "Open original message" })).toHaveAttribute("href", details)
+})
+
+test("a late speech match and a tool past the display limit land on their excerpts", async ({ page, request }) => {
+  const session = "ses_long_passage"
+  const marker = "Exact long passage zephyr"
+  const toolResult = "Cited output past the display limit"
+  const original = { id: "late", type: "assistant", content: [
+    { type: "text", text: "Opening context.\n\n".repeat(3200) + marker },
+    ...new Array(300).fill(null),
+    { type: "tool", name: "read", state: { status: "completed", content: [{ type: "text", text: toolResult }] } },
+  ] }
+  expect((await request.post(`${process.env.SPOOL_INGEST_URL}/v1/sync/sessions/${session}/snapshot`, {
+    headers: { authorization: `Bearer ${sources.studio!.token}` },
+    data: { base_revision: null, format: "opencode.v2", upstream_version: "synthetic", collector_version: "synthetic",
+      captured_at: "2023-01-01T10:30:30Z", info: { id: session, title: "Long passage fixture" },
+      upsert_messages: [original], message_order: [original.id] },
+  })).status()).toBe(201)
+  await expect.poll(async () => {
+    const result = await request.get(`/api/sessions?${new URLSearchParams({ q: marker })}`)
+    return (await result.json()).sessions[0]?.session_id
+  }).toBe(session)
+  await page.goto("/")
+  await page.getByRole("textbox", { name: "Find a session" }).fill(marker)
+  const hit = page.getByRole("link", { name: "Long passage fixture" })
+  await expect(hit).toBeVisible()
+  await page.goto((await hit.getAttribute("href"))!)
+  const excerpt = page.getByLabel("Cited passage")
+  await expect(excerpt).toContainText(marker)
+  await expect(excerpt).toBeInViewport({ ratio: 1 })
+
+  const originalLink = page.getByRole("link", { name: "More activity in original message" })
+  await expect(originalLink).toBeVisible()
+  const raw = await request.get((await originalLink.getAttribute("href"))!)
+  expect(await raw.json()).toEqual(original)
+  await page.getByText("Search this transcript", { exact: true }).click()
+  await page.getByRole("searchbox", { name: "Search text and tool evidence" }).fill(toolResult)
+  await page.getByRole("button", { name: "Find", exact: true }).click()
+  await page.getByRole("link", { name: /#1 · .*Cited output past the display limit/s }).click()
+  await expect(excerpt).toContainText(toolResult)
+  await expect(excerpt).toBeInViewport({ ratio: 1 })
+
+  await page.goto(`${selection("studio", session)}?entry=late&revision=1&kind=speech&part=0&offset=16000`)
+  await expect(page.getByRole("alert")).toContainText("This passage changed")
+})
+
+test("the browser verifies and downloads a capture near both upload limits", async ({ page, request }) => {
+  test.setTimeout(60_000)
+  const session = "ses_large_export"
+  const large = largeTranscript(session)
+  expect((await request.post(`${process.env.SPOOL_INGEST_URL}/v1/sync/sessions/${session}/snapshot`, {
+    headers: { authorization: `Bearer ${sources.studio!.token}`, "content-type": "application/json" },
+    data: large.body,
+  })).status()).toBe(201)
+  await page.goto(selection("studio", session))
+  const downloading = page.waitForEvent("download")
+  await page.getByRole("button", { name: "Download transcript" }).click()
+  const download = await downloading
+  const bytes = await readFile((await download.path())!)
+  expect(bytes.length).toBeGreaterThan(64 * 1024 * 1024)
+  const [manifest, entry] = decodeExport(bytes.toString())
+  expect(manifest.info).toBe(large.info)
+  expect(entry.original === large.original).toBe(true)
+  expect(entry.rendering === large.rendering).toBe(true)
+  expect(entry.conversation_spans).toEqual(large.conversation_spans)
 })

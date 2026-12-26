@@ -29,7 +29,7 @@ export function record(value: unknown): Document {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Document : {}
 }
 
-export function visible(value: string): string { return value.replaceAll("\0", "\\u0000") }
+export function visible(value: string): string { return value.toWellFormed().replaceAll("\0", "\\u0000") }
 
 const encoder = new TextEncoder()
 const decoder = new TextDecoder("utf-8", { ignoreBOM: true })
@@ -45,7 +45,7 @@ function label(value: unknown, bytes = 128) {
   return typeof value === "string" && value ? bounded(value, bytes) : undefined
 }
 
-function preview(input: unknown) {
+export function toolPreview(input: unknown) {
   const fields = record(input)
   const value = typeof input === "string" ? input : [
     fields.filePath, fields.path, fields.command, fields.pattern, fields.query, fields.url,
@@ -61,6 +61,15 @@ export function fileMarker(value: unknown): Extract<Marker, { kind: "file" }> {
   return { kind: "file", name: label(file.name, 256), mime: label(file.mime) }
 }
 
+export function toolMarker(value: unknown): Extract<Marker, { kind: "tool" }> {
+  const part = record(value)
+  const state = record(part.state)
+  return {
+    kind: "tool", name: label(part.name) || "Tool data", preview: toolPreview(state.input),
+    ...(state.status === "error" && { failed: true }),
+  }
+}
+
 function assistantMarker(value: unknown, prose: string[]): Marker {
   const part = record(value)
   if (part.type === "text" && typeof part.text === "string" && part.text) {
@@ -69,13 +78,7 @@ function assistantMarker(value: unknown, prose: string[]): Marker {
   }
   if (part.type === "reasoning" && typeof part.text === "string") return { kind: "reasoning" }
   if (part.type === "file") return fileMarker(part)
-  if (part.type === "tool") {
-    const state = record(part.state)
-    return {
-      kind: "tool", name: label(part.name) || "Tool data", preview: preview(state.input),
-      ...(state.status === "error" && { failed: true }),
-    }
-  }
+  if (part.type === "tool") return toolMarker(part)
   return { kind: "other" }
 }
 
@@ -106,7 +109,7 @@ function describe(message: Document, prose: string[]): Outline | undefined {
     case "model-switched":
       return { model: label(record(message.model).id) }
     case "shell":
-      return { status: label(message.status), preview: preview(message.command) }
+      return { status: label(message.status), preview: toolPreview(message.command) }
     case "compaction":
       return { status: label(message.status), reason: label(message.reason) }
   }

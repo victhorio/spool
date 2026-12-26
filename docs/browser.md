@@ -1,16 +1,24 @@
 # Session browser
 
 The reader lists sessions recent-first, with a source filter and search over
-titles, directories and source labels. A conversation opens at
+the archive timeline as well as titles, directories and source labels. A session opens at
 `/sessions/{reference}`, using the same [session
 reference](retrieval.md#session-references) as the agent tools, at its latest
-messages; `#12` opens message 12, numbered as the tools number messages.
-Reasoning, tools, attachments, system context and compaction summaries are
-collapsible. The conversation opens with prompts and replies; expanding a detail
+messages. Message links generated in the transcript pin the source entry and
+revision; older links such as `#12` still open the latest message at that position.
+The conversation opens with prompts, visible replies and progress, delegation,
+and compaction events. Routine tool activity, reasoning, attachments, and
+miscellaneous context appear as compact disclosures. Expanding a detail
 loads the original message from the same source and archive revision. If the
 session changed in the meantime, reload to see its latest details.
+Search within a selected transcript to include tool evidence. Following a hit
+opens the matching part with messages around it and keeps any unsent draft.
+**Download transcript** verifies the count and digest of the selected revision
+before saving its NDJSON file. The file identifies historical renderings that
+were archived without capture-time digests. The CLI and agent use the same checks.
 Related sessions stay on their original source. A child links back to its
-parent, and a parent can show up to eight recent archived children.
+parent, a fork links to its origin, and a parent can show up to eight recent
+archived children.
 Archived HTML is inert, remote images aren't loaded, and Markdown is sanitized.
 The [artifact library](artifacts.md#personal-library) has searchable Recent,
 Favorites and Shared views. Star an artifact from the list or its page.
@@ -33,8 +41,7 @@ AUD tag. `serve` enables the reader only when both `ACCESS_ISSUER` and
 
 Archive reads use a separate two-connection pool whose transactions default to
 read-only. That prevents accidental writes; it is not a privilege boundary.
-Agent session and message searches have their own connection, so they cannot
-occupy either of these two connections.
+Archive-wide discovery and scoped evidence search use separate connections.
 The reader API also rejects cross-site requests, and when an Access session
 expires, the page reloads to follow Cloudflare's login redirect.
 
@@ -45,18 +52,20 @@ Rust and the session list scans it per request rather than using an index.
 ## Transcript pages
 
 `GET /api/sessions/{reference}` returns raw transcript pages. The reader
-opts in with `?view=conversation`: projected rows return `role`, separate
-`prose` spans and an optional `outline`. Keeping Markdown spans separate
+opts in with `?view=timeline`: projected rows return `role` and ordered typed
+items. A search link opens a bounded window around the cited evidence and
+puts the verified excerpt in view beside its message or part. Message links
+open the entry at the specified archive revision. Keeping Markdown spans separate
 prevents an unfinished code block from swallowing the next reply. The outline
-can include an agent name, a context event description or status, filenames,
-and short tool input previews such as paths and commands. Results, reasoning
-and file contents load on expansion. Older projections group unknown activity
-under **Message details**. The reader derives the same view locally for raw
-exports that predate projections.
+is the compatibility response for `?view=conversation`; it is also used while
+older entries await timeline projection. Results, reasoning, and file contents
+load on expansion. When a message has too many activity markers, the remaining
+activity is available in the original. Citations to omitted tool parts still
+show the verified excerpt beside the message.
 
 Transcript pages also have an 8 MiB work budget for messages, estimated
 before loading bodies. A single large message can exceed it. Follow
-`earlier_cursor` even if the page is shorter than requested. Two permits
+`earlier_cursor` or `later_cursor` even if the page is shorter than requested. Two permits
 bound concurrent page and detail reads through response streaming.
 
 `GET /api/message-detail` names the source UUID (`source`), native session ID

@@ -4,8 +4,9 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use spool_server::{
-    Access, Reader, ShareOrigin, admin, connect, connect_read, connect_search, maintain_artifacts,
-    maintain_deliveries, migrate, monitor_archive_reads, router, unpack,
+    Access, Reader, ShareOrigin, admin, connect, connect_discovery, connect_read, connect_search,
+    maintain_artifacts, maintain_deliveries, maintain_timeline, migrate, monitor_archive_reads,
+    rebuild_timeline, router, unpack,
 };
 use uuid::Uuid;
 
@@ -70,6 +71,8 @@ enum SourceCommand {
 enum SessionCommand {
     /// Permanently remove an archived session and artifacts it created.
     Purge { source_id: Uuid, session_id: String },
+    /// Rebuild the derived timeline from the same archived records.
+    RebuildTimeline { source_id: Uuid, session_id: String },
     /// Restore compressed message details to their original columns.
     Unpack {
         /// Maximum number of messages to restore.
@@ -93,7 +96,14 @@ async fn main() -> anyhow::Result<()> {
             let enabled = reader.is_some();
             let read = connect_read(&database_url).await?;
             let search = connect_search(&database_url)?;
-            let app = router(pool.clone(), read.clone(), search.clone(), reader)?;
+            let discovery = connect_discovery(&database_url)?;
+            let app = router(
+                pool.clone(),
+                read.clone(),
+                search.clone(),
+                discovery.clone(),
+                reader,
+            )?;
             migrate(&pool).await?;
             let bind: IpAddr = env::var("BIND_ADDR")
                 .unwrap_or_else(|_| "0.0.0.0".into())
@@ -113,12 +123,13 @@ async fn main() -> anyhow::Result<()> {
             background.spawn(monitor_archive_reads(read.clone()));
             background.spawn(maintain_artifacts(pool.clone()));
             background.spawn(maintain_deliveries(pool.clone()));
+            background.spawn(maintain_timeline(pool.clone()));
             let result = axum::serve(listener, app)
                 .with_graceful_shutdown(shutdown())
                 .await;
             background.shutdown().await;
             result?;
-            tokio::join!(read.close(), search.close());
+            tokio::join!(read.close(), search.close(), discovery.close());
         }
         Command::Migrate => migrate(&pool).await?,
         Command::Source { command } => match command {
@@ -149,6 +160,13 @@ async fn main() -> anyhow::Result<()> {
                     "{}",
                     json!({"source_id": source_id, "session_id": session_id, "revision": revision.to_string(), "deleted": true})
                 );
+            }
+            SessionCommand::RebuildTimeline {
+                source_id,
+                session_id,
+            } => {
+                let queued = rebuild_timeline(&pool, source_id, &session_id).await?;
+                println!("{}", json!({ "queued": queued }));
             }
             SessionCommand::Unpack { limit } => {
                 let report = unpack::run(&pool, limit).await?;

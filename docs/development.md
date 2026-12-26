@@ -55,6 +55,12 @@ and runs Playwright in installed Google Chrome with a disposable profile,
 a synthetic archive and a synthetic Access team (`dev/access.ts`).
 Screenshots and traces go to `.local/web-artifacts/`.
 
+`bun run timeline:validate` tests historical discovery, raw-only backfill,
+passage and continuation identity across rebuilds, partial tool coverage, and
+exact exports near capture limits. It also restores a PostgreSQL dump, checks
+that new revisions cannot reuse discarded citations, and verifies capture and
+export with projection paused.
+
 ### Measuring transcript storage
 
 `bun dev/measure-details.ts` builds the release server and compares two fresh

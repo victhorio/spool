@@ -214,11 +214,24 @@ try {
   } finally { heating = false; await heater }
   await converged(host, source, id)
 
+  const beforeUndo = (await archived(source, idB))!.revision
   await host.client.session.revert.stage({ sessionID: idB, messageID: `msg_${idB}_a`, files: false })
-  assert.equal((await converged(host, source, idB)).messages.length, 3, "staged undo retains exported tail")
+  const stagedUndo = await converged(host, source, idB)
+  assert.equal(stagedUndo.messages.length, 3, "staged undo retains exported tail")
+  assert(BigInt(stagedUndo.revision) > BigInt(beforeUndo), "staging updates accepted metadata")
+  const undoHit = await waitFor("staged reply is still discoverable", async () => {
+    const result = JSON.parse(await requestReader(archive, "find", { query: "Synthetic answer" }, { timeline: true }))
+    return result.sessions?.find((session: { session: string; revision: string }) =>
+      session.session.endsWith(`/${idB}`) && session.revision === stagedUndo.revision)?.match
+  }, 15_000, stack.signal)
+  const undoRead = () => requestReader(archive, "read", { cursor: undoHit.read_cursor }).then(JSON.parse)
+  assert.match((await undoRead()).messages[0].text, /Synthetic answer/)
   await host.client.session.revert.commit({ sessionID: idB })
-  assert.equal((await converged(host, source, idB)).messages.length, 1, "committed undo removes exported tail")
-  pass("staged undo retains its tail; committed undo replaces the archive with the truncated transcript")
+  const committedUndo = await converged(host, source, idB)
+  assert.equal(committedUndo.messages.length, 1, "committed undo removes exported tail")
+  assert(BigInt(committedUndo.revision) > BigInt(stagedUndo.revision))
+  assert.deepEqual((await undoRead()).error, { code: "session_changed", current_revision: committedUndo.revision })
+  pass("staged undo retains its tail; committed undo replaces the transcript and stales the earlier citation")
 
   const recordStart = records.length
   intercept = async (body, request) => {

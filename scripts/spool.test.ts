@@ -54,6 +54,7 @@ test("CLI finds archived sessions, searches a session, and reads a linked messag
     expect(await call("find", '{"query":"quartz"}')).toEqual({
       code: 0, body: { sessions: [{ session, url: `${url}/sessions/${session}`, status: "idle" }], next_cursor: null },
     })
+    expect((await call("find", '{"query":"quartz","include_tools":true}')).code).toBe(0)
     expect(await call("search", JSON.stringify({ session: link, query: "quartz" }))).toEqual({
       code: 0, body: { session, revision: "3", matches: [{ index: 2, url: link, excerpt: "quartz" }], next_cursor: null },
     })
@@ -70,15 +71,16 @@ test("CLI finds archived sessions, searches a session, and reads a linked messag
       code: 1, body: { error: { code: "malformed_request" } },
     })
     expect(requests).toEqual([
-      { path: "/v1/agent/find", input: { query: "quartz" } },
-      { path: "/v1/agent/search", input: { session, query: "quartz" } },
-      { path: "/v1/agent/read", input: { session, revision: "3", start: 2, include_details: false } },
+      { path: "/v1/agent/discover", input: { query: "quartz" } },
+      { path: "/v1/agent/find", input: { query: "quartz", include_tools: true } },
+      { path: "/v1/agent/search", input: { session, query: "quartz", timeline: true } },
+      { path: "/v1/agent/read", input: { session, revision: "3", start: 2, include_details: false, timeline: true } },
       { path: "/v1/agent/read", input: { cursor: "fixture-cursor" } },
-      { path: "/v1/agent/read", input: { session, start: 2, include_details: true } },
+      { path: "/v1/agent/read", input: { session, start: 2, include_details: true, timeline: true } },
     ])
   }, (pathname, input, url) => {
     const root = `${url}/sessions/${session}`
-    if (pathname === "/v1/agent/find") return Response.json({ sessions: [{ session, url: root, status: "idle" }], next_cursor: null })
+    if (pathname === "/v1/agent/discover" || pathname === "/v1/agent/find") return Response.json({ sessions: [{ session, url: root, status: "idle" }], next_cursor: null })
     if (pathname === "/v1/agent/search") return Response.json({ session, revision: "3", matches: [{ index: 2, url: `${root}#2`, excerpt: "quartz" }], next_cursor: null })
     return input.cursor
       ? Response.json({ session, revision: "3", messages: [], next_cursor: null })
@@ -95,7 +97,7 @@ test("CLI retrieval allows a slow response and reports its deadline on a stalled
     ])
     expect(slow).toEqual({ code: 0, body: page })
     expect(stalled).toEqual({ code: 1, body: { error: { code: "reader_timeout" } } })
-    expect(requests.map((request) => request.path).sort()).toEqual(["/v1/agent/find", "/v1/agent/read"])
+    expect(requests.map((request) => request.path).sort()).toEqual(["/v1/agent/discover", "/v1/agent/read"])
   }, async (pathname) => {
     if (pathname === "/v1/agent/read") {
       return new Response(new ReadableStream({
@@ -115,7 +117,7 @@ test("CLI returns machine-readable errors for bad credentials and input", async 
     expect(await call("send", '{"session":"ses_target","text":"quartz"}')).toEqual({ code: 1, body: { error: { code: "malformed_request" } } })
     expect(await call("find", "{}", { SPOOL_URL: "http://spool.example" })).toMatchObject({ code: 1, body: { error: { code: "invalid_config" } } })
     expect(await call("find", "{}")).toEqual({ code: 1, body: { error: { code: "unauthorized" } } })
-    expect(requests).toEqual([{ path: "/v1/agent/find", input: {} }])
+    expect(requests).toEqual([{ path: "/v1/agent/discover", input: {} }])
   }, () => error(401, "unauthorized"))
 })
 

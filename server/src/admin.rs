@@ -1,4 +1,4 @@
-use anyhow::{Context, bail};
+use anyhow::bail;
 use serde::Serialize;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -67,7 +67,7 @@ pub async fn purge_session(pool: &PgPool, source: Uuid, session: &str) -> anyhow
     delivery::cancel_pending(&mut tx, source, Some(session)).await?;
     let created = sqlx::query(
         "INSERT INTO sessions (source_id, session_id, revision, format, deleted_at) \
-         VALUES ($1, $2, 1, 'opencode.v2', now()) ON CONFLICT (source_id, session_id) DO NOTHING",
+         VALUES ($1, $2, next_archive_revision(0), 'opencode.v2', now()) ON CONFLICT (source_id, session_id) DO NOTHING",
     )
     .bind(source)
     .bind(session)
@@ -75,18 +75,15 @@ pub async fn purge_session(pool: &PgPool, source: Uuid, session: &str) -> anyhow
     .await?
     .rows_affected()
         == 1;
-    let current: i64 = sqlx::query_scalar(
-        "SELECT revision FROM sessions WHERE source_id = $1 AND session_id = $2 FOR UPDATE",
+    let revision: i64 = sqlx::query_scalar(
+        "SELECT CASE WHEN $3 THEN revision ELSE next_archive_revision(revision) END \
+         FROM sessions WHERE source_id = $1 AND session_id = $2 FOR UPDATE",
     )
     .bind(source)
     .bind(session)
+    .bind(created)
     .fetch_one(&mut *tx)
     .await?;
-    let revision = if created {
-        1
-    } else {
-        current.checked_add(1).context("revision exhausted")?
-    };
     sqlx::query("DELETE FROM artifacts WHERE source_id = $1 AND session_id = $2")
         .bind(source)
         .bind(session)
@@ -105,6 +102,7 @@ pub async fn purge_session(pool: &PgPool, source: Uuid, session: &str) -> anyhow
     sqlx::query(
         "UPDATE sessions SET revision = $3, info = NULL, info_sha256 = NULL, \
          retrieval_title = NULL, repository = NULL, activity = NULL, parent_id = NULL, \
+         archive_title = NULL, archive_activity = NULL, fork_id = NULL, \
          deleted_at = COALESCE(deleted_at, now()), received_at = now() \
          WHERE source_id = $1 AND session_id = $2",
     )

@@ -67,7 +67,7 @@ export const primaryMessages = [
         type: "text",
         text: "A small, read-only browser is a good fit.\n\n### Keep the conversation in focus\n\n- **Recent sessions** first, in a compact sidebar.\n- Tool calls and reasoning tucked away until you need them.\n- Markdown, code, and compaction summaries kept intact.\n\nThe reader runs separately from ingestion, using a read-only PostgreSQL connection.\n\n```rust\nlet archive = browse_router(pool, assets);\naxum::serve(listener, archive).await?;\n```\n\nNo new account system, and nothing exposed on the public internet.",
       },
-      { type: "text", text: "One more thing: Café 東京. 🚀" },
+      { type: "text", text: "One more thing: Café 東京. 🚀\n\nİstanbul." },
     ],
   },
   user("message-followup", "Nice. And if the conversation was compacted?"),

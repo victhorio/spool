@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::reference::Focus;
+
 use super::Find;
 
 /// Continues an agent tool result; see [`crate::page`] for the encoding.
@@ -22,6 +24,23 @@ pub(super) enum Cursor {
     // Keep the original Read variant and field order for full-text cursors.
     Read(ReadPosition),
     Conversation(ReadPosition),
+    Discover {
+        query: Find,
+        after: FindKey,
+    },
+    Timeline {
+        position: ReadPosition,
+        include_details: bool,
+    },
+    Hit {
+        position: ReadPosition,
+        focus: Focus,
+    },
+    TimelineAt {
+        position: ReadPosition,
+        include_details: bool,
+        fingerprint: [u8; 32],
+    },
 }
 
 #[derive(Serialize, Deserialize)]

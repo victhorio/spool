@@ -2,10 +2,11 @@
 //! native session ID, qualified as `alias/ID` (or `source-UUID/ID`) only when
 //! another source archives the same ID.
 
-use sqlx::{FromRow, PgExecutor, Postgres, QueryBuilder, postgres::PgRow};
+use serde::{Deserialize, Serialize};
+use sqlx::{FromRow, PgConnection, PgExecutor, Postgres, QueryBuilder, postgres::PgRow};
 use uuid::Uuid;
 
-use crate::error::ApiError;
+use crate::{error::ApiError, page};
 
 /// A native session ID, as OpenCode assigns it.
 pub(crate) fn valid_id(id: &str) -> bool {
@@ -177,7 +178,156 @@ pub(crate) fn format(source: Uuid, alias: Option<&str>, session: &str, shared: b
     }
 }
 
+/// Selects one passage within a record. A tool passage can share its part
+/// with a delegation event; some passages, like shell output, have no part.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Focus {
+    pub kind: String,
+    pub part: Option<i32>,
+}
+
+impl Focus {
+    pub(crate) fn valid(&self) -> bool {
+        matches!(
+            self.kind.as_str(),
+            "speech" | "tool" | "compaction" | "delegation_call" | "delegation_report"
+        ) && self.part.is_none_or(|part| part >= 0)
+    }
+}
+
+pub(crate) fn valid_passage_offset(offset: i64) -> bool {
+    (0..=64 * 1024 * 1024).contains(&offset)
+}
+
+/// Both the reader URL and the agent cursor carry this exact passage address.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Passage {
+    pub source: Uuid,
+    pub session: String,
+    pub revision: i64,
+    pub index: i32,
+    pub focus: Focus,
+    pub offset: i64,
+    pub fingerprint: [u8; 32],
+}
+
+impl Passage {
+    pub fn encode(&self) -> String {
+        format!("p.{}", page::encode(self))
+    }
+
+    pub fn decode(input: &str) -> Result<Self, ApiError> {
+        let passage: Self =
+            page::decode(input.strip_prefix("p.").ok_or_else(ApiError::malformed)?)?;
+        if passage.revision <= 0
+            || passage.index <= 0
+            || !valid_id(&passage.session)
+            || !passage.focus.valid()
+            || !valid_passage_offset(passage.offset)
+        {
+            return Err(ApiError::malformed());
+        }
+        Ok(passage)
+    }
+
+    pub fn url(&self, reader: &str) -> String {
+        format!(
+            "{}?revision={}&passage={}",
+            link(reader, &format!("{}/{}", self.source, self.session), None),
+            self.revision,
+            self.encode()
+        )
+    }
+
+    pub fn verify(&self, fingerprint: Option<[u8; 32]>) -> Result<(), ApiError> {
+        if fingerprint != Some(self.fingerprint) {
+            return Err(ApiError::passage_changed());
+        }
+        Ok(())
+    }
+}
+
+#[derive(FromRow)]
+pub(crate) struct PassageText {
+    pub entry: String,
+    pub role: Option<String>,
+    pub total: Option<i64>,
+    pub chunk: Option<Vec<u8>>,
+    pub fingerprint: Option<[u8; 32]>,
+    pending: bool,
+}
+
+impl PassageText {
+    /// Callers check the session revision in the same read transaction.
+    pub async fn read(
+        connection: &mut PgConnection,
+        passage: &Passage,
+        bytes: i32,
+    ) -> Result<Self, ApiError> {
+        let row: Self = sqlx::query_as(
+            "WITH target AS MATERIALIZED ( \
+               SELECT m.message_id AS entry,t.role, \
+                 t.items IS NULL AND NOT coalesce(t.invalid_evidence OR t.unsupported,false) AS pending, \
+                 convert_to(timeline_passage(t.items,t.tools,$4,$5),'UTF8') AS body \
+               FROM messages m LEFT JOIN timeline_entries t USING (source_id,session_id,message_id) \
+               WHERE m.source_id=$1 AND m.session_id=$2 AND m.position=$3) \
+             SELECT entry,role,pending,octet_length(body)::bigint AS total,sha256(body) AS fingerprint, \
+               substring(body FROM $6::integer + 1 FOR $7) AS chunk \
+             FROM target",
+        )
+        .bind(passage.source).bind(&passage.session).bind(passage.index - 1)
+        .bind(&passage.focus.kind).bind(passage.focus.part).bind(passage.offset as i32).bind(bytes)
+        .fetch_optional(connection).await.map_err(ApiError::database("reference.passage"))?
+        .ok_or_else(ApiError::not_found)?;
+        if row.pending {
+            return Err(ApiError::timeline_pending());
+        }
+        Ok(row)
+    }
+}
+
+/// A byte-bounded page can end partway through a character, but must start at a boundary.
+pub(crate) fn utf8_page(bytes: &[u8]) -> Result<&str, ApiError> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Ok(text),
+        Err(error) if error.error_len().is_none() => {
+            Ok(std::str::from_utf8(&bytes[..error.valid_up_to()]).unwrap())
+        }
+        Err(_) => Err(ApiError::malformed()),
+    }
+}
+
+pub(crate) fn entry_link(reader: &str, reference: &str, entry: &str, revision: i64) -> String {
+    let mut url = link(reader, reference, None);
+    url.push_str("?entry=");
+    url.push_str(
+        &percent_encoding::utf8_percent_encode(entry, percent_encoding::NON_ALPHANUMERIC)
+            .to_string(),
+    );
+    url.push_str("&revision=");
+    url.push_str(&revision.to_string());
+    url
+}
+
 /// A parent may be missing here and present on a different machine.
 pub(crate) fn parent(source: Uuid, alias: Option<&str>, parent_id: Option<&str>) -> Option<String> {
     parent_id.map(|id| format(source, alias, id, true))
+}
+
+pub(crate) async fn entry_index(
+    executor: impl PgExecutor<'_>,
+    source: Uuid,
+    session: &str,
+    entry: &str,
+) -> Result<i32, ApiError> {
+    sqlx::query_scalar::<_, i32>(
+        "SELECT position + 1 FROM messages WHERE source_id=$1 AND session_id=$2 AND message_id=$3",
+    )
+    .bind(source)
+    .bind(session)
+    .bind(entry)
+    .fetch_optional(executor)
+    .await
+    .map_err(ApiError::database("reference.entry"))?
+    .ok_or_else(ApiError::not_found)
 }

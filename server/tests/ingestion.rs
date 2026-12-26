@@ -200,7 +200,7 @@ async fn postgres_http_contract() {
     migrate(&pool).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let app = router(pool.clone(), pool.clone(), pool.clone(), None).unwrap();
+    let app = router(pool.clone(), pool.clone(), pool.clone(), pool.clone(), None).unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let harness = Harness {
         pool: pool.clone(),
@@ -280,7 +280,52 @@ async fn migrate_lineage(pool: &PgPool) {
     .execute(pool)
     .await
     .unwrap();
-    migrate(pool).await.unwrap();
+    sqlx::migrate!().run_to(14, pool).await.unwrap();
+    let mut previous_writer = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO messages (source_id,session_id,message_id,position,payload,payload_hash) \
+         VALUES ($1,'s0','overlapping-capture',0,$2::json,sha256(convert_to($2,'UTF8')))",
+    )
+    .bind(source)
+    .bind(r#"{"id":"overlapping-capture","type":"user","text":"Saved while migrating"}"#)
+    .execute(&mut *previous_writer)
+    .await
+    .unwrap();
+    let upgrading = {
+        let pool = pool.clone();
+        tokio::spawn(async move { migrate(&pool).await })
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation='messages'::regclass \
+                 AND mode='ShareRowExclusiveLock' AND NOT granted)",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the timeline migration waits for the previous writer");
+    previous_writer.commit().await.unwrap();
+    upgrading.await.unwrap().unwrap();
+    let queued: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM timeline_entries WHERE source_id=$1 AND session_id='s0' \
+         AND message_id='overlapping-capture' AND items IS NULL)",
+    )
+    .bind(source)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(
+        queued,
+        "the overlapping capture must be queued by migration"
+    );
     // Old writers must fail before they can overwrite the projection underneath an outline.
     let error = sqlx::query("SELECT info_hash FROM sessions FOR UPDATE")
         .execute(pool)
@@ -1603,6 +1648,22 @@ async fn large_sessions(h: &Harness) {
         Value::Array(order.iter().map(|id| json!({"id": id})).collect()),
     );
     assert_eq!(h.post(&token, "large", &body).await.0, StatusCode::CREATED);
+    let queued: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM timeline_entries WHERE source_id=$1 AND session_id='large'",
+    )
+    .bind(source)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(queued, 100_000);
+    sqlx::query(
+        "UPDATE timeline_entries SET role='unknown',items='[]',tools='[]',discovery_text='' \
+         WHERE source_id=$1 AND session_id='large' AND message_id='m99999'",
+    )
+    .bind(source)
+    .execute(&h.pool)
+    .await
+    .unwrap();
     body["upsert_messages"] = json!([]);
     let first = h.messages(source, "large").await;
     for revision in 1..=6 {
@@ -1641,6 +1702,26 @@ async fn large_sessions(h: &Harness) {
             .map(|row| (row.0.as_str(), row.1))
             .collect::<Vec<_>>(),
         [("m99999", 0), ("m99998", 1), ("m99997", 2)]
+    );
+    let surviving: Vec<String> = sqlx::query_scalar(
+        "SELECT message_id FROM timeline_entries WHERE source_id=$1 AND session_id='large' ORDER BY message_id",
+    )
+    .bind(source)
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(surviving, ["m99997", "m99998", "m99999"]);
+    let still_projected: bool = sqlx::query_scalar(
+        "SELECT items IS NOT NULL FROM timeline_entries \
+         WHERE source_id=$1 AND session_id='large' AND message_id='m99999'",
+    )
+    .bind(source)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert!(
+        still_projected,
+        "a reorder must not invalidate the original"
     );
 }
 

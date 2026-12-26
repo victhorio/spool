@@ -7,6 +7,7 @@ mod delivery;
 mod detail;
 mod device;
 mod error;
+mod export;
 mod http;
 mod lineage;
 mod outline;
@@ -16,6 +17,7 @@ mod request;
 mod retrieval;
 mod snapshot;
 mod sync;
+mod timeline;
 pub mod unpack;
 
 use std::time::Duration;
@@ -31,6 +33,7 @@ pub use artifacts::retention::maintain as maintain_artifacts;
 pub use artifacts::shares::ShareOrigin;
 pub use delivery::maintain as maintain_deliveries;
 pub use http::{Reader, monitor_archive_reads, router};
+pub use timeline::{maintain as maintain_timeline, rebuild as rebuild_timeline};
 
 use error::ApiError;
 
@@ -38,7 +41,19 @@ use error::ApiError;
 const PAGE_BYTES: usize = 24 * 1024;
 
 pub async fn connect(database_url: &str) -> anyhow::Result<PgPool> {
-    let options = connection_options(database_url, "spool_write", "10s", false)?;
+    let epoch = match std::env::var("SPOOL_REVISION_EPOCH") {
+        Ok(value) => value
+            .parse::<u32>()
+            .ok()
+            .filter(|value| *value < 1 << 31)
+            .context("SPOOL_REVISION_EPOCH must be between 0 and 2147483647")?,
+        Err(std::env::VarError::NotPresent) => 0,
+        Err(error) => return Err(error.into()),
+    };
+    let options = connection_options(database_url, "spool_write", "10s", false)?.options([
+        ("spool.revision_epoch", epoch.to_string()),
+        ("spool.archive_writer", "1".to_owned()),
+    ]);
     pool_options(5, Duration::from_secs(5))
         .connect_with(options)
         .await
@@ -54,9 +69,17 @@ pub async fn connect_read(database_url: &str) -> anyhow::Result<PgPool> {
         .context("could not connect to PostgreSQL for archive reads")
 }
 
-/// Search can fail independently of browsing, including on its first connection.
+/// Scoped and legacy searches can fail independently of discovery.
 pub fn connect_search(database_url: &str) -> anyhow::Result<PgPool> {
-    let options = connection_options(database_url, "spool_search", "3s", true)?;
+    search_pool(database_url, "spool_search")
+}
+
+pub fn connect_discovery(database_url: &str) -> anyhow::Result<PgPool> {
+    search_pool(database_url, "spool_discovery")
+}
+
+fn search_pool(database_url: &str, name: &str) -> anyhow::Result<PgPool> {
+    let options = connection_options(database_url, name, "3s", true)?;
     Ok(pool_options(1, Duration::from_millis(500)).connect_lazy_with(options))
 }
 
@@ -100,6 +123,17 @@ pub async fn migrate(pool: &PgPool) -> anyhow::Result<()> {
         .run(pool)
         .await
         .context("migration failed")?;
+    let epoch: i64 = sqlx::query_scalar(
+        "UPDATE archive_revision_state SET epoch = configured_revision_epoch() \
+         WHERE epoch <= configured_revision_epoch() RETURNING epoch",
+    )
+    .fetch_optional(pool)
+    .await
+    .context("could not activate writer revision epoch")?
+    .context("SPOOL_REVISION_EPOCH is older than this archive")?;
+    if epoch > 0 {
+        eprintln!("Spool archive revision epoch: {epoch}");
+    }
     lineage::backfill(pool)
         .await
         .context("session lineage backfill failed")

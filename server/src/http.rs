@@ -5,7 +5,7 @@ use std::{
 
 use anyhow::{Context, bail};
 use axum::{
-    Router,
+    Extension, Router,
     extract::{MatchedPath, Request, State},
     http::{HeaderValue, StatusCode},
     middleware::{self, Next},
@@ -24,7 +24,7 @@ use crate::{
     },
     auth, browse, delivery, device,
     error::ApiError,
-    retrieval, sync,
+    export, retrieval, sync,
 };
 
 /// The web reader, protected by Cloudflare Access.
@@ -35,23 +35,26 @@ pub struct Reader {
 }
 
 /// Machines use `/v1/*`, with source tokens except to log in. Without a
-/// `reader`, nothing else is served. `read` and `search` are separate
-/// read-only pools, so machine searches cannot take ordinary reads' connections.
+/// `reader`, nothing else is served. Evidence search, discovery and archive
+/// reads use separate pools so expensive evidence queries cannot block browsing.
 pub fn router(
     pool: PgPool,
     read: PgPool,
     search: PgPool,
+    discovery: PgPool,
     reader: Option<Reader>,
 ) -> anyhow::Result<Router> {
     let mailbox = delivery::Mailbox::new(pool.clone());
-    let search = retrieval::search_routes()
-        .with_state(search)
+    let machine_search = retrieval::search_routes()
+        .with_state(search.clone())
+        .merge(retrieval::discovery_routes().with_state(discovery.clone()))
         .method_not_allowed_fallback(method_not_allowed)
         .route_layer(middleware::from_fn_with_state(pool.clone(), auth::require))
         .route_layer(middleware::from_fn(search_deadline));
     let machine = Router::new()
         .merge(sync::machine_routes(pool.clone())?)
         .merge(retrieval::machine_routes().with_state(read.clone()))
+        .merge(export::routes("/v1/transcript-export").with_state(read.clone()))
         .merge(artifacts::content::machine_routes(
             pool.clone(),
             read.clone(),
@@ -60,7 +63,7 @@ pub fn router(
         .merge(delivery::machine_routes(mailbox.clone()))
         .method_not_allowed_fallback(method_not_allowed)
         .route_layer(middleware::from_fn_with_state(pool.clone(), auth::require))
-        .merge(search)
+        .merge(machine_search)
         .merge(device::machine_routes().with_state(pool.clone()));
     let app = Router::new()
         .route("/healthz", get(health))
@@ -90,6 +93,8 @@ pub fn router(
     // Keep reader activity writes separate from the read-only archive pool.
     let mut reader = Router::new()
         .merge(browse::reader_routes())
+        .layer(Extension(browse::SessionSearch(discovery)))
+        .merge(export::routes("/api/transcript-export"))
         .merge(artifacts::library::reader_routes(share_origin.is_some()))
         .merge(artifacts::content::reader_routes())
         .route_layer(middleware::from_fn(observe_archive_read))
@@ -97,6 +102,7 @@ pub fn router(
         .merge(artifacts::library::owner_routes(pool.clone()))
         .merge(device::reader_routes().with_state(pool.clone()))
         .merge(delivery::reader_routes().with_state(mailbox))
+        .merge(retrieval::reader_search_routes().with_state(search))
         .route_service("/", ServeFile::new(index.clone()))
         .route_service("/sessions/{*reference}", ServeFile::new(index.clone()))
         .route_service("/device", ServeFile::new(index.clone()))
@@ -114,10 +120,11 @@ pub fn router(
         .layer(middleware::from_fn_with_state(access, access::require))
         .layer(middleware::from_fn(privacy));
     let private = app.fallback_service(reader);
-    Ok(match share_origin {
+    let routed = match share_origin {
         Some(origin) => shares::on_public_host(private, read, origin),
         None => private,
-    })
+    };
+    Ok(routed)
 }
 
 async fn not_found() -> ApiError {

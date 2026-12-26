@@ -5,6 +5,8 @@ use std::io::Write;
 
 use anyhow::{Context, ensure};
 use axum::http::StatusCode;
+use sha2::{Digest, Sha256};
+use sqlx::FromRow;
 use zstd::zstd_safe;
 
 use crate::{
@@ -16,10 +18,85 @@ const VERSION: u8 = 1;
 const LENGTH: usize = 4;
 // A detailed read decodes the whole pair for each 24 KiB continuation.
 // Large pairs keep PostgreSQL's independent JSON and rendering columns.
-const PACK_LIMIT: usize = 512 * 1024;
+pub(crate) const PACK_LIMIT: usize = 512 * 1024;
 
 pub(crate) fn invalid() -> ApiError {
     ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "invalid_archive")
+}
+
+pub(crate) fn verify_payload(payload: &str, hash: &[u8]) -> Result<(), ApiError> {
+    if Sha256::digest(payload.as_bytes()).as_slice() != hash {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Bind the stored rendering and both ordered lists of byte spans to capture.
+/// Length prefixes make the boundary between each field independent of text.
+pub(crate) fn rendering_digest(
+    text: &str,
+    conversation: &[[usize; 2]],
+    tools: &[[usize; 2]],
+) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update((text.len() as u64).to_le_bytes());
+    digest.update(text.as_bytes());
+    for spans in [conversation, tools] {
+        digest.update((spans.len() as u64).to_le_bytes());
+        for &[start, end] in spans {
+            digest.update((start as u64).to_le_bytes());
+            digest.update((end as u64).to_le_bytes());
+        }
+    }
+    digest.finalize().into()
+}
+
+#[derive(FromRow)]
+pub(crate) struct Evidence {
+    pub(crate) payload: Option<String>,
+    pub(crate) retrieval_text: Option<String>,
+    pub(crate) detail: Option<Vec<u8>>,
+    pub(crate) payload_hash: Vec<u8>,
+}
+
+impl Evidence {
+    pub(crate) fn open(self) -> Result<Verified, ApiError> {
+        let record = match (self.payload, self.detail) {
+            (Some(payload), None) => Verified::Plain(payload, self.retrieval_text),
+            (None, Some(frame)) => Verified::Packed(decode(&frame).map_err(|_| invalid())?),
+            _ => return Err(invalid()),
+        };
+        verify_payload(record.payload(), &self.payload_hash)?;
+        Ok(record)
+    }
+}
+
+pub(crate) enum Verified {
+    Plain(String, Option<String>),
+    Packed(Decoded),
+}
+
+impl Verified {
+    pub(crate) fn payload(&self) -> &str {
+        match self {
+            Self::Plain(payload, _) => payload,
+            Self::Packed(decoded) => decoded.payload(),
+        }
+    }
+
+    pub(crate) fn rendering(&self) -> Option<&str> {
+        match self {
+            Self::Plain(_, text) => text.as_deref(),
+            Self::Packed(decoded) => Some(decoded.text()),
+        }
+    }
+
+    pub(crate) fn into_payload(self) -> String {
+        match self {
+            Self::Plain(payload, _) => payload,
+            Self::Packed(decoded) => decoded.into_payload(),
+        }
+    }
 }
 
 /// A message's original JSON and complete rendering travel together. Only an

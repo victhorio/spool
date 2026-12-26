@@ -1,4 +1,5 @@
 import type { Conversation } from "../../plugin/src/outline"
+import type { TimelineItem } from "../../plugin/src/timeline"
 
 export type Document = Record<string, unknown>
 
@@ -13,7 +14,9 @@ export interface Session {
   /** The session's reference, as the agent tools use it: its ID, qualified only when needed. */
   session: string
   parent_session?: string
+  fork_session?: string
   revision: string
+  hit?: PassageHit
   info: Document
   received_at: string
   /** Whether its machine is online, and if so whether the session is running there. */
@@ -31,10 +34,14 @@ export interface Transcript extends Session {
   messages: ConversationMessage[]
   first_index: number
   earlier_cursor: string | null
+  later_cursor?: string
+  anchor_index?: number
+  anchor_passage?: { part: number | null; kind: TimelineItem["kind"]; excerpt: string }
   children?: { sessions: { session: string; title: string }[]; more: boolean }
 }
 
-export type ConversationMessage = { id: string; index: number } & (Conversation | { raw: Document })
+export type ConversationMessage = { id: string; index: number } &
+  (Conversation | { raw: Document } | { role: string; agent?: string; timeline: TimelineItem[] })
 
 /** A failed reader API request, with the error code the archive returned. */
 export class ArchiveError extends Error {
@@ -112,8 +119,15 @@ function encodeReference(reference: string): string {
 }
 
 /** The reader link to a session, or to its one-based message `index`. */
-export function sessionHref(reference: string, index?: number): string {
-  return `/sessions/${encodeReference(reference)}${index ? `#${index}` : ""}`
+export type Citation = { revision: string } & ({ entry: string } | { passage: string })
+export type PassageHit = { passage: string; excerpt: string }
+
+export function sessionHref(reference: string, index?: number, citation?: Citation): string {
+  const query = citation ? `?${new URLSearchParams({
+    ...("entry" in citation ? { entry: citation.entry, revision: citation.revision }
+      : { revision: citation.revision, passage: citation.passage }),
+  })}` : ""
+  return `/sessions/${encodeReference(reference)}${query}${index ? `#${index}` : ""}`
 }
 
 /** The session reference in the current reader URL, if any. */

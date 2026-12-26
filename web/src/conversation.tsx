@@ -16,11 +16,14 @@ import {
   sessionHref,
   sessionKey,
   sessionPath,
+  type Citation,
   type Session,
   type Transcript,
 } from "./api"
 import { Disclosure, TranscriptMessages } from "./messages"
+import { EvidenceSearch } from "./evidence-search"
 import { plainClick } from "./shell"
+import { TranscriptDownload } from "./transcript-download"
 
 function project(session: Session): string {
   const directory = object(session.info.location) && session.info.location.directory
@@ -53,6 +56,8 @@ const statusLabels = { running: "Running", idle: "Online" } as const
 function errorText(error: unknown): string {
   if (error instanceof ArchiveError) {
     if (error.candidates) return "More than one source archived a session with this ID. Choose one:"
+    if (error.code === "passage_changed") return "This passage changed. Open the latest conversation to search again."
+    if (error.code === "timeline_pending") return "This passage is being indexed. Try again shortly."
     if (error.status === 409) return "This session changed. Reload it to read the latest version."
     if (error.status === 404) return "This session is no longer in the archive."
   }
@@ -61,22 +66,25 @@ function errorText(error: unknown): string {
 
 export const Conversation = memo(function Conversation({
   reference,
+  citationQuery,
   onOpen,
   onNavigate,
 }: {
   reference: string
+  citationQuery: string
   onOpen: (reference: string, transcript: Transcript) => void
-  onNavigate: (reference: string) => void
+  onNavigate: (reference: string, citation?: Citation) => void
 }) {
   const [transcript, setTranscript] = useState<Transcript>()
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState("")
   const [candidates, setCandidates] = useState<string[]>()
   const [attempt, setAttempt] = useState(0)
-  const [loadingMore, setLoadingMore] = useState(false)
+  const [loadingMore, setLoadingMore] = useState<"earlier" | "later">()
   const [stale, setStale] = useState(false)
   const [target, setTarget] = useState(linkedIndex)
   const reached = useRef<HTMLElement | null>(null)
+  const pageDirection = useRef<"earlier" | "later" | undefined>(undefined)
   const lifetime = useRef<AbortController | null>(null)
   const column = useRef<HTMLDivElement>(null)
   // Distance from the bottom to keep while earlier messages are added above; null opens at the end.
@@ -84,35 +92,46 @@ export const Conversation = memo(function Conversation({
   // A reference can become ambiguous while this view is open. After the first
   // resolution, paging, reloads and the draft all stay on the same source.
   const resolved = useRef(reference)
-  const reload = useCallback(() => setAttempt((attempt) => attempt + 1), [])
+  const reload = useCallback(() => {
+    if (new URLSearchParams(window.location.search).has("revision")) onNavigate(resolved.current)
+    else setAttempt((attempt) => attempt + 1)
+  }, [onNavigate])
+  const cite = useCallback((citation: Citation) => onNavigate(resolved.current, citation), [onNavigate])
   useEffect(() => {
     const controller = new AbortController()
     lifetime.current = controller
-    setTranscript(undefined)
     setError("")
     setCandidates(undefined)
     setStale(false)
     setLoading(true)
-    setLoadingMore(false)
+    setLoadingMore(undefined)
     reached.current = null
+    pageDirection.current = undefined
     fromBottom.current = 0
-    void read<Transcript>(`${sessionPath(resolved.current)}?view=conversation`, controller.signal)
+    const citation = new URLSearchParams(citationQuery)
+    citation.set("view", "timeline")
+    void read<Transcript>(`${sessionPath(resolved.current)}?${citation}`, controller.signal)
       .then((transcript) => {
         if (controller.signal.aborted) return
         resolved.current = sessionKey(transcript)
+        setTarget(transcript.anchor_index ?? linkedIndex())
         setTranscript(transcript)
         onOpen(reference, transcript)
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return
+        setTranscript(undefined)
         setError(errorText(error))
-        if (error instanceof ArchiveError) setCandidates(error.candidates)
+        if (error instanceof ArchiveError) {
+          setCandidates(error.candidates)
+          setStale(error.code === "session_changed" || error.code === "passage_changed")
+        }
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false)
       })
     return () => controller.abort()
-  }, [reference, attempt, onOpen])
+  }, [reference, citationQuery, attempt, onOpen])
 
   useEffect(() => {
     const onHashChange = () => {
@@ -133,43 +152,59 @@ export const Conversation = memo(function Conversation({
 
   // A linked message may be before the latest page: keep loading until it is shown.
   useEffect(() => {
-    if (!transcript || !target) return
+    if (!transcript || !target || loading) return
     if (target < transcript.first_index) {
-      if (transcript.earlier_cursor && !error) void earlier()
+      if (transcript.earlier_cursor && !error) void more("earlier")
       return
     }
     // Prepending a page can move the linked message into a newly grouped disclosure.
-    const message = column.current?.querySelector<HTMLElement>(`[id="${target}"]`)
-    if (!message || reached.current === message) return
-    reached.current = message
-    const activity = message.closest<HTMLDetailsElement>("details.activity")
-    if (activity) activity.open = true
-    message.scrollIntoView({ block: "start" })
-  }, [transcript, target, error])
+    const anchor = transcript.anchor_index === target ? transcript.anchor_passage : undefined
+    const part = anchor?.part == null ? null : column.current?.querySelector<HTMLElement>(
+      `[data-part-message="${target}"][data-part-index="${anchor.part}"]`,
+    )
+    const message = part ?? column.current?.querySelector<HTMLElement>(`[id="${target}"]`)
+    const excerpt = anchor && message?.querySelector<HTMLElement>("[data-cited-passage]")
+    const landing = excerpt || message
+    if (!message || !landing || reached.current === landing) return
+    reached.current = landing
+    for (let container = message.closest<HTMLDetailsElement>("details"); container;
+      container = container.parentElement?.closest<HTMLDetailsElement>("details") ?? null) container.open = true
+    const event = anchor && anchor.kind !== "speech"
+    const detail = (anchor?.part == null && event ? message : part)?.querySelector<HTMLDetailsElement>("details")
+    if (detail) detail.open = true
+    landing.scrollIntoView({ block: "start" })
+  }, [transcript, target, error, loading])
 
-  async function earlier() {
-    if (!transcript?.earlier_cursor || loadingMore || stale) return
-    setLoadingMore(true)
+  async function more(direction: "earlier" | "later") {
+    const cursor = direction === "earlier" ? transcript?.earlier_cursor : transcript?.later_cursor
+    if (!cursor || loadingMore || stale || loading) return
+    setLoadingMore(direction)
+    pageDirection.current = direction
     setError("")
     const signal = lifetime.current!.signal
     try {
       const page = await read<Transcript>(
-        `${sessionPath(resolved.current)}?view=conversation&cursor=${encodeURIComponent(transcript.earlier_cursor)}`,
+        `${sessionPath(resolved.current)}?view=timeline&cursor=${encodeURIComponent(cursor)}`,
         signal,
       )
       if (signal.aborted) return
-      const element = column.current!
-      fromBottom.current = element.scrollHeight - element.clientHeight - element.scrollTop
-      setTranscript((current) =>
-        current ? { ...current, ...page, messages: [...page.messages, ...current.messages] } : page,
-      )
+      if (direction === "earlier") {
+        const element = column.current!
+        fromBottom.current = element.scrollHeight - element.clientHeight - element.scrollTop
+      }
+      setTranscript(current => {
+        if (!current) return current
+        return direction === "earlier"
+          ? { ...current, first_index: page.first_index, earlier_cursor: page.earlier_cursor, messages: [...page.messages, ...current.messages] }
+          : { ...current, later_cursor: page.later_cursor, messages: [...current.messages, ...page.messages] }
+      })
     } catch (error) {
       if (!signal.aborted) {
         setError(errorText(error))
         setStale(error instanceof ArchiveError && error.status === 409)
       }
     } finally {
-      if (!signal.aborted) setLoadingMore(false)
+      if (!signal.aborted) setLoadingMore(undefined)
     }
   }
 
@@ -207,8 +242,15 @@ export const Conversation = memo(function Conversation({
                     <span className="session-status">{statusLabels[transcript.status]}</span>
                   </>
                 )}
+                {transcript.anchor_index && (
+                  <a href={sessionHref(sessionKey(transcript))} onClick={(event) => follow(event, sessionKey(transcript))}>
+                    Latest conversation
+                  </a>
+                )}
+                <TranscriptDownload key={transcript.revision} transcript={transcript} />
               </div>
-              {(transcript.parent_session || transcript.children) && (
+              <EvidenceSearch key={transcript.revision} transcript={transcript} onCitation={cite} />
+              {(transcript.parent_session || transcript.fork_session || transcript.children) && (
                 <nav className="conversation-lineage" aria-label="Related sessions">
                   {transcript.parent_session && (
                     <a
@@ -216,6 +258,11 @@ export const Conversation = memo(function Conversation({
                       onClick={(event) => follow(event, transcript.parent_session!)}
                     >
                       <span aria-hidden="true">↖</span> Parent session
+                    </a>
+                  )}
+                  {transcript.fork_session && (
+                    <a href={sessionHref(transcript.fork_session)} onClick={(event) => follow(event, transcript.fork_session!)}>
+                      <span aria-hidden="true">↖</span> Forked from
                     </a>
                   )}
                   {transcript.children && (
@@ -254,8 +301,10 @@ export const Conversation = memo(function Conversation({
               <button
                 className="subtle-button"
                 onClick={() => {
-                  if (transcript && !stale) void earlier()
-                  else reload()
+                  if (transcript && !stale && pageDirection.current) {
+                    void more(pageDirection.current)
+                  } else if (stale) reload()
+                  else setAttempt(attempt => attempt + 1)
                 }}
               >
                 {stale ? "Reload session" : "Try again"}
@@ -266,10 +315,10 @@ export const Conversation = memo(function Conversation({
         {transcript?.earlier_cursor && !stale && !error && (
           <button
             className="load-more subtle-button"
-            disabled={loadingMore}
-            onClick={() => void earlier()}
+            disabled={!!loadingMore || loading}
+            onClick={() => void more("earlier")}
           >
-            {loadingMore ? "Loading…" : "Show earlier messages"}
+            {loadingMore === "earlier" ? "Loading…" : "Show earlier messages"}
             <span aria-hidden="true">↑</span>
           </button>
         )}
@@ -280,7 +329,14 @@ export const Conversation = memo(function Conversation({
             target={target}
             signal={lifetime.current!.signal}
             reload={reload}
+            onCitation={cite}
           />
+        )}
+        {transcript?.later_cursor && !stale && !error && (
+          <button className="load-more subtle-button" disabled={!!loadingMore || loading} onClick={() => void more("later")}>
+            {loadingMore === "later" ? "Loading…" : "Show later messages"}
+            <span aria-hidden="true">↓</span>
+          </button>
         )}
         {transcript?.messages.length === 0 && (
           <p className="loading-note">No settled messages in this session yet.</p>

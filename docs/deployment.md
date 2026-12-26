@@ -15,6 +15,54 @@ Spool keeps sessions after they are deleted locally, so it may hold their only
 copy. Railway backs up the PostgreSQL volume daily, kept 6 days, and weekly,
 kept 27 days. Purged and expired content can remain in backups for up to 27 days.
 
+## Conversation timeline (migrations 15–16)
+
+Stop the previous writer before applying migrations 15–16. Migration 15
+holds a write lock on messages while it installs the capture triggers and
+queues the existing archive. Deploy the server and bundled reader before
+updating the plugin or CLI. The server projects from original records, including
+historical rows, and resumes pending work after a restart. The Docker image
+includes the projector; when running the binary elsewhere, set
+`SPOOL_TIMELINE_WORKER` to the compiled `scripts/timeline-worker.ts` executable.
+Check that discovery coverage catches up, then follow a historical result
+through its evidence to a verified export. Legacy clients still use the
+original search and read endpoints during evaluation.
+
+Rehearse startup, backfill, and concurrent search and capture on a
+representative copy with enough database and WAL headroom. A rollback must
+keep the writer that maintains archive metadata and rendering digests.
+Migration 16 rejects snapshots from older binaries, even if they have the
+exact migration files. Keep the citation-aware reader in the fallback:
+older assets ignore passage parameters and can open the wrong transcript.
+Set `SPOOL_TIMELINE_WORKER` to an empty string to pause the projector;
+already-indexed citations, capture, legacy reads, and verified exports stay available.
+Verify a write through the fallback, then check its title, passage and export
+after restarting the projector.
+
+To requeue a session's timeline or restore missing queue entries without
+changing its evidence or revision:
+
+```sh
+spool-server session rebuild-timeline "$SOURCE_UUID" "$SESSION_ID"
+```
+
+### Restore a database backup
+
+Before accepting writes to a restored database, reserve a new
+`SPOOL_REVISION_EPOCH` in the deployment's recovery record, outside PostgreSQL.
+Use a number higher than every epoch previously used by that archive;
+ordinary deployments start at `0`. Set it for `serve`, `migrate`, and operator
+commands that write to the restored archive, and keep it set in subsequent
+deployments. Stop the superseded writer before bringing the restored service
+online. Existing revisions keep their numbers. New allocations use the new
+range, so a link issued after the backup cannot point to a different capture
+after recovery. Once activated, the database rejects writers configured for
+an older epoch.
+
+Verify an export and follow a pinned link from the backup before resuming
+capture. Check that a citation issued after the backup fails rather than
+retargeting. PostgreSQL holds all accepted evidence, including packed details.
+
 ## Compressed details (migration 14)
 
 1. Before merging, retain a recovery image that writes plain columns and
