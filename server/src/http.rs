@@ -41,7 +41,7 @@ pub fn router(
     pool: PgPool,
     read: PgPool,
     search: PgPool,
-    discovery: PgPool,
+    discovery: crate::Discovery,
     reader: Option<Reader>,
 ) -> anyhow::Result<Router> {
     let mailbox = delivery::Mailbox::new(pool.clone());
@@ -93,7 +93,7 @@ pub fn router(
     // Keep reader activity writes separate from the read-only archive pool.
     let mut reader = Router::new()
         .merge(browse::reader_routes())
-        .layer(Extension(browse::SessionSearch(discovery)))
+        .layer(Extension(discovery))
         .merge(export::routes("/api/transcript-export"))
         .merge(artifacts::library::reader_routes(share_origin.is_some()))
         .merge(artifacts::content::reader_routes())

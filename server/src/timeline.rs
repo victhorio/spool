@@ -59,19 +59,45 @@ pub(crate) fn candidates(sql: &mut QueryBuilder<Postgres>, terms: &[String], sou
     sql.push(" GROUP BY t.source_id,t.session_id)");
 }
 
-pub(crate) fn latest_hit(sql: &mut QueryBuilder<Postgres>, terms: &[String], scope: &'static str) {
-    sql.push("(SELECT m.position,t.message_id,item.* FROM unnest(")
-        .push(scope)
-        .push(
-            ".message_ids) AS matching(message_id) JOIN messages m USING (message_id) \
-               JOIN timeline_entries t USING (source_id,session_id,message_id)",
-        );
+// Bare short terms such as `%ok%` don't narrow the trigram scan. If there is a
+// longer term, keep the shared index path so it can narrow the search.
+pub(crate) fn short_query(terms: &[String]) -> bool {
+    !terms.is_empty() && terms.iter().all(|term| term.chars().take(3).count() < 3)
+}
+
+/// Try a few sessions per requested result; never turn an archive-wide miss
+/// into thousands of session-level index lookups.
+pub(crate) fn short_probe_size(limit: usize) -> Option<usize> {
+    let size = (3 * (limit + 1)).min(200);
+    (size > limit).then_some(size)
+}
+
+pub(crate) fn latest_hit(
+    sql: &mut QueryBuilder<Postgres>,
+    terms: &[String],
+    scope: &'static str,
+    rank_first: bool,
+) {
+    sql.push("(SELECT m.position,t.message_id,item.* FROM ");
+    if rank_first {
+        sql.push("messages m");
+    } else {
+        sql.push("unnest(")
+            .push(scope)
+            .push(".message_ids) AS matching(message_id) JOIN messages m USING (message_id)");
+    }
+    sql.push(" JOIN timeline_entries t USING (source_id,session_id,message_id)");
     passage(sql, terms, false);
     sql.push(" WHERE m.source_id=")
         .push(scope)
         .push(".source_id AND m.session_id=")
         .push(scope)
-        .push(".session_id ORDER BY m.position DESC LIMIT 1)");
+        .push(".session_id");
+    if rank_first {
+        sql.push(" AND ");
+        prefilter(sql, terms);
+    }
+    sql.push(" ORDER BY m.position DESC LIMIT 1)");
 }
 
 #[derive(FromRow)]

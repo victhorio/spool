@@ -69,10 +69,11 @@ matches, with `coverage.pending` if entries are still queued and
 indexed. A pinned read can return `timeline_pending` while its passage is
 being rebuilt. A repository filter excludes sessions without a known repository.
 
-Discovery has its own read-only Postgres connection. Scoped search and legacy
-find share a separate connection. Search requests wait at most half a second
-for a connection. Machine search has a four-second server deadline including
-authentication. PostgreSQL bounds each search statement to three
+Short queries have a separate read-only Postgres connection, so an exhaustive
+short search can't occupy the regular discovery connection. Scoped search and
+legacy find share another connection. Search requests wait at most half a
+second for a connection. Machine search has a four-second server deadline
+including authentication. PostgreSQL bounds each search statement to three
 seconds, so a statement started late can finish cleaning up after the HTTP
 deadline. Transcript and artifact reads use the ordinary archive read pool.
 

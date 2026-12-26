@@ -23,8 +23,8 @@ use ring::{
 };
 use serde_json::{Value, json};
 use spool_server::{
-    Access, Reader, ShareOrigin, admin, connect, connect_discovery, connect_read, connect_search,
-    migrate, router,
+    Access, Discovery, Reader, ShareOrigin, admin, connect, connect_discovery, connect_read,
+    connect_search, migrate, router,
 };
 use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use tokio::{io::AsyncWriteExt, net::TcpStream, task::JoinHandle, time};
@@ -168,18 +168,12 @@ impl Drop for Team {
     }
 }
 
-fn app(
-    pool: &PgPool,
-    read: &PgPool,
-    search: &PgPool,
-    access: Access,
-    assets: &Assets,
-) -> axum::Router {
+fn app(pool: &PgPool, discovery: &Discovery, access: Access, assets: &Assets) -> axum::Router {
     router(
         pool.clone(),
-        read.clone(),
-        search.clone(),
-        search.clone(),
+        pool.clone(),
+        pool.clone(),
+        discovery.clone(),
         Some(Reader {
             access,
             assets: assets.0.clone(),
@@ -257,15 +251,17 @@ fn access_configuration() {
 async fn access_assertions_and_origin_guards() {
     let assets = Assets::new();
     let team = Team::start().await;
+    let url = "postgres://unused@127.0.0.1:1/unused";
     let pool = PgPoolOptions::new()
         .acquire_timeout(Duration::from_millis(500))
-        .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+        .connect_lazy(url)
         .unwrap();
+    let discovery = connect_discovery(url).unwrap();
     let missing = router(
         pool.clone(),
         pool.clone(),
         pool.clone(),
-        pool.clone(),
+        discovery.clone(),
         Some(Reader {
             access: team.access(),
             assets: assets.0.join("missing"),
@@ -274,7 +270,7 @@ async fn access_assertions_and_origin_guards() {
     )
     .unwrap_err();
     assert!(missing.to_string().contains("web assets missing"));
-    let (url, task) = serve(app(&pool, &pool, &pool, team.access(), &assets)).await;
+    let (url, task) = serve(app(&pool, &discovery, team.access(), &assets)).await;
     let client = team.client();
     for (path, content_type) in [
         ("/", "text/html"),
@@ -520,7 +516,7 @@ async fn access_assertions_and_origin_guards() {
 
     // Without a reachable certificate endpoint, assertions cannot be checked.
     let unreachable = Access::new("http://127.0.0.1:1", AUDIENCE).unwrap();
-    let (url, task) = serve(app(&pool, &pool, &pool, unreachable, &assets)).await;
+    let (url, task) = serve(app(&pool, &discovery, unreachable, &assets)).await;
     for _ in 0..2 {
         error(
             client.get(format!("{url}/")).send().await.unwrap(),
@@ -533,7 +529,7 @@ async fn access_assertions_and_origin_guards() {
     let _ = task.await;
 
     let (url, task) =
-        serve(router(pool.clone(), pool.clone(), pool.clone(), pool.clone(), None).unwrap()).await;
+        serve(router(pool.clone(), pool.clone(), pool.clone(), discovery, None).unwrap()).await;
     for path in ["/", "/index.html", "/api/sessions"] {
         let response = client.get(format!("{url}{path}")).send().await.unwrap();
         assert_eq!(

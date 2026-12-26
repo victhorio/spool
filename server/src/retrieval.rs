@@ -16,7 +16,7 @@ use sqlx::{
 use uuid::Uuid;
 
 use crate::{
-    CONSISTENT_READ, PAGE_BYTES, consistent_read,
+    CONSISTENT_READ, Discovery, PAGE_BYTES, consistent_read,
     delivery::{self, Status},
     detail,
     error::ApiError,
@@ -45,7 +45,7 @@ pub(crate) fn search_routes() -> Router<PgPool> {
         .route("/v1/agent/search", post(search))
 }
 
-pub(crate) fn discovery_routes() -> Router<PgPool> {
+pub(crate) fn discovery_routes() -> Router<Discovery> {
     Router::new().route("/v1/agent/discover", post(discover))
 }
 
@@ -253,18 +253,168 @@ fn passage_hit(reader: &ReaderUrl, entry: &str, passage: Passage, excerpt: Strin
 }
 
 async fn find(State(pool): State<PgPool>, request: Request) -> Result<Json<Value>, ApiError> {
-    find_sessions(pool, request, false).await
+    find_sessions(&pool, None, request).await
 }
 
-async fn discover(State(pool): State<PgPool>, request: Request) -> Result<Json<Value>, ApiError> {
-    find_sessions(pool, request, true).await
+async fn discover(
+    State(discovery): State<Discovery>,
+    request: Request,
+) -> Result<Json<Value>, ApiError> {
+    find_sessions(&discovery.indexed, Some(&discovery.short), request).await
+}
+
+const FIND_ORDER: &str =
+    " ORDER BY s.score DESC, s.activity DESC, s.source_id DESC, s.session_id DESC";
+
+fn find_before(sql: &mut QueryBuilder<Postgres>, after: &FindKey) {
+    sql.push("(s.score, s.activity, s.source_id, s.session_id) < (")
+        .push_bind(after.score)
+        .push(", ")
+        .push_bind(after.activity)
+        .push(", ")
+        .push_bind(after.source)
+        .push(", ")
+        .push_bind(after.session.clone())
+        .push(")");
+}
+
+fn find_sql(
+    query: &Find,
+    terms: &[String],
+    after: Option<&FindKey>,
+    limit: usize,
+    discovery: bool,
+    probe: Option<usize>,
+) -> QueryBuilder<Postgres> {
+    let content_search = discovery && !terms.is_empty();
+    let shortlist = content_search && probe.is_none();
+    let mut sql = QueryBuilder::new("");
+    if shortlist {
+        timeline::candidates(&mut sql, terms, None);
+        sql.push(", ");
+    } else {
+        sql.push("WITH ");
+    }
+    sql.push(if content_search {
+        "ranked AS MATERIALIZED ("
+    } else {
+        "ranked AS ("
+    });
+    sql.push("SELECT s.source_id,sources.alias,s.session_id,s.parent_id,s.fork_id,s.revision,s.repository,s.captured_at, ");
+    sql.push(if discovery {
+        "coalesce(s.archive_title,s.session_id) AS title, coalesce(s.archive_activity,"
+    } else {
+        "s.retrieval_title AS title, coalesce(s.activity,"
+    })
+    .push(concat!(
+        "(extract(epoch FROM s.received_at)*1000)::bigint) AS activity, ",
+        delivery::status!(),
+        " AS status, "
+    ));
+    if terms.is_empty() {
+        sql.push("0");
+    } else {
+        sql.push("CASE WHEN ");
+        metadata_matches(&mut sql, terms, discovery);
+        sql.push(" THEN 2 ELSE 1 END");
+    }
+    sql.push("::integer AS score");
+    if shortlist {
+        sql.push(", candidate.message_ids");
+    }
+    sql.push(" FROM sessions s JOIN sources ON sources.id = s.source_id");
+    if shortlist {
+        sql.push(" LEFT JOIN content_candidates candidate USING (source_id,session_id)");
+    }
+    sql.push(" WHERE s.deleted_at IS NULL");
+    if !discovery {
+        sql.push(" AND s.retrieval_title IS NOT NULL");
+    }
+    if let Some(repository) = &query.repository {
+        sql.push(" AND s.repository = ")
+            .push_bind(repository.clone());
+    }
+    if !terms.is_empty() && probe.is_none() {
+        sql.push(" AND (");
+        metadata_matches(&mut sql, terms, discovery);
+        if content_search {
+            sql.push(" OR candidate.session_id IS NOT NULL)");
+        } else {
+            sql.push(" OR EXISTS (SELECT 1 FROM messages m WHERE m.source_id = s.source_id AND m.session_id = s.session_id AND ");
+            matches(&mut sql, legacy::column(query.include_tools), terms);
+            sql.push("))");
+        }
+    }
+    if content_search {
+        // PostgreSQL 17 can preserve the materialized rank through the lateral
+        // check, so a page need only open enough candidates to fill its limit.
+        sql.push(" ORDER BY score DESC, activity DESC, s.source_id DESC, s.session_id DESC)");
+        if let Some(size) = probe {
+            sql.push(", probe AS MATERIALIZED (SELECT * FROM ranked s");
+            if let Some(after) = after {
+                sql.push(" WHERE ");
+                find_before(&mut sql, after);
+            }
+            sql.push(FIND_ORDER)
+                .push(" LIMIT ")
+                .push_bind(size as i64)
+                .push(")");
+        }
+        sql.push(", page AS (SELECT s.*, hit.position AS hit_position, hit.byte_offset AS hit_offset, \
+                     hit.excerpt AS hit_excerpt, hit.message_id AS hit_id, hit.kind AS hit_kind, hit.part AS hit_part, \
+                     hit.fingerprint AS hit_fingerprint FROM ")
+            .push(if probe.is_some() { "probe" } else { "ranked" })
+            .push(" s LEFT JOIN LATERAL ");
+        timeline::latest_hit(&mut sql, terms, "s", probe.is_some());
+        sql.push(" hit ON true WHERE (s.score=2 OR hit.message_id IS NOT NULL)");
+    } else {
+        sql.push("), page AS (SELECT * FROM ranked s");
+    }
+    if let Some(after) = after.filter(|_| probe.is_none()) {
+        sql.push(if content_search { " AND " } else { " WHERE " });
+        find_before(&mut sql, after);
+    }
+    sql.push(FIND_ORDER)
+        .push(" LIMIT ")
+        .push_bind(limit as i64 + 1);
+    sql.push(concat!(
+        ") SELECT s.source_id,s.alias,s.session_id,s.parent_id,s.fork_id,s.revision,s.repository, \
+         s.captured_at,s.title,s.activity,s.status,s.score, \
+         (SELECT count(*) FROM messages m WHERE m.source_id = s.source_id \
+         AND m.session_id = s.session_id) AS message_count, ",
+        reference::shared!("s"),
+        " AS shared"
+    ));
+    if terms.is_empty() {
+        sql.push(
+            ", NULL::integer AS hit_position, NULL::bigint AS hit_offset, NULL::text AS hit_excerpt, \
+             NULL::text AS hit_id, NULL::text AS hit_kind, NULL::integer AS hit_part, NULL::bytea AS hit_fingerprint FROM page s",
+        );
+    } else if content_search {
+        sql.push(
+            ", s.hit_position,s.hit_offset,s.hit_excerpt,s.hit_id,s.hit_kind,s.hit_part,s.hit_fingerprint FROM page s",
+        );
+    } else {
+        sql.push(
+            ", hit.position AS hit_position, hit.hit_offset, hit.hit_excerpt, \
+             NULL::text AS hit_id, NULL::text AS hit_kind, NULL::integer AS hit_part, NULL::bytea AS hit_fingerprint FROM page s LEFT JOIN LATERAL \
+            (SELECT m.position, evidence.hit_offset, evidence.hit_excerpt FROM messages m",
+        );
+        legacy::passage(&mut sql, &terms[0], query.include_tools);
+        sql.push(" WHERE m.source_id = s.source_id AND m.session_id = s.session_id AND ");
+        matches(&mut sql, legacy::column(query.include_tools), terms);
+        sql.push(" ORDER BY m.position DESC LIMIT 1) hit ON true");
+    }
+    sql.push(FIND_ORDER);
+    sql
 }
 
 async fn find_sessions(
-    pool: PgPool,
+    pool: &PgPool,
+    short_discovery: Option<&PgPool>,
     request: Request,
-    discovery: bool,
 ) -> Result<Json<Value>, ApiError> {
+    let discovery = short_discovery.is_some();
     let reader = ReaderUrl::from_headers(request.headers())?;
     let (query, after) = match request::json(request, MAX_BODY).await? {
         Input::Initial(query) => (query, None),
@@ -304,127 +454,13 @@ async fn find_sessions(
     {
         return Err(ApiError::malformed());
     }
-    let content_search = discovery && !terms.is_empty();
-    let mut sql = QueryBuilder::new("");
-    if content_search {
-        timeline::candidates(&mut sql, &terms, None);
-        sql.push(", ");
-    } else {
-        sql.push("WITH ");
-    }
-    sql.push(if content_search {
-        "ranked AS MATERIALIZED ("
-    } else {
-        "ranked AS ("
-    });
-    sql.push("SELECT s.source_id,sources.alias,s.session_id,s.parent_id,s.fork_id,s.revision,s.repository,s.captured_at, ");
-    sql.push(if discovery {
-        "coalesce(s.archive_title,s.session_id) AS title, coalesce(s.archive_activity,"
-    } else {
-        "s.retrieval_title AS title, coalesce(s.activity,"
-    })
-    .push(concat!(
-        "(extract(epoch FROM s.received_at)*1000)::bigint) AS activity, ",
-        delivery::status!(),
-        " AS status, "
-    ));
-    if terms.is_empty() {
-        sql.push("0");
-    } else {
-        sql.push("CASE WHEN ");
-        metadata_matches(&mut sql, &terms, discovery);
-        sql.push(" THEN 2 ELSE 1 END");
-    }
-    sql.push("::integer AS score");
-    if content_search {
-        sql.push(", candidate.message_ids");
-    }
-    sql.push(" FROM sessions s JOIN sources ON sources.id = s.source_id");
-    if content_search {
-        sql.push(" LEFT JOIN content_candidates candidate USING (source_id,session_id)");
-    }
-    sql.push(" WHERE s.deleted_at IS NULL");
-    if !discovery {
-        sql.push(" AND s.retrieval_title IS NOT NULL");
-    }
-    if let Some(repository) = &query.repository {
-        sql.push(" AND s.repository = ")
-            .push_bind(repository.clone());
-    }
-    if !terms.is_empty() {
-        sql.push(" AND (");
-        metadata_matches(&mut sql, &terms, discovery);
-        if content_search {
-            sql.push(" OR candidate.session_id IS NOT NULL)");
-        } else {
-            sql.push(" OR EXISTS (SELECT 1 FROM messages m WHERE m.source_id = s.source_id AND m.session_id = s.session_id AND ");
-            matches(&mut sql, legacy::column(query.include_tools), &terms);
-            sql.push("))");
-        }
-    }
-    if content_search {
-        // PostgreSQL 17 can preserve the materialized rank through the lateral
-        // check, so a page need only open enough candidates to fill its limit.
-        sql.push(" ORDER BY score DESC, activity DESC, s.source_id DESC, s.session_id DESC), \
-                  page AS (SELECT s.*, hit.position AS hit_position, hit.byte_offset AS hit_offset, \
-                     hit.excerpt AS hit_excerpt, hit.message_id AS hit_id, hit.kind AS hit_kind, hit.part AS hit_part, \
-                     hit.fingerprint AS hit_fingerprint \
-                  FROM ranked s LEFT JOIN LATERAL ");
-        timeline::latest_hit(&mut sql, &terms, "s");
-        sql.push(" hit ON true WHERE (s.score=2 OR hit.message_id IS NOT NULL)");
-    } else {
-        sql.push("), page AS (SELECT * FROM ranked s");
-    }
-    if let Some(after) = after {
-        sql.push(if content_search { " AND " } else { " WHERE " })
-            .push("(s.score, s.activity, s.source_id, s.session_id) < (")
-            .push_bind(after.score)
-            .push(", ")
-            .push_bind(after.activity)
-            .push(", ")
-            .push_bind(after.source)
-            .push(", ")
-            .push_bind(after.session)
-            .push(")");
-    }
-    const ORDER: &str =
-        " ORDER BY s.score DESC, s.activity DESC, s.source_id DESC, s.session_id DESC";
-    sql.push(ORDER).push(" LIMIT ").push_bind(limit as i64 + 1);
-    sql.push(concat!(
-        ") SELECT s.source_id,s.alias,s.session_id,s.parent_id,s.fork_id,s.revision,s.repository, \
-         s.captured_at,s.title,s.activity,s.status,s.score, \
-         (SELECT count(*) FROM messages m WHERE m.source_id = s.source_id \
-         AND m.session_id = s.session_id) AS message_count, ",
-        reference::shared!("s"),
-        " AS shared"
-    ));
-    if terms.is_empty() {
-        sql.push(
-            ", NULL::integer AS hit_position, NULL::bigint AS hit_offset, NULL::text AS hit_excerpt, \
-             NULL::text AS hit_id, NULL::text AS hit_kind, NULL::integer AS hit_part, NULL::bytea AS hit_fingerprint FROM page s",
-        );
-    } else if content_search {
-        sql.push(
-            ", s.hit_position,s.hit_offset,s.hit_excerpt,s.hit_id,s.hit_kind,s.hit_part,s.hit_fingerprint FROM page s",
-        );
-    } else {
-        sql.push(
-            ", hit.position AS hit_position, hit.hit_offset, hit.hit_excerpt, \
-             NULL::text AS hit_id, NULL::text AS hit_kind, NULL::integer AS hit_part, NULL::bytea AS hit_fingerprint FROM page s LEFT JOIN LATERAL \
-            (SELECT m.position, evidence.hit_offset, evidence.hit_excerpt FROM messages m",
-        );
-        legacy::passage(&mut sql, &terms[0], query.include_tools);
-        sql.push(" WHERE m.source_id = s.source_id AND m.session_id = s.session_id AND ");
-        matches(&mut sql, legacy::column(query.include_tools), &terms);
-        sql.push(" ORDER BY m.position DESC LIMIT 1) hit ON true");
-    }
-    sql.push(ORDER);
     let operation = if terms.is_empty() {
         "retrieval.recent"
     } else {
         "retrieval.find"
     };
-    let mut connection = search_connection(&pool, operation).await?;
+    let short = short_discovery.filter(|_| timeline::short_query(&terms));
+    let mut connection = search_connection(short.unwrap_or(pool), operation).await?;
     let coverage = if discovery {
         search_query("timeline.coverage", sqlx::query_as(
             "SELECT count(*) AS total_sessions, count(*) FILTER (WHERE archive_title IS NOT NULL AND NOT EXISTS ( \
@@ -436,11 +472,22 @@ async fn find_sessions(
     } else {
         legacy::coverage(&mut connection).await?
     };
-    let rows = search_query(
+    let probe = short.and_then(|_| timeline::short_probe_size(limit));
+    let mut sql = find_sql(&query, &terms, after.as_ref(), limit, discovery, probe);
+    let mut rows = search_query(
         operation,
         sql.build_query_as::<FindRow>().fetch_all(&mut *connection),
     )
     .await?;
+    // A probe page needs the extra row to know that it has a continuation.
+    if probe.is_some() && rows.len() <= limit {
+        let mut sql = find_sql(&query, &terms, after.as_ref(), limit, discovery, None);
+        rows = search_query(
+            operation,
+            sql.build_query_as::<FindRow>().fetch_all(&mut *connection),
+        )
+        .await?;
+    }
     drop(connection);
     let mut response = json!({"sessions": [], "coverage": coverage, "next_cursor": null});
     let mut last_cursor = None;

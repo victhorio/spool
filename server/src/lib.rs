@@ -74,8 +74,25 @@ pub fn connect_search(database_url: &str) -> anyhow::Result<PgPool> {
     search_pool(database_url, "spool_search")
 }
 
-pub fn connect_discovery(database_url: &str) -> anyhow::Result<PgPool> {
-    search_pool(database_url, "spool_discovery")
+/// Both discovery paths are read-only. An exhaustive short query cannot hold
+/// the connection used by ordinary indexed discovery.
+#[derive(Clone)]
+pub struct Discovery {
+    indexed: PgPool,
+    short: PgPool,
+}
+
+impl Discovery {
+    pub async fn close(&self) {
+        tokio::join!(self.indexed.close(), self.short.close());
+    }
+}
+
+pub fn connect_discovery(database_url: &str) -> anyhow::Result<Discovery> {
+    Ok(Discovery {
+        indexed: search_pool(database_url, "spool_discovery")?,
+        short: search_pool(database_url, "spool_short_discovery")?,
+    })
 }
 
 fn search_pool(database_url: &str, name: &str) -> anyhow::Result<PgPool> {

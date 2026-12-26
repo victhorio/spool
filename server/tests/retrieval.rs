@@ -4,7 +4,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use spool_server::{admin, connect, connect_read, migrate, router};
+use spool_server::{admin, connect, connect_discovery, connect_read, migrate, router};
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
@@ -187,12 +187,13 @@ async fn private_repository_search_and_bounded_evidence() {
         let b = admin::add_source(&pool, "synthetic desktop").await.unwrap();
         let read = connect_read(database_url.as_str()).await.unwrap();
         let search = spool_server::connect_search(database_url.as_str()).unwrap();
+        let discovery = connect_discovery(database_url.as_str()).unwrap();
         let (url, task) = serve(
             router(
                 pool.clone(),
                 read.clone(),
                 search.clone(),
-                search.clone(),
+                discovery.clone(),
                 None,
             )
             .unwrap(),
@@ -213,6 +214,7 @@ async fn private_repository_search_and_bounded_evidence() {
         aliases_and_compact_cursors(&harness, &a, &b).await;
         bounded_detail_work(&harness, &a).await;
         task.abort();
+        discovery.close().await;
         search.close().await;
         read.close().await;
         pool.close().await;

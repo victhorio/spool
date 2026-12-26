@@ -105,6 +105,12 @@ test("discover mid-turn speech, find scoped tool evidence and download its pinne
   await hit.click()
   const cited = page.getByLabel("Cited passage")
   await expect(cited).toContainText("Café 東京")
+  const short = await page.request.get(`/api/sessions?${new URLSearchParams({ q: "東京", source: sources.studio!.source_id })}`)
+  expect(short.ok()).toBe(true)
+  const shortHit = (await short.json()).sessions.find((session: { session_id: string }) => session.session_id === "ses_reader")
+  expect(shortHit).toMatchObject({
+    hit: { passage: new URL(page.url()).searchParams.get("passage") },
+  })
   await expect(page.locator(".linked").filter({ has: cited })).toBeVisible()
   await expect(page.locator('[data-message-id="message-response"]')).not.toHaveClass(/linked/)
   const draft = page.getByRole("textbox", { name: "Message" })

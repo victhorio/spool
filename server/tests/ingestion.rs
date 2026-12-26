@@ -3,7 +3,7 @@ use std::{process::Command, time::Duration};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use spool_server::{connect, migrate, router};
+use spool_server::{connect, connect_discovery, migrate, router};
 use sqlx::{AssertSqlSafe, PgPool, Row};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
@@ -200,7 +200,8 @@ async fn postgres_http_contract() {
     migrate(&pool).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let app = router(pool.clone(), pool.clone(), pool.clone(), pool.clone(), None).unwrap();
+    let discovery = connect_discovery(url.as_str()).unwrap();
+    let app = router(pool.clone(), pool.clone(), pool.clone(), discovery, None).unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let harness = Harness {
         pool: pool.clone(),

@@ -19,7 +19,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 use crate::{
-    consistent_read,
+    Discovery, consistent_read,
     delivery::{self, Status},
     detail,
     error::ApiError,
@@ -29,9 +29,6 @@ use crate::{
     request::{self, Path, Query},
     timeline,
 };
-
-#[derive(Clone)]
-pub(crate) struct SessionSearch(pub PgPool);
 
 /// Mounted only in the reader, behind Cloudflare Access; reads only.
 pub(crate) fn reader_routes() -> Router<PgPool> {
@@ -258,7 +255,7 @@ struct Sessions {
 
 async fn sessions(
     State(pool): State<PgPool>,
-    Extension(search_pool): Extension<SessionSearch>,
+    Extension(discovery): Extension<Discovery>,
     Query(query): Query<SessionQuery>,
 ) -> Result<Json<Sessions>, ApiError> {
     let limit = page::limit(query.limit, 50, 500)?;
@@ -275,7 +272,7 @@ async fn sessions(
     let normalized = search.to_lowercase();
     let mut rows = if let Ok(terms) = request::terms(search) {
         search_sessions(
-            &search_pool.0,
+            &discovery,
             query.source,
             after.as_ref(),
             &normalized,
@@ -357,13 +354,19 @@ async fn recent_sessions(
 }
 
 async fn search_sessions(
-    pool: &PgPool,
+    discovery: &Discovery,
     source: Option<Uuid>,
     after: Option<&SessionOrder>,
     normalized: &str,
     terms: &[String],
     limit: u16,
 ) -> Result<Vec<SessionRow>, ApiError> {
+    let short = timeline::short_query(terms);
+    let pool = if short {
+        &discovery.short
+    } else {
+        &discovery.indexed
+    };
     let mut tx = consistent_read(pool).await?;
     let mut inventory = QueryBuilder::new(
         "SELECT s.source_id,s.session_id,s.info::text,s.received_at,sources.label",
@@ -398,28 +401,68 @@ async fn search_sessions(
         return Ok(Vec::new());
     }
     order.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let mut probe = None;
+    if short && let Some(size) = timeline::short_probe_size(usize::from(limit)) {
+        let size = order.len().min(size);
+        let rows = search_page(&mut tx, source, &order[..size], terms, limit, true).await?;
+        if rows.len() > usize::from(limit) || size == order.len() {
+            probe = Some(rows);
+        }
+    }
+    let rows = match probe {
+        Some(rows) => rows,
+        None => search_page(&mut tx, source, &order, terms, limit, false).await?,
+    };
+    tx.commit()
+        .await
+        .map_err(ApiError::database("browse.search_commit"))?;
+    Ok(rows)
+}
+
+async fn search_page(
+    connection: &mut PgConnection,
+    source: Option<Uuid>,
+    order: &[(SessionOrder, bool)],
+    terms: &[String],
+    limit: u16,
+    rank_first: bool,
+) -> Result<Vec<SessionRow>, ApiError> {
     let mut sources = Vec::with_capacity(order.len());
     let mut sessions = Vec::with_capacity(order.len());
     let mut matched_metadata = Vec::with_capacity(order.len());
     for ((_, source, session), matches) in order {
-        sources.push(source);
-        sessions.push(session);
-        matched_metadata.push(matches);
+        sources.push(*source);
+        sessions.push(session.as_str());
+        matched_metadata.push(*matches);
     }
     let mut sql = QueryBuilder::new("");
-    timeline::candidates(&mut sql, terms, source);
-    sql.push(", ranked AS MATERIALIZED (SELECT ranked.*,candidate.message_ids FROM unnest(")
+    if rank_first {
+        sql.push("WITH ");
+    } else {
+        timeline::candidates(&mut sql, terms, source);
+        sql.push(", ");
+    }
+    sql.push("ranked AS MATERIALIZED (SELECT ranked.*");
+    if !rank_first {
+        sql.push(", candidate.message_ids");
+    }
+    sql.push(" FROM unnest(")
         .push_bind(sources)
         .push("::uuid[],")
         .push_bind(sessions)
         .push("::text[],")
         .push_bind(matched_metadata)
-        .push("::boolean[]) WITH ORDINALITY AS ranked(source_id,session_id,metadata,ordinal) \
-               LEFT JOIN content_candidates candidate USING (source_id,session_id) \
-               WHERE ranked.metadata OR candidate.message_ids IS NOT NULL ORDER BY ranked.ordinal), \
-               page AS MATERIALIZED (SELECT ranked.source_id,ranked.session_id,ranked.ordinal,latest.* \
-                  FROM ranked LEFT JOIN LATERAL ");
-    timeline::latest_hit(&mut sql, terms, "ranked");
+        .push("::boolean[]) WITH ORDINALITY AS ranked(source_id,session_id,metadata,ordinal) ");
+    if !rank_first {
+        sql.push(
+            "LEFT JOIN content_candidates candidate USING (source_id,session_id) \
+             WHERE ranked.metadata OR candidate.message_ids IS NOT NULL ",
+        );
+    }
+    sql.push("ORDER BY ranked.ordinal), \
+                page AS MATERIALIZED (SELECT ranked.source_id,ranked.session_id,ranked.ordinal,latest.* \
+                   FROM ranked LEFT JOIN LATERAL ");
+    timeline::latest_hit(&mut sql, terms, "ranked", rank_first);
     sql.push(" latest ON true WHERE ranked.metadata OR latest.message_id IS NOT NULL \
               ORDER BY ranked.ordinal LIMIT ")
         .push_bind(i64::from(limit) + 1)
@@ -432,15 +475,10 @@ async fn search_sessions(
              FROM page hit JOIN sessions s USING (source_id,session_id) JOIN sources ON sources.id = s.source_id \
              ORDER BY hit.ordinal",
         );
-    let rows = sql
-        .build_query_as::<SessionRow>()
-        .fetch_all(&mut *tx)
+    sql.build_query_as::<SessionRow>()
+        .fetch_all(connection)
         .await
-        .map_err(ApiError::database("browse.search_sessions"))?;
-    tx.commit()
-        .await
-        .map_err(ApiError::database("browse.search_commit"))?;
-    Ok(rows)
+        .map_err(ApiError::database("browse.search_sessions"))
 }
 
 #[derive(Serialize)]

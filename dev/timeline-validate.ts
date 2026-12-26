@@ -31,13 +31,13 @@ try {
   const collectorOnly = "Collector-only zircon rendering"
   const evidence = "… raw-tool-needle 🚀\n" + "captured details\n".repeat(2500)
   const messages = [
-    { id: "prompt", type: "user", text: "Investigate the skyline revision. Review Cobalt.", files: [{ type: "file", data: "aGVsbG8=" }] },
+    { id: "prompt", type: "user", text: "Investigate the skyline revision. Review Cobalt: s9 r8.", files: [{ type: "file", data: "aGVsbG8=" }] },
     { id: "mid-turn", type: "assistant", content: [
-      { type: "text", text: "The skyline has a gating condition." },
+      { type: "text", text: "The skyline has a gating condition. S9." },
       { type: "tool", id: "shell-1", name: "shell", state: { status: "completed", input: "inspect", content: [{ type: "text", text: evidence }] } },
       { type: "text", text: "Progress continues across the boundary. " + "📎 ".repeat(14000) + "Later speech zephyr." },
       { type: "tool", id: "delegate-1", name: "subagent", state: {
-        status: "completed", input: { description: "Cobalt replica audit" }, metadata: { sessionID: "child", status: "running" },
+        status: "completed", input: { description: "Cobalt replica audit R8" }, metadata: { sessionID: "child", status: "running" },
         content: [{ type: "text", text: "Delegation tool output fixture" }],
       } },
     ] },
@@ -66,7 +66,7 @@ try {
   }
 
   await capture(null, messages)
-  await capture(null, [{ id: "foreign", type: "user", text: "A different source" }], undefined, other.token)
+  await capture(null, [{ id: "foreign", type: "user", text: "A different source. R8." }], undefined, other.token)
   const discover = async (query: string) => {
     const result = JSON.parse(await requestReader(archive, "find", { query }, { timeline: true }))
     assert(!result.error, JSON.stringify(result))
@@ -113,6 +113,18 @@ try {
   assert.deepEqual(await discover("raw-tool-needle"), [])
   assert.deepEqual(await discover("unsearchable handoff"), [])
   assert.deepEqual(await discover("gating Cobalt"), [], "A shortlist candidate is not an exact hit")
+  assert.equal((await discover("S9"))[0]?.match.entry, "mid-turn")
+  assert.equal((await discover("s9 r8"))[0]?.match.entry, "prompt", "Short terms cannot be stitched across speech and an event")
+  assert.equal((await discover("s9 Cobalt"))[0]?.match.entry, "prompt")
+  assert.deepEqual(await discover("%_"), [], "Wildcard characters are literal")
+  const firstShortPage = await waitFor("short discovery continuation", async () => {
+    const page = JSON.parse(await requestReader(archive, "find", { query: "r8", limit: 1 }, { timeline: true }))
+    assert(!page.error, JSON.stringify(page))
+    return page.next_cursor ? page : undefined
+  })
+  const lastShortPage = JSON.parse(await requestReader(archive, "find", { cursor: firstShortPage.next_cursor }, { timeline: true }))
+  assert.equal(lastShortPage.next_cursor, null)
+  assert.deepEqual([...firstShortPage.sessions, ...lastShortPage.sessions], await discover("r8"))
   assert.equal((await discover("skyline Cobalt"))[0]?.match.entry, "prompt", "Skip the newer candidate that only matches across an event boundary")
   assert.equal((await discover("Cobalt audit"))[0]?.match.kind, "delegation_call")
   assert.equal((await discover("delegation cancelled"))[0]?.match.kind, "delegation_report")
