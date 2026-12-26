@@ -1,5 +1,5 @@
-import type { Conversation } from "../../plugin/src/outline"
-import type { TimelineItem } from "../../plugin/src/timeline"
+import type { Conversation } from "../../transcript/outline"
+import type { TimelineItem } from "../../transcript/timeline"
 
 export type Document = Record<string, unknown>
 

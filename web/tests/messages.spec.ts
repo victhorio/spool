@@ -1,8 +1,7 @@
 import { expect, test } from "@playwright/test"
 import path from "node:path"
-import { conversation, conversationLog, logSteps } from "../../dev/antigravity"
-import { transcript } from "../../plugin/src/antigravity"
-import { projectRetrieval } from "../../plugin/src/projection"
+import { conversation, flightTranscript } from "../../dev/antigravity"
+import { projectRetrieval } from "../../transcript/projection"
 import { envelope, fixtures } from "./fixtures"
 
 const sources: Record<string, { source_id: string; token: string }> = JSON.parse(
@@ -18,18 +17,18 @@ interface Delivery {
   from: { session: string; source: string } | null
 }
 
-/** The studio machine's plugin polling: its heartbeat, which also collects its messages. */
+/** Announce studio's presence and collect the owner's message. */
 async function poll(running: string[]): Promise<Delivery[]> {
-  const response = await fetch(`${server}/v1/poll`, {
+  const response = await fetch(`${server}/v1/delivery/poll`, {
     method: "POST",
     headers: {
       authorization: `Bearer ${sources.studio!.token}`,
       "content-type": "application/json",
     },
-    body: JSON.stringify({ running, delivered: [] }),
+    body: JSON.stringify({ running, starts_enabled: false, model_selection: true, outcomes: [] }),
   })
   expect(response.status).toBe(200)
-  return ((await response.json()) as { messages: Delivery[] }).messages
+  return ((await response.json()) as { commands: Delivery[] }).commands
 }
 
 test("the owner messages a running session, and only sessions on online machines", async ({
@@ -63,9 +62,10 @@ test("the owner messages a running session, and only sessions on online machines
   await message.press("ControlOrMeta+Enter")
   await expect(page.getByRole("status").filter({ hasText: "Sent." })).toBeVisible()
   await expect(message).toHaveValue("")
-  expect(await collected).toEqual([
+  expect(await collected).toMatchObject([
     {
       id: expect.any(String),
+      kind: "message",
       session: "ses_security",
       text: "Please rerun the checks.\nThen report back.",
       from: null,
@@ -80,10 +80,7 @@ test("the owner messages a running session, and only sessions on online machines
 for (const [index, format] of ["raw", "before-outline", "current"].entries()) {
   test(`Antigravity preserves labels, errors and paired results (${format})`, async ({ page, request }) => {
     const id = conversation.slice(0, -1) + index
-    const log = conversationLog + logSteps({
-      step_index: 5, type: "ERROR_MESSAGE", status: "ERROR", content: "Flight interrupted.",
-    })
-    const { info, messages } = transcript(id, log, "/synthetic/projects/flight")
+    const { info, messages } = flightTranscript(id)
     const retrieval = projectRetrieval({ info, messages }, messages, null)
     if (format === "before-outline") for (const message of retrieval.messages) delete message.outline
     const response = await request.post(`${process.env.SPOOL_INGEST_URL}/v1/sync/sessions/${id}/snapshot`, {

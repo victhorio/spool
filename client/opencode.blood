@@ -1,0 +1,129 @@
+namespace spool
+
+priv struct OpenCode {
+    endpoint: Endpoint,
+    version: str,
+}
+
+@derive(std.Json)
+priv struct Model {
+    providerID: str,
+    id: str,
+    @std.Json(omit_empty)
+    variant: Option<str>,
+}
+
+priv fn listed_model(mut catalog: std.json.Cursor, model: Model) -> bool fails { std.json.Bad } {
+    while (catalog.next_elem()?) is .Some(candidate) {
+        if candidate.field("providerID")?.as_str()? != model.providerID ||
+            candidate.field("id")?.as_str()? != model.id ||
+            !candidate.field("enabled")?.as_bool()? { continue }
+        let .Some(variant) = model.variant else { return true }
+        if variant == "default" { return true }
+        let variants = candidate.field("variants")?
+        while (variants.next_elem()?) is .Some(item) {
+            if item.field("id")?.as_str()? == variant { return true }
+        }
+    }
+    false
+}
+
+priv fn model_available(http: u64, service: OpenCode, directory: str, model: Model,
+    deadline: u64, model_deadline: u64) -> bool
+    needs { Native, std.sys.Clock } fails { Unavailable, std.Malformed, std.json.Bad } {
+    let path = "/api/model?location%5Bdirectory%5D=${escape(directory)}&types=chat"
+    let now = std.sys.Clock.now()
+    let warm_until = std.num.min(now + 2000000000, now + (remaining(deadline)? / 2) * 1000000)
+    while true {
+        let reply = request(http, service.endpoint, "GET", path, [], remaining(deadline)?, 8 * 1024 * 1024)?
+        if !success(reply.status) { fail Unavailable {} }
+        let catalog = std.json.Cursor.new(reply.body).field("data")?
+        if listed_model(mut catalog, model)? { return true }
+        let checked_at = std.sys.Clock.now()
+        if checked_at >= model_deadline { return false }
+        if checked_at >= warm_until { break }
+        // A cold Location can initially report a partial catalog.
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+    fail Unavailable {}
+}
+
+priv fn session_path(id: str) -> str { "/api/session/${escape(id)}" }
+
+priv fn export_session(http: u64, service: OpenCode, id: str) -> Reply
+    needs { Native } fails { Unavailable, std.Malformed } {
+    request(http, service.endpoint, "GET", "/api/experimental/session/${escape(id)}/export", [],
+        30000, SNAPSHOT_LIMIT + 1024)?
+}
+
+priv fn session_info(http: u64, service: OpenCode, id: str) -> Reply
+    needs { Native } fails { Unavailable, std.Malformed } {
+    request(http, service.endpoint, "GET", session_path(id), [], 15000, SNAPSHOT_LIMIT)?
+}
+
+priv fn message_page(http: u64, service: OpenCode, id: str, limit: u64, cursor: str) -> Reply
+    needs { Native } fails { Unavailable, std.Malformed } {
+    let page = if cursor.is_empty() { "order=asc" } else { "cursor=${escape(cursor)}" }
+    request(http, service.endpoint, "GET", "${session_path(id)}/message?limit=$limit&$page", [],
+        30000, SNAPSHOT_LIMIT + 4096)?
+}
+
+priv fn sequence(http: u64, service: OpenCode, id: str) -> Option<u64>
+    needs { Native } fails { Unavailable, std.Malformed, std.json.Bad } {
+    // Ask for no history. The final log.synced SSE record gives the durable head.
+    let path = "/api/experimental/session/${escape(id)}/log?after=9007199254740991&follow=false"
+    let reply = request(http, service.endpoint, "GET", path, [], 15000, 16384)?
+    if reply.status == 404 { return .None }
+    if !success(reply.status) { fail Unavailable {} }
+    let text = std.text.from_utf8_slice(reply.body)?
+    for line in text.lines() {
+        if !line.starts_with("data:") { continue }
+        let record = std.json.Cursor.new(line[5..line.len()])
+        if record.field("type")?.as_str()? == "log.synced" && record.field("aggregateID")?.as_str()? == id {
+            return .Some(record.field("seq")?.as_u64()?)
+        }
+    }
+    fail Unavailable {}
+}
+
+priv fn discover(http: u64, config: Config) -> OpenCode needs { Native, std.sys.Fs }
+    fails { Unavailable, std.Malformed, std.json.Bad, std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(config.registration, 16384)?
+    let reg = std.json.Cursor.new(bytes.view_of())
+    let endpoint = Endpoint { base: reg.field("url")?.as_str()?, auth: reg.str_or("password", "")?, local: true }
+    if !valid_endpoint(endpoint) { fail Unavailable {} }
+    let reply = request(http, endpoint, "GET", "/api/info", [], 2000, 32768)?
+    if !success(reply.status) { fail Unavailable {} }
+    let info = std.json.Cursor.new(reply.body)
+    let version = info.field("version")?.as_str()?
+    if info.field("pid")?.as_u64()? != reg.field("pid")?.as_u64()? || version != reg.field("version")?.as_str()? {
+        fail Unavailable {}
+    }
+    OpenCode { endpoint, version }
+}
+
+priv fn connect(http: u64, config: Config) -> OpenCode needs { Native, std.sys.Fs, std.sys.Process }
+    fails { Unavailable, std.Malformed, std.json.Bad, std.sys.IoError } {
+    let known: Option<OpenCode> = try discover(http, config)
+    if known is .Some(service) { return service }
+    // This is OpenCode's own start command. It arbitrates simultaneous starts
+    // with the TUI and uses the same registration, settings and session store.
+    let command = std.sys.argv_command([config.opencode.clone(), "service", "start"])
+    command.timeout_ns = 45000000000
+    let result = std.sys.Process.run_status(command)?
+    if !(result.status is .Code(0)) { fail Unavailable {} }
+    discover(http, config)?
+}
+
+priv fn runnable(http: u64, service: OpenCode) -> Vec<str> needs { Native }
+    fails { Unavailable, std.Malformed, std.json.Bad } {
+    let reply = request(http, service.endpoint, "GET", "/api/session/active", [], 3000, 4 * 1024 * 1024)?
+    if !success(reply.status) { fail Unavailable {} }
+    let active = std.json.Cursor.new(reply.body).field("data")?
+    let running: Vec<str> = []
+    while running.len() < 100 {
+        let .Some(item) = active.next_field()? else { break }
+        running.push(item.key_str()?)
+    }
+    running
+}

@@ -1,7 +1,7 @@
 import { open } from "node:fs/promises"
 import { homedir } from "node:os"
 import path from "node:path"
-import { type Archive, archiveFetch, boundedText } from "./archive"
+import { type Archive, archiveFetch, boundedText, DaemonError } from "./archive"
 import { type Tool, toolError } from "./tools"
 
 type Input = Record<string, unknown>
@@ -138,7 +138,10 @@ async function call(archive: Archive, route: string, init: RequestInit, timeout:
   }).then(async (response) => {
     const raw = await boundedText(response, maximumResponse)
     return [response.ok, raw === undefined ? undefined : JSON.parse(raw)] as const
-  }).catch(() => [false, undefined] as const)
+  }).catch(error => {
+    if (error instanceof DaemonError) throw error
+    return [false, undefined] as const
+  })
   if (!parsed || typeof parsed !== "object") throw new Refusal("archive_unavailable")
   if (!ok) {
     const error = parsed.error as Input | undefined
@@ -190,16 +193,17 @@ export async function runArtifact(archive: Archive, operation: Operation, raw: u
     }
     return JSON.stringify({ artifact: present(archive, result.artifact as Input) })
   } catch (error) {
+    if (error instanceof DaemonError) throw error
     if (error instanceof Refusal) return toolError(error.code, error.detail)
     return toolError("archive_unavailable")
   }
 }
 
-export function artifactTools(archive: Archive): Tool[] {
+export function artifactTools(): Tool[] {
   return (Object.keys(definitions) as Operation[]).map((operation) => ({
     name: definitions[operation].name,
     description: definitions[operation].description,
     input: { type: "object", additionalProperties: false, properties: definitions[operation].properties, required: [...definitions[operation].required] },
-    run: (input, context) => runArtifact(archive, operation, input, context.sessionID, context.signal),
+    run: (archive, input, context) => runArtifact(archive, operation, input, context.sessionID, context.signal),
   }))
 }

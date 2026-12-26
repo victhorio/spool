@@ -1,6 +1,13 @@
 import type { Archive } from "./archive"
-import { validSourceAlias, validUUID } from "./config"
 import { toolError } from "./tools"
+
+export function validUUID(value: unknown): value is string {
+  return typeof value === "string" && value.length === 36 && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(value)
+}
+
+export function validSourceAlias(value: unknown): value is string {
+  return typeof value === "string" && /^[a-z][a-z0-9-]{0,31}$/.exec(value)?.[0] === value
+}
 
 /** A session reference: a native ID, or one qualified by a source alias or UUID; `qualifiedOnly` requires the qualifier. */
 export function validSession(value: unknown, qualifiedOnly = false): value is string {

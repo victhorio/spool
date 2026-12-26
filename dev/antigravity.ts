@@ -16,3 +16,22 @@ export const conversationLog = logSteps(
   { type: "GENERIC", step_index: 2, content: "const launchWindow = 42" },
   { type: "PLANNER_RESPONSE", model: "synthetic", content: "Ready for liftoff. 🚀" },
 )
+
+/** An archive fixture for reader tests. The daemon's JSONL reader is exercised separately. */
+export function flightTranscript(id: string) {
+  const created = Date.parse("2026-11-01T09:00:00Z")
+  const at = (step: number) => ({ id: `step-${step}`, time: { created: created + step * 1000 } })
+  return {
+    info: { id, title: "Check the launch sequence", location: { directory: "/synthetic/projects/flight" },
+      time: { created, updated: created + 5000 } },
+    messages: [
+      { ...at(0), type: "user", text: "Check the launch sequence" },
+      { ...at(1), type: "assistant", agent: "Antigravity", content: [
+        { type: "tool", name: "read_file", state: { input: { path: "launch.ts" }, status: "done", content: [{ type: "text", text: "const launchWindow = 42" }] } },
+        { type: "tool", name: "run_command", state: { input: { command: "bun test" }, status: "done", content: [{ type: "text", text: "Orbital tests passed" }], exitCode: 0 } },
+      ] },
+      { ...at(4), type: "assistant", agent: "Antigravity", model: "synthetic", content: [{ type: "text", text: "Ready for liftoff. 🚀" }] },
+      { ...at(5), type: "system", description: "Error", text: "Flight interrupted.", status: "ERROR" },
+    ],
+  }
+}

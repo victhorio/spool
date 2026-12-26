@@ -4,6 +4,7 @@ import path from "node:path"
 import { Service } from "@opencode/client/service"
 import { command, waitFor } from "./command"
 import { packPlugin, startOpenCode } from "./opencode"
+import { attachDaemon, socketPath } from "./spool-client"
 
 export interface Source { source_id: string; token: string }
 
@@ -88,7 +89,9 @@ export class LocalStack {
     await Bun.write(tokenFile, source.token)
     await chmod(tokenFile, 0o600)
     this.plugin ??= packPlugin(this.root)
-    const host = await startOpenCode(path.join(this.root, `opencode-${label}`), await this.plugin, { url, tokenFile, antigravity }, this.signal)
+    const directory = path.join(this.root, `opencode-${label}`)
+    const host = await startOpenCode(directory, await this.plugin, socketPath(directory), this.signal)
+    await attachDaemon(host, { url, tokenFile, antigravity })
     this.hosts.push(host)
     return host
   }

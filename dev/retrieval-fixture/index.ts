@@ -14,6 +14,7 @@ export const remoteFollowUp = "Continue the synthetic task with this follow-up."
 export default Plugin.define({
   id: "spool-retrieval-fixture",
   async setup(ctx) {
+    if (typeof ctx.options.modelDelayMs === "number") await new Promise(resolve => setTimeout(resolve, Number(ctx.options.modelDelayMs)))
     const provider = Provider.ID.make(providerID)
     await ctx.provider.transform((providers) => {
       const models = ["scripted", "availability", "delivery"].map((id) => Model.Info.default(provider, Model.ID.make(id)))

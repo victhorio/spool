@@ -40,9 +40,7 @@ pub(crate) fn machine_routes() -> Router<PgPool> {
 }
 
 pub(crate) fn search_routes() -> Router<PgPool> {
-    Router::new()
-        .route("/v1/agent/find", post(find))
-        .route("/v1/agent/search", post(search))
+    Router::new().route("/v1/agent/search", post(search))
 }
 
 pub(crate) fn discovery_routes() -> Router<Discovery> {
@@ -124,8 +122,6 @@ struct Continuation {
 struct Find {
     query: Option<String>,
     repository: Option<String>,
-    #[serde(default)]
-    include_tools: bool,
     limit: Option<u16>,
 }
 
@@ -155,17 +151,9 @@ fn matches(sql: &mut QueryBuilder<Postgres>, column: &str, terms: &[String]) {
     sql.push(")");
 }
 
-fn metadata_matches(sql: &mut QueryBuilder<Postgres>, terms: &[String], discovery: bool) {
+fn metadata_matches(sql: &mut QueryBuilder<Postgres>, terms: &[String]) {
     sql.push("(");
-    matches(
-        sql,
-        if discovery {
-            "s.archive_title"
-        } else {
-            "s.retrieval_title"
-        },
-        terms,
-    );
+    matches(sql, "s.archive_title", terms);
     sql.push(" OR ");
     matches(sql, "s.session_id", terms);
     sql.push(")");
@@ -192,7 +180,6 @@ struct FindRow {
     activity: i64,
     message_count: i64,
     score: i32,
-    shared: bool,
     status: Status,
     hit_position: Option<i32>,
     hit_offset: Option<i64>,
@@ -252,15 +239,11 @@ fn passage_hit(reader: &ReaderUrl, entry: &str, passage: Passage, excerpt: Strin
     })
 }
 
-async fn find(State(pool): State<PgPool>, request: Request) -> Result<Json<Value>, ApiError> {
-    find_sessions(&pool, None, request).await
-}
-
 async fn discover(
     State(discovery): State<Discovery>,
     request: Request,
 ) -> Result<Json<Value>, ApiError> {
-    find_sessions(&discovery.indexed, Some(&discovery.short), request).await
+    find_sessions(&discovery.indexed, &discovery.short, request).await
 }
 
 const FIND_ORDER: &str =
@@ -283,10 +266,9 @@ fn find_sql(
     terms: &[String],
     after: Option<&FindKey>,
     limit: usize,
-    discovery: bool,
     probe: Option<usize>,
 ) -> QueryBuilder<Postgres> {
-    let content_search = discovery && !terms.is_empty();
+    let content_search = !terms.is_empty();
     let shortlist = content_search && probe.is_none();
     let mut sql = QueryBuilder::new("");
     if shortlist {
@@ -301,21 +283,17 @@ fn find_sql(
         "ranked AS ("
     });
     sql.push("SELECT s.source_id,sources.alias,s.session_id,s.parent_id,s.fork_id,s.revision,s.repository,s.captured_at, ");
-    sql.push(if discovery {
-        "coalesce(s.archive_title,s.session_id) AS title, coalesce(s.archive_activity,"
-    } else {
-        "s.retrieval_title AS title, coalesce(s.activity,"
-    })
-    .push(concat!(
-        "(extract(epoch FROM s.received_at)*1000)::bigint) AS activity, ",
-        delivery::status!(),
-        " AS status, "
-    ));
+    sql.push("coalesce(s.archive_title,s.session_id) AS title, coalesce(s.archive_activity,")
+        .push(concat!(
+            "(extract(epoch FROM s.received_at)*1000)::bigint) AS activity, ",
+            delivery::status!(),
+            " AS status, "
+        ));
     if terms.is_empty() {
         sql.push("0");
     } else {
         sql.push("CASE WHEN ");
-        metadata_matches(&mut sql, terms, discovery);
+        metadata_matches(&mut sql, terms);
         sql.push(" THEN 2 ELSE 1 END");
     }
     sql.push("::integer AS score");
@@ -327,23 +305,14 @@ fn find_sql(
         sql.push(" LEFT JOIN content_candidates candidate USING (source_id,session_id)");
     }
     sql.push(" WHERE s.deleted_at IS NULL");
-    if !discovery {
-        sql.push(" AND s.retrieval_title IS NOT NULL");
-    }
     if let Some(repository) = &query.repository {
         sql.push(" AND s.repository = ")
             .push_bind(repository.clone());
     }
     if !terms.is_empty() && probe.is_none() {
         sql.push(" AND (");
-        metadata_matches(&mut sql, terms, discovery);
-        if content_search {
-            sql.push(" OR candidate.session_id IS NOT NULL)");
-        } else {
-            sql.push(" OR EXISTS (SELECT 1 FROM messages m WHERE m.source_id = s.source_id AND m.session_id = s.session_id AND ");
-            matches(&mut sql, legacy::column(query.include_tools), terms);
-            sql.push("))");
-        }
+        metadata_matches(&mut sql, terms);
+        sql.push(" OR candidate.session_id IS NOT NULL)");
     }
     if content_search {
         // PostgreSQL 17 can preserve the materialized rank through the lateral
@@ -377,33 +346,21 @@ fn find_sql(
     sql.push(FIND_ORDER)
         .push(" LIMIT ")
         .push_bind(limit as i64 + 1);
-    sql.push(concat!(
+    sql.push(
         ") SELECT s.source_id,s.alias,s.session_id,s.parent_id,s.fork_id,s.revision,s.repository, \
          s.captured_at,s.title,s.activity,s.status,s.score, \
          (SELECT count(*) FROM messages m WHERE m.source_id = s.source_id \
-         AND m.session_id = s.session_id) AS message_count, ",
-        reference::shared!("s"),
-        " AS shared"
-    ));
+          AND m.session_id = s.session_id) AS message_count",
+    );
     if terms.is_empty() {
         sql.push(
             ", NULL::integer AS hit_position, NULL::bigint AS hit_offset, NULL::text AS hit_excerpt, \
              NULL::text AS hit_id, NULL::text AS hit_kind, NULL::integer AS hit_part, NULL::bytea AS hit_fingerprint FROM page s",
         );
-    } else if content_search {
+    } else {
         sql.push(
             ", s.hit_position,s.hit_offset,s.hit_excerpt,s.hit_id,s.hit_kind,s.hit_part,s.hit_fingerprint FROM page s",
         );
-    } else {
-        sql.push(
-            ", hit.position AS hit_position, hit.hit_offset, hit.hit_excerpt, \
-             NULL::text AS hit_id, NULL::text AS hit_kind, NULL::integer AS hit_part, NULL::bytea AS hit_fingerprint FROM page s LEFT JOIN LATERAL \
-            (SELECT m.position, evidence.hit_offset, evidence.hit_excerpt FROM messages m",
-        );
-        legacy::passage(&mut sql, &terms[0], query.include_tools);
-        sql.push(" WHERE m.source_id = s.source_id AND m.session_id = s.session_id AND ");
-        matches(&mut sql, legacy::column(query.include_tools), terms);
-        sql.push(" ORDER BY m.position DESC LIMIT 1) hit ON true");
     }
     sql.push(FIND_ORDER);
     sql
@@ -411,28 +368,20 @@ fn find_sql(
 
 async fn find_sessions(
     pool: &PgPool,
-    short_discovery: Option<&PgPool>,
+    short_discovery: &PgPool,
     request: Request,
 ) -> Result<Json<Value>, ApiError> {
-    let discovery = short_discovery.is_some();
     let reader = ReaderUrl::from_headers(request.headers())?;
     let (query, after) = match request::json(request, MAX_BODY).await? {
         Input::Initial(query) => (query, None),
-        Input::Continuation(value) => match page::decode(if discovery {
+        Input::Continuation(value) => match page::decode(
             value
                 .cursor
                 .strip_prefix("d.")
-                .ok_or_else(ApiError::malformed)?
-        } else {
-            &value.cursor
-        })? {
-            Cursor::Find { query, after }
-                if !discovery && valid_id(&after.session) && (0..=2).contains(&after.score) =>
-            {
-                (query, Some(after))
-            }
+                .ok_or_else(ApiError::malformed)?,
+        )? {
             Cursor::Discover { query, after }
-                if discovery && valid_id(&after.session) && (0..=2).contains(&after.score) =>
+                if valid_id(&after.session) && (0..=2).contains(&after.score) =>
             {
                 (query, Some(after))
             }
@@ -446,11 +395,10 @@ async fn find_sessions(
         .transpose()?
         .unwrap_or_default();
     let limit = usize::from(page::limit(query.limit, 10, 50)?);
-    if (discovery && query.include_tools)
-        || query
-            .repository
-            .as_ref()
-            .is_some_and(|value| value.is_empty() || value.len() > 1024 || value.contains('\0'))
+    if query
+        .repository
+        .as_ref()
+        .is_some_and(|value| value.is_empty() || value.len() > 1024 || value.contains('\0'))
     {
         return Err(ApiError::malformed());
     }
@@ -459,21 +407,17 @@ async fn find_sessions(
     } else {
         "retrieval.find"
     };
-    let short = short_discovery.filter(|_| timeline::short_query(&terms));
+    let short = timeline::short_query(&terms).then_some(short_discovery);
     let mut connection = search_connection(short.unwrap_or(pool), operation).await?;
-    let coverage = if discovery {
-        search_query("timeline.coverage", sqlx::query_as(
+    let coverage: Coverage = search_query("timeline.coverage", sqlx::query_as(
             "SELECT count(*) AS total_sessions, count(*) FILTER (WHERE archive_title IS NOT NULL AND NOT EXISTS ( \
                 SELECT 1 FROM timeline_entries t WHERE t.source_id=s.source_id AND t.session_id=s.session_id \
                 AND t.items IS NULL)) AS indexed_sessions, \
                 count(*) FILTER (WHERE repository IS NULL) AS unassigned_repository_sessions \
              FROM sessions s WHERE deleted_at IS NULL",
-        ).fetch_one(&mut *connection)).await?
-    } else {
-        legacy::coverage(&mut connection).await?
-    };
+         ).fetch_one(&mut *connection)).await?;
     let probe = short.and_then(|_| timeline::short_probe_size(limit));
-    let mut sql = find_sql(&query, &terms, after.as_ref(), limit, discovery, probe);
+    let mut sql = find_sql(&query, &terms, after.as_ref(), limit, probe);
     let mut rows = search_query(
         operation,
         sql.build_query_as::<FindRow>().fetch_all(&mut *connection),
@@ -481,7 +425,7 @@ async fn find_sessions(
     .await?;
     // A probe page needs the extra row to know that it has a continuation.
     if probe.is_some() && rows.len() <= limit {
-        let mut sql = find_sql(&query, &terms, after.as_ref(), limit, discovery, None);
+        let mut sql = find_sql(&query, &terms, after.as_ref(), limit, None);
         rows = search_query(
             operation,
             sql.build_query_as::<FindRow>().fetch_all(&mut *connection),
@@ -496,12 +440,7 @@ async fn find_sessions(
             response["next_cursor"] = json!(last_cursor);
             break;
         }
-        let session = reference::format(
-            row.source_id,
-            row.alias.as_deref(),
-            &row.session_id,
-            discovery || row.shared,
-        );
+        let session = reference::format(row.source_id, row.alias.as_deref(), &row.session_id, true);
         let matched = match (
             row.hit_position,
             row.hit_offset,
@@ -534,13 +473,6 @@ async fn find_sessions(
                 },
                 excerpt,
             ),
-            (Some(position), Some(offset), Some(excerpt), _, _, _) => json!({
-                "index": position + 1, "url": reader.link(&session, Some(position + 1)), "excerpt": excerpt,
-                "read_cursor": ReadPosition {
-                    source: row.source_id, session: row.session_id.clone(), revision: row.revision,
-                    start: position + 1, end: position + 1, offset,
-                }.encode(query.include_tools),
-            }),
             _ => Value::Null,
         };
         let after = FindKey {
@@ -549,27 +481,20 @@ async fn find_sessions(
             source: row.source_id,
             session: row.session_id,
         };
-        let cursor = if discovery {
-            format!(
-                "d.{}",
-                page::encode(&Cursor::Discover {
-                    query: query.clone(),
-                    after,
-                })
-            )
-        } else {
-            page::encode(&Cursor::Find {
+        let cursor = format!(
+            "d.{}",
+            page::encode(&Cursor::Discover {
                 query: query.clone(),
                 after,
             })
-        };
+        );
         let mut found = json!({
             "session": session, "url": reader.link(&session, None), "title": row.title.chars().take(512).collect::<String>(),
             "repository": row.repository, "revision": row.revision.to_string(),
             "parent_session": reference::parent(row.source_id, row.alias.as_deref(), row.parent_id.as_deref()),
             "captured_at": row.captured_at, "message_count": row.message_count, "status": row.status, "match": matched,
         });
-        if discovery && let Some(fork) = row.fork_id.as_deref() {
+        if let Some(fork) = row.fork_id.as_deref() {
             found["fork_session"] = json!(reference::parent(
                 row.source_id,
                 row.alias.as_deref(),
@@ -778,7 +703,7 @@ async fn search_messages(
     let state = session(&mut tx, &query.session, source, expected, !query.timeline).await?;
     let reference = state.reference(query.timeline);
     let coverage = if query.timeline {
-        let (pending, incomplete): (bool, bool) = sqlx::query_as(
+        let (pending, incomplete): (bool, bool) = search_query("retrieval.pending", sqlx::query_as(
             "SELECT count(*) FILTER (WHERE t.items IS NULL AND NOT coalesce(t.invalid_evidence OR t.unsupported,false)) > 0, \
                     count(*) FILTER (WHERE t.invalid_evidence OR t.unsupported OR ($3 AND t.items IS NOT NULL AND t.tools IS NULL)) > 0 \
              FROM messages m LEFT JOIN timeline_entries t USING (source_id,session_id,message_id) \
@@ -787,9 +712,7 @@ async fn search_messages(
         .bind(state.source_id)
         .bind(&state.session_id)
         .bind(query.include_tools)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(ApiError::database("retrieval.pending"))?;
+        .fetch_one(&mut *tx)).await?;
         Some(json!({"pending": pending, "incomplete": incomplete}))
     } else {
         None

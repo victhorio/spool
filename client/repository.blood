@@ -1,0 +1,71 @@
+namespace spool
+
+priv fn repository_key(remote: str) -> str {
+    if remote.is_empty() || remote.contains("\0") || remote.contains("?") || remote.contains("#") { return "" }
+    for rune in remote.chars() {
+        if rune <= 32 || rune == 127 { return "" }
+    }
+    let scheme_end = remote.find("://") ?? 0
+    let scheme = if scheme_end == 0 { "ssh" } else { remote[0..scheme_end].clone() }
+    if scheme != "ssh" && scheme != "git" && scheme != "http" && scheme != "https" { return "" }
+    let part = if scheme_end == 0 { remote.clone() } else { remote[scheme_end + 3..remote.len()].clone() }
+    let separator = (part.find(if scheme_end == 0 { ":" } else { "/" })) ?? 0
+    if separator == 0 || separator + 1 >= part.len() { return "" }
+    let host_text = part[0..separator].clone()
+    let authority = host_text.split("@")
+    let host = authority[authority.len() - 1].lower()
+    let project = part[separator + 1..part.len()].clone()
+    let segments = project.split("/")
+    let path: Vec<str> = []
+    for segment in segments {
+        if segment == "." || segment == ".." { return "" }
+        if !segment.is_empty() { path.push(segment.clone()) }
+    }
+    let port = match scheme {
+        "ssh" => ":22",
+        "git" => ":9418",
+        "http" => ":80",
+        _ => ":443",
+    }
+    let host = if scheme_end != 0 && host.ends_with(port) {
+        let length = port.len()
+        host[0..host.len() - length].clone()
+    } else { host.clone() }
+    let joined = std.text.join(path, "/")
+    let name = if host == "github.com" { joined.lower() } else { joined.clone() }
+    let repo = if name.ends_with(".git") { name[0..name.len() - 4].clone() } else { name.clone() }
+    if host.is_empty() || host.contains("/") || repo.is_empty() || host.len() + repo.len() >= 1024 { return "" }
+    "$host/$repo"
+}
+
+priv fn repository(directory: str, configured: str) -> str needs { std.sys.Process } {
+    if !directory.starts_with("/") || directory.contains("\0") { return "" }
+    let command = std.sys.argv_command(["/usr/bin/git", "remote", "-v"])
+    command.cwd = directory.clone()
+    command.stdout = .Capture
+    command.timeout_ns = 2000000000
+    let result: Option<std.sys.Output> = try std.sys.Process.run_status(command)
+    let .Some(result) = result else { return "" }
+    if !(result.status is .Code(0)) { return "" }
+    let only = ""
+    let count: u64 = 0
+    for line in result.stdout.lines() {
+        let columns = line.split("\t")
+        if columns.len() != 2 || !columns[1].ends_with(" (fetch)") { continue }
+        let url = columns[1][0..columns[1].len() - 8].clone()
+        if columns[0] == (if configured.is_empty() { "origin" } else { configured }) {
+            return repository_key(url)
+        }
+        only = url
+        count += 1
+    }
+    if count == 1 && configured.is_empty() { return repository_key(only) }
+    ""
+}
+
+test "repository identity strips GitHub case and transport credentials" {
+    assert repository_key("git@github.com:Org/Project.git") == "github.com/org/project"
+    assert repository_key("https://secret@github.com/Org/Project/") == "github.com/org/project"
+    assert repository_key("ssh://git@example.com:22/Org/Project") == "example.com/Org/Project"
+    assert repository_key("https://example.com/project?secret") == ""
+}

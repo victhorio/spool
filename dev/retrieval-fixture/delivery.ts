@@ -3,7 +3,7 @@ import { mkdir, symlink, unlink } from "node:fs/promises"
 import path from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { isSessionNotFoundError, type JsonValue, type ModelRef, type SessionTransferData } from "@opencode/client"
-import { remoteStartMarker } from "../../plugin/src/remote-starts"
+import { daemonDirectory } from "../spool-client"
 import { waitFor } from "../command"
 import { location, type Host } from "./conversations"
 import { providerID, remoteModel, remoteModelID, remoteModelRef } from "./models"
@@ -74,8 +74,7 @@ export class DeliveryFixture {
   }
 
   async enable(host: Host) {
-    const home = path.join(host.root, "home")
-    const marker = remoteStartMarker(home)
+    const marker = path.join(daemonDirectory(host.root), "allow-remote-starts")
     await mkdir(path.dirname(marker), { recursive: true })
     await Bun.write(marker, "")
   }
@@ -167,7 +166,11 @@ export class DeliveryFixture {
       [checkout, `${providerID}/${remoteModelID}#no-such-variant`],
       [location(second).directory, remoteModelRef],
     ] as const) {
-      const unavailable = await start({ machine: secondary, directory, model, text: "Never use a fallback model." })
+      const submitted = await start({ machine: secondary, directory, model, text: "Never use a fallback model." })
+      const unavailable = submitted.state === "queued" ? await waitFor("unavailable model after catalog warm-up", async () => {
+        const outcome = await status(submitted.request)
+        return outcome.state !== "queued" ? outcome : undefined
+      }, 30_000, this.runtime.signal) : submitted
       assert.deepEqual(unavailable, { request: unavailable.request, state: "failed", code: "model_unavailable" })
       await assert.rejects(second.client.session.get({ sessionID: `ses_spool_${unavailable.request.replaceAll("-", "")}` }), isSessionNotFoundError)
     }
@@ -177,7 +180,7 @@ export class DeliveryFixture {
       assert.deepEqual(invalid, { request: invalid.request, state: "failed", code: "directory_unavailable" })
       assert.equal((await second.client.session.list()).data.some((session) => session.id === `ses_spool_${invalid.request.replaceAll("-", "")}`), false)
     }
-    const marker = remoteStartMarker(home)
+    const marker = path.join(daemonDirectory(second.root), "allow-remote-starts")
     this.beforeCommands = async (commands) => {
       if (!commands.some((command) => command.kind === "start")) return
       this.beforeCommands = undefined
@@ -242,57 +245,4 @@ export class DeliveryFixture {
     return [id, replaySession]
   }
 
-  async verifyOlderClients({ first, execute, source, session }: { first: Host; execute: Execute; source: { token: string; source_id: string }; session: string }) {
-    const poll = (delivered: string[], signal?: AbortSignal) => fetch(`${this.runtime.url}/v1/poll`, {
-      method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${source.token}` },
-      body: JSON.stringify({ running: [], delivered }), signal: signal ?? this.runtime.signal,
-    })
-    const legacy = poll([])
-    await waitFor("legacy plugin announces presence", async () => await this.runtime.sql(
-      `SELECT protocol FROM machine_presence WHERE source_id='${source.source_id}'`,
-    ) === "1" ? true : undefined, 30_000, this.runtime.signal)
-    const listed = await execute<{ machines: Machine[] }>(first, "spool_list_machines", { machine: source.source_id })
-    assert.deepEqual(listed.machines, [{ machine: source.source_id, online: true, capabilities: ["message"] }])
-    const unsupported = await execute<Failure>(first, "spool_start_session", { machine: source.source_id, text: "Never deliver." })
-    assert.equal(unsupported.error.code, "start_unsupported")
-    const sent = await execute<DeliveryResult>(first, "spool_send_message", { session: `${source.source_id}/${session}`, text: "Legacy prompt." })
-    assert.equal(sent.state, "queued")
-    const response = await legacy
-    assert.equal(response.status, 200)
-    assert.deepEqual(await response.json(), {
-      messages: [{ id: sent.request, session, text: "Legacy prompt.", from: { session: "ses_retrieval_shared", source: "work-m5" } }],
-    })
-    const abort = new AbortController()
-    const ack = poll([sent.request], abort.signal).catch(() => undefined)
-    try {
-      await waitFor("legacy acknowledgement", async () =>
-        (await execute<DeliveryResult>(first, "spool_delivery_status", { request: sent.request })).state === "legacy_acknowledged" ? true : undefined,
-      10_000, this.runtime.signal)
-      assert.equal(await this.runtime.sql(`SELECT text IS NULL FROM deliveries WHERE id='${sent.request}'`), "t")
-    } finally {
-      abort.abort()
-      await ack
-    }
-
-    const stopTyped = new AbortController()
-    const typed = fetch(`${this.runtime.url}/v1/delivery/poll`, {
-      method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${source.token}` },
-      body: JSON.stringify({ running: [], starts_enabled: true, outcomes: [] }),
-      signal: AbortSignal.any([stopTyped.signal, this.runtime.signal]),
-    }).catch(() => undefined)
-    try {
-      const listing = await waitFor("earlier typed plugin advertises starts without model selection", async () => {
-        const result = await execute<{ machines: Machine[] }>(first, "spool_list_machines", { machine: source.source_id })
-        return result.machines[0]?.capabilities.includes("start") ? result.machines : undefined
-      }, 10_000, this.runtime.signal)
-      assert.deepEqual(listing, [{ machine: source.source_id, online: true, capabilities: ["message", "start"] }])
-      const rejected = await execute<Failure>(first, "spool_start_session", {
-        machine: source.source_id, model: remoteModelRef, text: "Never use a fallback model.",
-      })
-      assert.equal(rejected.error.code, "model_selection_unsupported")
-    } finally {
-      stopTyped.abort()
-      await typed
-    }
-  }
 }

@@ -1,0 +1,345 @@
+namespace spool
+
+priv enum Change {
+    Connected,
+    Changed(str),
+    Removed(str),
+    Repair,
+}
+
+priv fn event(line: [u8]) -> Option<Change> fails { std.json.Bad } {
+    if line.len() < 6 || line[0] != 'd' || line[1] != 'a' || line[2] != 't' || line[3] != 'a' || line[4] != ':' { return .None }
+    let record = std.json.Cursor.new(line[5..line.len()])
+    let name = record.field("type")?.as_str()?
+    if name == "server.connected" { return .Some(.Connected) }
+    if !name.starts_with("session.") { return .None }
+    let .Some(durable) = record.opt_field("durable")? else { return .None }
+    let id = durable.field("aggregateID")?.as_str()?
+    if name == "session.deleted" { return .Some(.Removed(id)) }
+    .Some(.Changed(id))
+}
+
+priv fn stream_events(service: OpenCode, changes: std.sync.Channel<Change>)
+    needs { Native } fails { std.Malformed, std.json.Bad, Unavailable } {
+    let handle = provide { std.mem.Arena } {
+        let url = std.ffi.CStr.from_str("${service.endpoint.base}/api/event")?
+        Native.events_open(url, std.ffi.CStr.from_str(service.endpoint.auth)?)
+    }
+    if handle == 0 { fail Unavailable {} }
+    defer Native.events_close(handle)
+    let chunk = Vec.filled<u8>(64 * 1024, 0)
+    let line = std.bytes.Bytes.new()
+    while true {
+        let size = Native.events_read(handle, mut chunk)
+        if size < 0 { return }
+        let last: u64 = 0
+        for i in 0..size.to_u64() {
+            if chunk[i] != '\n' { continue }
+            line.push_bytes(chunk[last..i])
+            if event(line.view_of())? is .Some(change) {
+                if changes.send(move change).is_err() { return }
+            }
+            line.clear()
+            last = i + 1
+        }
+        line.push_bytes(chunk[last..size.to_u64()])
+        if line.len() > SNAPSHOT_LIMIT { fail Unavailable {} }
+    }
+}
+
+priv fn event_loop(config: Config, changes: std.sync.Channel<Change>)
+    needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Unavailable } {
+    let local = open_http()?
+    defer Native.close(local)
+    let delay: i64 = 500
+    while !changes.is_closed() {
+        let server: Option<OpenCode> = try discover(local, config)
+        if server is .Some(service) {
+            try { stream_events(service, changes)? } catch {
+                std.json.Bad { .. } => std.sys.Stdio.eprintln("Spool: OpenCode sent an invalid event"),
+                std.Malformed { .. } => std.sys.Stdio.eprintln("Spool: invalid OpenCode event endpoint"),
+                Unavailable {} => std.sys.Stdio.eprintln("Spool: OpenCode event stream disconnected"),
+            }
+            delay = 500
+        }
+        std.sys.Clock.sleep(std.time.millis(delay))
+        delay = std.num.min(delay * 2, 10000)
+    }
+}
+
+priv fn schedule(local: u64, server: OpenCode, sync: Sync, force: bool, mut queue: CaptureQueue)
+    needs { Native, std.sys.Fs } fails { Unavailable, std.Malformed, std.json.Bad } {
+    let next = ""
+    while true {
+        let route = if next.is_empty() { "/api/session?limit=200" } else { "/api/session?cursor=${escape(next)}" }
+        let reply = request(local, server.endpoint, "GET", route, [], 15000, SNAPSHOT_LIMIT)?
+        if !success(reply.status) { fail Unavailable {} }
+        let page = std.json.Cursor.new(reply.body)
+        let sessions = page.field("data")?
+        while (sessions.next_elem()?) is .Some(session) {
+            let id = session.field("id")?.as_str()?
+            if !sync.purged.contains(id) && (force || !already_captured(sync, id, digest(session.raw()?))) {
+                enqueue(mut queue, id, .Backfill, 0, 0)
+            }
+        }
+        let .Some(cursor) = page.field("cursor")?.opt_str("next")? else { break }
+        next = cursor
+    }
+}
+
+priv fn capture_paged(local: u64, server: OpenCode, mut sync: Sync, id: str, mut limit: u64) -> Uploaded
+    needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio }
+    fails { Unavailable, std.Malformed, std.json.Bad, std.sys.IoError } {
+    let base = baseline(sync, id)
+    restore_baseline(mut sync, id, mut base)?
+    let .Some(before) = sequence(local, server, id)? else { return .Done }
+    let session = session_info(local, server, id)?
+    if session.status == 404 { return .Done }
+    if !success(session.status) { fail Unavailable {} }
+    let info = std.json.Cursor.new(session.body).field("data")?
+    let snapshot = Snapshot {
+        id: id.clone(), stamp: digest(info.raw()?), format: "opencode.v2", version: server.version.clone(), rewinds: [],
+    }
+    let manifest = empty_manifest()
+    let cursor = ""
+    while true {
+        let reply = message_page(local, server, id, limit, cursor)?
+        if reply.status == 413 {
+            if limit == 1 { return oversized(snapshot) }
+            limit = std.num.max(1, limit / 4)
+            continue
+        }
+        if reply.status == 404 { return .Done }
+        if !success(reply.status) { fail Unavailable {} }
+        let page = std.json.Cursor.new(reply.body)
+        let entries = page.field("data")?
+        try { append_messages(mut manifest, mut entries, base)? } catch {
+            SnapshotTooLarge {} => return oversized(snapshot),
+            _ => ?,
+        }
+        let .Some(next) = page.field("cursor")?.opt_str("next")? else { break }
+        if next == cursor { fail Unavailable {} }
+        cursor = next
+    }
+    // A cursor fixes order, not the source revision. Never publish a mixed set.
+    let .Some(after) = sequence(local, server, id)? else { return .Done }
+    if after != before { return .Retry }
+    submit(mut sync, snapshot, info, base, move manifest)?
+}
+
+priv fn capture(local: u64, server: OpenCode, mut sync: Sync, mut paged: Map<str, u64>, id: str) -> Uploaded
+    needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio }
+    fails { Unavailable, std.Malformed, std.json.Bad, std.sys.IoError } {
+    if sync.purged.contains(id) { return .Done }
+    let limit = paged.lookup(id) ?? 64
+    if !paged.contains(id) {
+        let reply = export_session(local, server, id)?
+        if reply.status == 404 { return .Done }
+        if reply.status != 413 {
+            if !success(reply.status) { fail Unavailable {} }
+            let transcript = std.json.Cursor.new(reply.body).field("data")?
+            let stamp = digest(transcript.field("info")?.raw()?)
+            let snapshot = Snapshot { id: id.clone(), stamp, format: "opencode.v2", version: server.version.clone(), rewinds: [] }
+            return upload(mut sync, transcript, snapshot)?
+        }
+    }
+    let result = capture_paged(local, server, mut sync, id, mut limit)?
+    paged.insert(id.clone(), limit)
+    result
+}
+
+@derive(Copy, Eq, Ord)
+priv enum Lane { Live, Backfill }
+
+@derive(Eq, Ord)
+priv struct Work {
+    // BinaryHeap sorts largest first.
+    priority: (u64, u64),
+    id: str,
+    lane: Lane,
+    failures: u64,
+}
+
+priv const LIVE_BURST: u64 = 4
+
+priv struct CaptureQueue {
+    live: std.BinaryHeap<Work>,
+    backfill: std.BinaryHeap<Work>,
+    pending: Map<str, (u64, Lane)>,
+    serial: u64,
+    live_run: u64,
+}
+
+priv fn capture_queue() -> CaptureQueue {
+    CaptureQueue {
+        live: std.BinaryHeap.new(), backfill: std.BinaryHeap.new(),
+        pending: Map.new(), serial: 0, live_run: 0,
+    }
+}
+
+priv fn enqueue(mut queue: CaptureQueue, id: str, lane: Lane, ready: u64, failures: u64) {
+    if queue.pending.lookup(id) is .Some((_, existing)) {
+        if existing == .Live || lane == .Backfill { return }
+        // An edit to a queued historical session moves it into the live lane.
+    }
+    queue.serial += 1
+    let order = std.u64.MAX - queue.serial
+    queue.pending.insert(id.clone(), (order, lane))
+    let job = Work { priority: (std.u64.MAX - ready, order), id: id.clone(), lane, failures }
+    match lane {
+        .Live => queue.live.push(move job),
+        .Backfill => queue.backfill.push(move job),
+    }
+}
+
+priv fn queued_work(mut jobs: std.BinaryHeap<Work>, pending: Map<str, (u64, Lane)>) -> Option<Work> {
+    while jobs.peek_cloned() is .Some(job) {
+        if pending.lookup(job.id) == .Some((job.priority.1, job.lane)) { return .Some(job) }
+        let _ = jobs.pop()
+    }
+    .None
+}
+
+priv fn ready_at(job: Work) -> u64 { std.u64.MAX - job.priority.0 }
+
+priv fn first_work(mut queue: CaptureQueue, now: u64) -> Option<Work> {
+    let live = queued_work(mut queue.live, queue.pending)
+    let backfill = queued_work(mut queue.backfill, queue.pending)
+    let .Some(active) = live else { return backfill }
+    let .Some(history) = backfill else { return live }
+    if ready_at(active) <= now && ready_at(history) <= now {
+        return if queue.live_run < LIVE_BURST { live } else { backfill }
+    }
+    if ready_at(active) <= ready_at(history) { live } else { backfill }
+}
+
+priv fn take_work(mut queue: CaptureQueue, job: Work) {
+    let _ = queue.pending.remove(job.id)
+    match job.lane {
+        .Live => {
+            let _ = queue.live.pop()
+            queue.live_run = std.num.min(queue.live_run + 1, LIVE_BURST)
+        },
+        .Backfill => {
+            let _ = queue.backfill.pop()
+            queue.live_run = 0
+        },
+    }
+}
+
+test "live work interrupts a backfill and backfill gets a turn under sustained activity" {
+    let queue = capture_queue()
+    enqueue(mut queue, "retrying", .Live, 5000, 4)
+    enqueue(mut queue, "history", .Backfill, 0, 0)
+    enqueue(mut queue, "edited", .Backfill, 0, 0)
+    enqueue(mut queue, "edited", .Live, 250, 0)
+    assert first_work(mut queue, 249).get()?.id == "history"
+    for i in 0..LIVE_BURST {
+        enqueue(mut queue, "edited", .Live, 250, 0)
+        let job = first_work(mut queue, 250).get()?
+        assert job.id == "edited"
+        take_work(mut queue, job)
+    }
+    enqueue(mut queue, "new", .Live, 250, 0)
+    let history = first_work(mut queue, 250).get()?
+    assert history.id == "history"
+    take_work(mut queue, history)
+    let new = first_work(mut queue, 250).get()?
+    assert new.id == "new"
+    take_work(mut queue, new)
+    let retry = first_work(mut queue, 250).get()?
+    assert retry.id == "retrying"
+    assert ready_at(retry) == 5000
+}
+
+priv fn merge_change(move change: Change, mut queue: CaptureQueue, mut paged: Map<str, u64>,
+    now: u64, mut refresh_at: u64, mut force: bool) {
+    match change {
+        .Connected => { refresh_at = now },
+        .Repair => {
+            refresh_at = now
+            force = true
+        },
+        // Do not postpone an already queued capture when more events arrive.
+        .Changed(id) => enqueue(mut queue, id, .Live, now + 250000000, 0),
+        .Removed(id) => {
+            let _ = queue.pending.remove(id)
+            let _ = paged.remove(id)
+        },
+    }
+}
+
+priv fn capture_loop(config: Config, changes: std.sync.Channel<Change>)
+    needs { Native, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { Unavailable, std.sys.IoError } {
+    let local = open_http()?
+    defer Native.close(local)
+    let remote = open_http()?
+    defer Native.close(remote)
+    let sync = sync_open(config, config.source, remote)?
+    let server: Option<OpenCode> = .None
+    let queue = capture_queue()
+    let paged: Map<str, u64> = Map.new()
+    let refresh_at = std.u64.MAX
+    let force = false
+    let next_log: u64 = 0
+    let scan_delay: u64 = 250000000
+    while !changes.is_closed() {
+        for _ in 0..4096 {
+            let .Ok(change) = changes.try_recv() else { break }
+            merge_change(move change, mut queue, mut paged, std.sys.Clock.now(), mut refresh_at, mut force)
+        }
+        let now = std.sys.Clock.now()
+        if refresh_at <= now {
+            let refreshed = false
+            let connected: Option<OpenCode> = try discover(local, config)
+            if connected is .Some(current) {
+                let scanned: Option<()> = try {
+                    inventory(mut sync)?
+                    schedule(local, current, sync, force, mut queue)?
+                }
+                if scanned.is_some() {
+                    server = .Some(current)
+                    refreshed = true
+                    force = false
+                }
+            }
+            if refreshed {
+                refresh_at = std.u64.MAX
+                scan_delay = 250000000
+            } else {
+                if now >= next_log {
+                    std.sys.Stdio.eprintln("Spool: could not reconcile OpenCode capture")
+                    next_log = now + 30000000000
+                }
+                refresh_at = std.sys.Clock.now() + scan_delay
+                scan_delay = std.num.min(scan_delay * 2, 5000000000)
+            }
+        }
+        let wake = refresh_at
+        let next = std.sys.Clock.now()
+        if server is .Some(current) && first_work(mut queue, next) is .Some(job) {
+            let ready = ready_at(job)
+            if ready <= next {
+                take_work(mut queue, job)
+                let result: Option<Uploaded> = try capture(local, current, mut sync, mut paged, job.id)
+                if result.is_none() || result == .Some(Uploaded.Retry) {
+                    let failed_at = std.sys.Clock.now()
+                    if failed_at >= next_log {
+                        std.sys.Stdio.eprintln("Spool: could not capture OpenCode session ${job.id}")
+                        next_log = failed_at + 30000000000
+                    }
+                    let wait = std.num.min(250000000 << std.num.min(job.failures, 5), 5000000000)
+                    enqueue(mut queue, job.id, job.lane, failed_at + wait, std.num.min(job.failures + 1, 5))
+                }
+                continue
+            }
+            wake = std.num.min(wake, ready)
+        }
+        let wait_from = std.sys.Clock.now()
+        if wake <= wait_from { continue }
+        if changes.recv_timeout(std.num.min(wake - wait_from, 30000000000)) is .Ok(change) {
+            merge_change(move change, mut queue, mut paged, std.sys.Clock.now(), mut refresh_at, mut force)
+        }
+    }
+}

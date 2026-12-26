@@ -1,0 +1,87 @@
+namespace spool
+
+@derive(Copy)
+priv struct InvalidConfig {}
+
+priv struct Source {
+    archive: Endpoint,
+    id: str,
+    alias: str,
+}
+
+priv struct Config {
+    home: str,
+    directory: str,
+    registration: str,
+    opencode: str,
+    source: Source,
+    antigravity: Option<Source>,
+    repository_remote: str,
+}
+
+priv fn uuid(value: str) -> bool {
+    if value.len() != 36 { return false }
+    for i in 0..value.len() {
+        let byte = value.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if byte != '-' { return false }
+        } else if !(byte >= '0' && byte <= '9') && !(byte >= 'a' && byte <= 'f') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn source(base: str, settings: std.json.Cursor) -> Source
+    needs { std.sys.Fs, Native } fails { std.json.Bad, std.sys.IoError, std.Malformed, InvalidConfig } {
+    let file = settings.field("tokenFile")?.as_str()?
+    if !file.starts_with("/") { fail InvalidConfig {} }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(file, 512)?.to_str()?
+    let token = raw.trim()
+    let parts = token.split(".")
+    if parts.len() != 3 || parts[0] != "spool_v1" || !uuid(parts[1]) || parts[2].len() != 43 {
+        fail InvalidConfig {}
+    }
+    for rune in parts[2].chars() {
+        if !(rune >= 'a' && rune <= 'z') && !(rune >= 'A' && rune <= 'Z') &&
+            !(rune >= '0' && rune <= '9') && rune != '_' && rune != '-' { fail InvalidConfig {} }
+    }
+    let archive = Endpoint { base: base.clone(), auth: "Authorization: Bearer $token", local: false }
+    if !valid_endpoint(archive) { fail InvalidConfig {} }
+    Source { archive, id: parts[1].clone(), alias: settings.str_or("sourceAlias", "")? }
+}
+
+priv fn load_config(directory: str, file: str) -> Config needs { std.sys.Env, std.sys.Fs, Native }
+    fails { std.json.Bad, std.sys.IoError, std.Malformed, InvalidConfig } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let state = std.sys.Env.var("XDG_STATE_HOME") ?? "$home/.local/state"
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, 16384)?
+    let settings = std.json.Cursor.new(bytes.view_of())
+    let url = settings.field("url")?.as_str()?
+    let base = if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() }
+    let primary = source(base, settings)?
+    let agy: Option<Source> = match settings.opt_field("antigravity")? {
+        .Some(cursor) => .Some(source(base, cursor)?),
+        .None => .None,
+    }
+    if agy is .Some(other) && other.id == primary.id { fail InvalidConfig {} }
+    let opencode = settings.field("opencode")?.as_str()?
+    if !opencode.starts_with("/") || !home.starts_with("/") || !state.starts_with("/") { fail InvalidConfig {} }
+    Config {
+        home,
+        directory: directory.clone(),
+        registration: "$state/opencode/service.json",
+        opencode,
+        source: primary,
+        antigravity: agy,
+        repository_remote: settings.str_or("repositoryRemote", "")?,
+    }
+}
+
+priv fn starts_enabled(config: Config) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.lstat("${config.directory}/allow-remote-starts")?.kind == .File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

@@ -1,9 +1,5 @@
 //! Search over collector projections for clients using the original contract.
-use sqlx::{PgConnection, Postgres, QueryBuilder};
-
-use crate::error::ApiError;
-
-use super::{Coverage, search_query};
+use sqlx::{Postgres, QueryBuilder};
 
 pub(super) fn column(include_tools: bool) -> &'static str {
     if include_tools {
@@ -42,15 +38,4 @@ pub(super) fn passage(sql: &mut QueryBuilder<Postgres>, first_term: &str, includ
             (SELECT greatest(found.position - 129, 0) AS start) hit WHERE found.position > 0 \
             ORDER BY p.priority, ranges.ordinal LIMIT 1) evidence ",
         );
-}
-
-pub(super) async fn coverage(connection: &mut PgConnection) -> Result<Coverage, ApiError> {
-    let query = sqlx::query_as(
-        "SELECT count(*) AS total_sessions, \
-         count(retrieval_title) AS indexed_sessions, \
-         count(*) FILTER (WHERE repository IS NULL) AS unassigned_repository_sessions \
-         FROM sessions WHERE deleted_at IS NULL",
-    )
-    .fetch_one(connection);
-    search_query("retrieval.coverage", query).await
 }

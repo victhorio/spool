@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { runArtifact } from "./artifacts"
+import { testArchive } from "../../dev/archive"
 
 const artifact = {
   id: "art_abcdefghijkm", title: "Plan", type: "text/markdown", revision: "1", size: 6, source: "laptop",
@@ -26,7 +27,7 @@ async function withServer(answer: (seen: Seen) => Response, run: (url: string, s
 
 test("create sends inline content with its media type and session, and returns a link", async () => {
   await withServer(() => Response.json({ artifact }, { status: 201 }), async (url, seen) => {
-    const archive = { url, token: "spool_v1.synthetic" }
+    const archive = testArchive(url, "spool_v1.synthetic")
     const result = JSON.parse(await runArtifact(archive, "create", { title: "Plan", type: "markdown", content: "# Plan" }, "ses_one"))
     expect(result.artifact).toEqual({
       id: artifact.id, title: "Plan", type: "text/markdown", revision: "1", size: 6, source: "laptop", session: "laptop/ses_one",
@@ -51,7 +52,7 @@ test("files are uploaded byte for byte, typed by extension", async () => {
     await writeFile(image, bytes)
     await writeFile(path.join(root, "notes.unknown"), "x")
     await withServer(() => Response.json({ artifact }), async (url, seen) => {
-      const archive = { url, token: "t" }
+      const archive = testArchive(url, "t")
       await runArtifact(archive, "update", { id: artifact.id, revision: "3", path: image, title: "Chart" })
       expect(seen[0]!.method).toBe("PUT")
       expect(seen[0]!.path).toBe(`/v1/artifacts/${artifact.id}`)
@@ -79,7 +80,7 @@ test("edits, renames, find and read use their routes; errors keep their details"
     Response.json({ error: { code: "busy" } }, { status: 503 }),
   ]
   await withServer(() => answers.shift()!, async (url, seen) => {
-    const archive = { url, token: "t" }
+    const archive = testArchive(url, "t")
     const edits = [{ old: "a", new: "b" }, { old: "c", new: "" }]
     expect(JSON.parse(await runArtifact(archive, "edit", { id: artifact.id, revision: "3", edits }))).toEqual({ error: { code: "edit_not_found", edit: 1 } })
     expect(JSON.parse(seen[0]!.body.length ? new TextDecoder().decode(seen[0]!.body) : "{}")).toEqual({ revision: "3", edits })
@@ -99,7 +100,7 @@ test("edits, renames, find and read use their routes; errors keep their details"
     expect(JSON.parse(await runArtifact(archive, "read", { id: artifact.id }))).toEqual({ error: { code: "archive_unavailable" } })
     expect(JSON.parse(await runArtifact(archive, "find", {}))).toEqual({ error: { code: "busy" } })
   })
-  const unreachable = JSON.parse(await runArtifact({ url: "http://127.0.0.1:1", token: "t" }, "find", {}))
+  const unreachable = JSON.parse(await runArtifact(testArchive("http://127.0.0.1:1", "t"), "find", {}))
   expect(unreachable).toEqual({ error: { code: "archive_unavailable" } })
 })
 
@@ -124,7 +125,7 @@ test("malformed inputs never reach the server", async () => {
     ["find", { limit: 51 }],
     ["read", { id, offset: -1 }],
   ] as const) {
-    const result = JSON.parse(await runArtifact({ url: "http://127.0.0.1:1", token: "t" }, operation, input))
+    const result = JSON.parse(await runArtifact(testArchive("http://127.0.0.1:1", "t"), operation, input))
     expect([operation, input, result.error.code]).toEqual([operation, input, "malformed_request"])
   }
 })
@@ -136,7 +137,7 @@ test("an expired artifact's original link and provenance remain readable", async
       ? Response.json({ artifact: { ...artifact, expired_at }, text: null, offset: 0, next_offset: null })
       : Response.json({ error: { code: "not_found" } }, { status: 404 }),
     async (url) => {
-      const archive = { url, token: "spool_v1.synthetic" }
+      const archive = testArchive(url, "spool_v1.synthetic")
       const result = JSON.parse(await runArtifact(archive, "read", { id: artifact.id }))
       expect(result.artifact).toMatchObject({
         expired_at, source_id: artifact.source_id, source_label: artifact.source_label,

@@ -15,7 +15,7 @@
 
 Agent sessions pile up on whichever laptop they ran on, then vanish. Spool
 captures them from [OpenCode](https://opencode.ai) as they happen and keeps
-them on a server you run. The same plugin can also
+them on a server you run. The same background service can also
 [archive Antigravity CLI conversations](docs/client-setup.md#optional-antigravity-cli-sync).
 
 - **Archive.** Sessions from all your machines, grouped by repository, kept
@@ -34,17 +34,17 @@ them on a server you run. The same plugin can also
 ## How it fits together
 
 ```text
-OpenCode + plugin ◀─▶ Spool server ◀─▶ reader
-  (each machine)     Rust · Postgres   (your browser)
+OpenCode + plugin ◀─▶ Spool daemon ◀─▶ Spool server ◀─▶ reader
+                         Blood         Rust · Postgres   (your browser)
 ```
 
-One Rust service and one PostgreSQL database. The plugin connects out to
-Spool. Model calls and tool execution stay in OpenCode on the target machine.
+The daemon runs at login and connects out to one Rust service with PostgreSQL.
+Model calls and tool execution stay in OpenCode on the target machine.
 
 ## Get started
 
 1. [Deploy the server](docs/deployment.md).
-2. Connect each machine:
+2. [Install Spool](docs/client-setup.md) on each Apple Silicon Mac:
 
    ```sh
    bun run install-plugin --url https://spool.example.com --source-alias work-laptop

@@ -1,9 +1,8 @@
 import { expect, test } from "bun:test"
-import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 
-const token = `spool_v1.00000000-0000-4000-8000-000000000001.${"A".repeat(43)}`
 const error = (status: number, code: string, detail = {}) => Response.json({ error: { code, ...detail } }, { status })
 
 async function fixture(run: (
@@ -12,33 +11,31 @@ async function fixture(run: (
   requests: { path: string; input: unknown }[],
 ) => Promise<void>, reply: (pathname: string, body: Record<string, unknown>, url: string) => Response | Promise<Response>) {
   const directory = await mkdtemp(path.join(tmpdir(), "spool-cli-"))
-  const tokenFile = path.join(directory, "source.token")
+  const socket = path.join(directory, "spool.sock")
   const requests: { path: string; input: unknown }[] = []
-  const prefix = "/spool"
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 30, async fetch(request, server) {
-    const fullPath = new URL(request.url).pathname
-    expect(fullPath.startsWith(prefix + "/")).toBe(true)
-    const pathname = fullPath.slice(prefix.length)
+  const url = "https://spool.example/spool"
+  const server = Bun.serve({ unix: socket, async fetch(request) {
+    server.timeout(request, 30)
+    const pathname = new URL(request.url).pathname
+    if (pathname === "/local/status") return Response.json({ url })
     const input = await request.json() as Record<string, unknown>
     requests.push({ path: pathname, input })
-    if (request.headers.get("authorization") !== `Bearer ${token}`) return error(401, "unauthorized")
+    expect(request.headers.get("authorization")).toBeNull()
     expect(request.method).toBe("POST")
     expect(request.headers.get("content-type")).toBe("application/json")
-    const url = server.url.origin + prefix
-    if (pathname.startsWith("/v1/agent/")) expect(request.headers.get("spool-reader-url")).toBe(url)
-    return reply(pathname, input, url)
+    const response = await reply(pathname, input, url)
+    const headers = new Headers(response.headers)
+    headers.set("spool-reader-url", url)
+    return new Response(response.body, { headers, status: response.status })
   } })
-  const url = server.url.origin + prefix
   try {
-    await writeFile(tokenFile, `${token}\n`, { mode: 0o600 })
     await run(async (command, input, env = {}) => {
       const child = Bun.spawn([process.execPath, "run", "--silent", "spool", command], {
         cwd: path.resolve(import.meta.dir, ".."), stdin: new Blob([input]), stdout: "pipe", stderr: "pipe",
-        env: { ...process.env, SPOOL_URL: url, SPOOL_TOKEN_FILE: tokenFile, ...env },
+        env: { ...process.env, SPOOL_SOCKET: socket, ...env },
       })
       const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()])
       expect(stderr).toBe("")
-      expect(stdout).not.toContain(token)
       return { code, body: JSON.parse(stdout) }
     }, url, requests)
   } finally {
@@ -54,7 +51,7 @@ test("CLI finds archived sessions, searches a session, and reads a linked messag
     expect(await call("find", '{"query":"quartz"}')).toEqual({
       code: 0, body: { sessions: [{ session, url: `${url}/sessions/${session}`, status: "idle" }], next_cursor: null },
     })
-    expect((await call("find", '{"query":"quartz","include_tools":true}')).code).toBe(0)
+    expect((await call("find", '{"query":"quartz","include_tools":true}')).code).toBe(1)
     expect(await call("search", JSON.stringify({ session: link, query: "quartz" }))).toEqual({
       code: 0, body: { session, revision: "3", matches: [{ index: 2, url: link, excerpt: "quartz" }], next_cursor: null },
     })
@@ -72,7 +69,6 @@ test("CLI finds archived sessions, searches a session, and reads a linked messag
     })
     expect(requests).toEqual([
       { path: "/v1/agent/discover", input: { query: "quartz" } },
-      { path: "/v1/agent/find", input: { query: "quartz", include_tools: true } },
       { path: "/v1/agent/search", input: { session, query: "quartz", timeline: true } },
       { path: "/v1/agent/read", input: { session, revision: "3", start: 2, include_details: false, timeline: true } },
       { path: "/v1/agent/read", input: { cursor: "fixture-cursor" } },
@@ -80,7 +76,7 @@ test("CLI finds archived sessions, searches a session, and reads a linked messag
     ])
   }, (pathname, input, url) => {
     const root = `${url}/sessions/${session}`
-    if (pathname === "/v1/agent/discover" || pathname === "/v1/agent/find") return Response.json({ sessions: [{ session, url: root, status: "idle" }], next_cursor: null })
+    if (pathname === "/v1/agent/discover") return Response.json({ sessions: [{ session, url: root, status: "idle" }], next_cursor: null })
     if (pathname === "/v1/agent/search") return Response.json({ session, revision: "3", matches: [{ index: 2, url: `${root}#2`, excerpt: "quartz" }], next_cursor: null })
     return input.cursor
       ? Response.json({ session, revision: "3", messages: [], next_cursor: null })
@@ -115,31 +111,31 @@ test("CLI returns machine-readable errors for bad credentials and input", async 
     expect(await call("find", "{")).toEqual({ code: 1, body: { error: { code: "malformed_request" } } })
     expect(await call("search", "{}")).toEqual({ code: 1, body: { error: { code: "malformed_request" } } })
     expect(await call("send", '{"session":"ses_target","text":"quartz"}')).toEqual({ code: 1, body: { error: { code: "malformed_request" } } })
-    expect(await call("find", "{}", { SPOOL_URL: "http://spool.example" })).toMatchObject({ code: 1, body: { error: { code: "invalid_config" } } })
+    expect(await call("find", "{}", { SPOOL_SOCKET: "/missing-spool-daemon.sock" })).toMatchObject({ code: 1, body: { error: { code: "daemon_unavailable" } } })
     expect(await call("find", "{}")).toEqual({ code: 1, body: { error: { code: "unauthorized" } } })
     expect(requests).toEqual([{ path: "/v1/agent/discover", input: {} }])
   }, () => error(401, "unauthorized"))
 })
 
 test("CLI sends once with the supplied sender and distinguishes rejection from unknown acceptance", async () => {
-  const id = "00000000-0000-4000-8000-000000000002"
-  const message = { from: "ses_sender", text: "A synthetic message.\nSecond line." }
+  const id = Bun.randomUUIDv7()
+  const message = { from: "ses_sender", text: "A synthetic message.\nSecond line.", request: id }
   await fixture(async (call, url, requests) => {
     expect(await call("send", JSON.stringify({ ...message, session: "ses_offline" }))).toEqual({
       code: 1, body: { error: { code: "session_offline" } },
     })
     expect(await call("send", JSON.stringify({ ...message, session: `${url}/sessions/work-laptop/ses_target#2` }))).toEqual({
-      code: 0, body: { id, status: "idle" },
+      code: 0, body: { request: id, state: "queued" },
     })
     expect(await call("send", JSON.stringify({ ...message, session: "ses_redirect" }))).toEqual({
-      code: 1, body: { error: { code: "send_outcome_unknown" } },
+      code: 1, body: { error: { code: "delivery_outcome_unknown", request: id } },
     })
     expect(requests).toEqual(["ses_offline", "work-laptop/ses_target", "ses_redirect"].map((session) => ({
-      path: "/v1/messages", input: { ...message, session },
+      path: "/v1/delivery/message", input: { from: message.from, text: message.text, id, session },
     })))
   }, (_pathname, input, url) => {
     if (input.session === "ses_offline") return error(409, "session_offline")
     if (input.session === "ses_redirect") return Response.redirect(`${url}/unexpected`, 307)
-    return Response.json({ id, status: "idle" })
+    return Response.json({ request: id, state: "queued" })
   })
 })

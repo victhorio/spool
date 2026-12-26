@@ -1,0 +1,101 @@
+namespace spool
+
+priv shareable extern service Native {
+    fn init() -> i32 = "spool_http_init"
+    fn open() -> u64 = "spool_http_open"
+    fn close(handle: u64) = "spool_http_close"
+    fn valid_url(url: std.ffi.CStr, local: i32) -> i32 = "spool_http_url"
+    fn request(handle: u64, url: std.ffi.CStr, method: std.ffi.CStr, auth: std.ffi.CStr,
+        content_type: std.ffi.CStr, reader: std.ffi.CStr, local: i32, body: [u8], timeout: u64, limit: u64, output: i32) -> i32 = "spool_http_request"
+    fn size(handle: u64) -> u64 = "spool_http_size"
+    fn read(handle: u64, mut out: [u8]) = "spool_http_read"
+    fn hash(body: [u8], mut out: [u8]) = "spool_sha256"
+    fn lock(path: std.ffi.CStr) -> i32 = "spool_lock"
+    fn events_open(url: std.ffi.CStr, password: std.ffi.CStr) -> u64 = "spool_events_open"
+    fn events_read(handle: u64, mut bytes: [u8]) -> i32 = "spool_events_read"
+    fn events_close(handle: u64) = "spool_events_close"
+    fn socket_timeout(fd: i32, millis: u64) -> i32 = "spool_socket_timeout"
+}
+
+@derive(Copy)
+priv struct Unavailable {}
+
+priv struct Endpoint {
+    base: str,
+    auth: str,
+    local: bool,
+}
+
+priv struct Reply {
+    status: i32,
+    body: Vec<u8>,
+}
+
+priv fn open_http() -> u64 needs { Native } fails { Unavailable } {
+    let handle = Native.open()
+    if handle == 0 { fail Unavailable {} }
+    handle
+}
+
+priv fn valid_endpoint(endpoint: Endpoint) -> bool needs { Native } {
+    if endpoint.base.contains("?") || endpoint.base.contains("#") || endpoint.base.contains("\r") || endpoint.base.contains("\n") ||
+        endpoint.auth.contains("\r") || endpoint.auth.contains("\n") { return false }
+    provide { std.mem.Arena } {
+        try {
+            let url = std.ffi.CStr.from_str(endpoint.base)?
+            Native.valid_url(url, if endpoint.local { 1 } else { 0 }) != 0
+        } catch {
+            std.Malformed { .. } => false,
+        }
+    }
+}
+
+priv fn request(handle: u64, endpoint: Endpoint, method: str, path: str, body: [u8],
+    timeout: u64, limit: u64, content_type: str = "application/json") -> Reply
+    needs { Native } fails { Unavailable, std.Malformed } {
+    provide { std.mem.Arena } {
+        let url = std.ffi.CStr.from_str("${endpoint.base}$path")?
+        let verb = std.ffi.CStr.from_str(method)?
+        let auth = std.ffi.CStr.from_str(endpoint.auth)?
+        let header = if content_type.is_empty() { "" } else { "Content-Type: $content_type" }
+        let content = std.ffi.CStr.from_str(header)?
+        let status = Native.request(handle, url, verb, auth, content, c"", if endpoint.local { 1 } else { 0 }, body, timeout, limit, -1)
+        if status == 0 { fail Unavailable {} }
+        let bytes = Vec.filled<u8>(Native.size(handle), 0)
+        Native.read(handle, mut bytes)
+        Reply { status, body: move bytes }
+    }
+}
+
+priv fn success(status: i32) -> bool { status >= 200 && status < 300 }
+
+priv fn hex(bytes: [u8]) -> str {
+    let output = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    let digits = "0123456789abcdef"
+    for byte in bytes {
+        output.push_byte(digits.byte((byte / 16).to_u64()))
+        output.push_byte(digits.byte((byte % 16).to_u64()))
+    }
+    output.to_str() ?? ""
+}
+
+priv fn escape(value: str) -> str {
+    let output = std.bytes.Bytes.with_capacity(value.len())
+    let digits = "0123456789ABCDEF"
+    for i in 0..value.len() {
+        let byte = value.byte(i)
+        if (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') ||
+            (byte >= '0' && byte <= '9') || byte == '_' || byte == '-' || byte == '.' || byte == '~' {
+            output.push_byte(byte)
+        } else {
+            output.push_byte('%')
+            output.push_byte(digits.byte((byte / 16).to_u64()))
+            output.push_byte(digits.byte((byte % 16).to_u64()))
+        }
+    }
+    output.to_str() ?? ""
+}
+
+test "path and query values cannot change routing" {
+    assert escape("a/ b?#%漢") == "a%2F%20b%3F%23%25%E6%BC%A2"
+}

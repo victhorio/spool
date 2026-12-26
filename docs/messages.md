@@ -8,7 +8,8 @@ archive-only.
 ## Start a remote session
 
 The destination must [enable remote starts](client-setup.md#allow-remote-opencode-starts)
-and be online. It doesn't need a session or an open window in that checkout.
+and be online. Its Spool daemon starts the shared OpenCode service when needed.
+It doesn't need a session or an open window in that checkout.
 
 1. `spool_list_machines` shows other machines, whether they are online, and
    their delivery capabilities.
@@ -31,7 +32,9 @@ For example, `{"machine":"home","model":"openai/gpt-6.2-sol#low","text":"Run ls 
 starts one session directly on `home`. Omitting `model` uses the destination's
 default. An older destination returns `model_selection_unsupported` for an
 explicit selection. The destination checks its chat models in the requested
-directory and rejects an unknown model or variant with `model_unavailable`.
+directory. A start can stay `queued` while the Location's catalog loads.
+If the selection is still missing after the catalog has had time to load,
+the destination reports `model_unavailable` without creating a session.
 Spool never retries with a different model. Acceptance confirms prompt
 submission; provider errors can still occur during execution.
 
@@ -46,8 +49,7 @@ Any valid source token can message an online OpenCode session.
 
 A machine is online for one minute after its last delivery poll. Each poll
 reports running sessions and whether the machine allows starts.
-An offline or unsupported target is rejected at submission. The previous
-plugin protocol still receives messages and never receives starts.
+An offline or unsupported target is rejected at submission.
 
 Agent delivery tools return a `request` ID. A start waits briefly for
 acceptance; use `spool_delivery_status` if the result is still `queued` or
@@ -61,10 +63,9 @@ the tool returns `delivery_outcome_unknown`.
 | `cancelled` | A session was purged or a source revoked before handoff. |
 | `expired` | Spool never offered the request before its ten-minute deadline. |
 | `uncertain` | Spool cannot confirm what happened after offering the request. A start includes the possible session reference. |
-| `legacy_acknowledged` | An older plugin acknowledged the message without reporting whether OpenCode accepted it. |
 
-New plugins use stable OpenCode session and prompt IDs when replaying a
-command after a lost acknowledgement. New commands are offered before retries,
+The daemon uses stable OpenCode session and prompt IDs when replaying a
+command after a transient failure or a lost acknowledgement. New commands are offered before retries,
 which wait at least five seconds between offers. Outcomes are available for
 about an hour; Spool clears prompt text when a delivery ends.
 Use the original `request` and identical arguments to retry an uncertain

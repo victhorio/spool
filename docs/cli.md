@@ -1,21 +1,14 @@
 # Spool CLI
 
-Run the CLI from a Spool checkout with Bun. On a fresh checkout, install the
-locked dependencies. The CLI uses the public Spool HTTP API and runs without
-OpenCode.
+Run the CLI from a Spool checkout with Bun. It connects to Spool's
+[background service](client-setup.md), which holds the archive credentials.
+OpenCode does not need to be running for archive operations.
 
 ```sh
 bun install --frozen-lockfile
-export SPOOL_URL=https://spool.example.com
-export SPOOL_TOKEN_FILE="$HOME/.config/spool/source.token"
 ```
 
-Point `SPOOL_TOKEN_FILE` at a readable file containing a valid Spool source
-token. The URL requires HTTPS, with HTTP allowed for loopback development.
-A source token can read the entire archive and send to any online session. It
-also authorizes source operations such as capture and artifact publishing. Give
-the token only to a client you trust with that access. See
-[Sources and tokens](ingestion.md#sources-and-tokens).
+If the CLI reports `daemon_unavailable`, check the service and its log.
 
 Each command takes one JSON object on stdin and writes one JSON result on stdout.
 A failure exits nonzero and returns `{"error":{"code":"…"}}`, with additional
@@ -48,8 +41,6 @@ JSON
 - `find` discovers sessions by conversation, delegation, and compaction. It
   returns source-qualified references and direct evidence links. All fields
   are optional: `query`, `repository`, and `limit` (default 10, maximum 50).
-  Existing scripts that pass `"include_tools": true` to `find` use the legacy
-  archive-wide tool search during the transition.
 - `search` finds matches within one session. It requires `session` and `query`.
   Optional fields are `include_tools`, `revision` and `limit` (default 20,
   maximum 100).
@@ -101,9 +92,7 @@ in the prompt attribution. It checks the ID's format and trusts the caller to
 supply the correct session. If you have no sending session, use the reader
 for a message from the owner.
 
-The command makes one request. Success returns the delivery `id` and target
-`status` (`idle` or `running`), confirming server acceptance only. It does
-not confirm that the recipient collected, saw, or acted on the message. An
-offline target returns `session_offline` and the server queues nothing. On
-`send_outcome_unknown`, check the target before trying again, since the server
-may have accepted the first request. See [Messages](messages.md).
+The command returns a `request` ID and delivery state. `queued` confirms
+acceptance by Spool; `accepted` confirms that OpenCode accepted the prompt.
+An offline target returns `session_offline`. To retry uncertain acceptance,
+pass the original `request` with the same arguments. See [Messages](messages.md).

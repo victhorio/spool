@@ -3,7 +3,7 @@ import { createHash } from "node:crypto"
 import { readFile } from "node:fs/promises"
 import path from "node:path"
 import { decodeExport, largeTranscript } from "../../dev/transcript-fixture"
-import { projectMessage } from "../../plugin/src/projection"
+import { projectMessage } from "../../transcript/projection"
 import type { Transcript } from "../src/api"
 import { envelope, fixtures, primaryMessages } from "./fixtures"
 
@@ -88,9 +88,9 @@ test("links name sessions by ID, open a linked message and resolve shared IDs", 
 })
 
 test("discover mid-turn speech, find scoped tool evidence and download its pinned transcript", async ({ page }) => {
-  const online = await page.request.post("/v1/poll", {
+  const online = await page.request.post("/v1/delivery/poll", {
     headers: { authorization: `Bearer ${sources.studio!.token}` },
-    data: { running: ["ses_reader"], delivered: [] },
+    data: { running: ["ses_reader"], starts_enabled: false, model_selection: true, outcomes: [] },
   })
   expect(online.ok()).toBe(true)
   await page.goto("/")

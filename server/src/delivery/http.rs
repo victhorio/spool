@@ -15,8 +15,6 @@ const MAX_BODY: usize = 6 * (MAX_TEXT + MAX_DIRECTORY + 2048);
 
 pub(crate) fn machine_routes(mailbox: Mailbox) -> Router {
     Router::new()
-        .route("/v1/poll", post(legacy_poll))
-        .route("/v1/messages", post(send_from_agent))
         .route("/v1/delivery/poll", post(typed_poll))
         .route("/v1/delivery/machines", post(list))
         .route("/v1/delivery/start", post(start))
@@ -31,13 +29,6 @@ pub(crate) fn reader_routes() -> Router<Mailbox> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LegacyPoll {
-    running: Vec<String>,
-    delivered: Vec<Uuid>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct TypedPoll {
     running: Vec<String>,
     starts_enabled: bool,
@@ -48,34 +39,6 @@ struct TypedPoll {
 
 fn valid_running(running: &[String]) -> bool {
     running.len() <= 100 && running.iter().all(|id| valid_id(id))
-}
-
-async fn legacy_poll(
-    State(mailbox): State<Mailbox>,
-    Extension(Source(source)): Extension<Source>,
-    request: Request,
-) -> Result<Json<Value>, ApiError> {
-    let poll: LegacyPoll = request::json(request, MAX_BODY).await?;
-    if !valid_running(&poll.running) || poll.delivered.len() > 100 {
-        return Err(ApiError::malformed());
-    }
-    presence::heartbeat(
-        &mailbox.pool,
-        source,
-        Protocol::Legacy,
-        &poll.running,
-        false,
-        false,
-    )
-    .await?;
-    mailbox.acknowledge_legacy(source, &poll.delivered).await?;
-    let messages: Vec<_> = mailbox
-        .collect(source, Protocol::Legacy, false)
-        .await?
-        .into_iter()
-        .map(|pending| wire(pending, Protocol::Legacy))
-        .collect();
-    Ok(Json(json!({ "messages": messages })))
 }
 
 async fn typed_poll(
@@ -101,27 +64,26 @@ async fn typed_poll(
         .collect(source, Protocol::Typed, poll.model_selection)
         .await?
         .into_iter()
-        .map(|pending| wire(pending, Protocol::Typed))
+        .map(wire)
         .collect();
     Ok(Json(json!({ "commands": commands })))
 }
 
-fn wire(pending: Pending, protocol: Protocol) -> Value {
+fn wire(pending: Pending) -> Value {
     let mut value = json!({
         "id": pending.id, "session": pending.session_id, "text": pending.text,
         "from": pending.sender_session_id.map(|session| json!({
             "session": session, "source": pending.sender_name,
         })),
     });
-    if protocol == Protocol::Typed {
-        value["kind"] = json!(pending.kind);
-        value["replayed"] = json!(pending.replayed);
-        value["expires_in_ms"] = json!(pending.expires_in_ms);
-        if pending.kind == Kind::Start {
-            value["directory"] = json!(pending.directory);
-            if let Some(model) = pending.model {
-                value["model"] = json!(model);
-            }
+    value["kind"] = json!(pending.kind);
+    value["replayed"] = json!(pending.replayed);
+    value["expires_in_ms"] = json!(pending.expires_in_ms);
+    if pending.kind == Kind::Start {
+        value["directory"] = json!(pending.directory);
+        if let Some(model) = pending.model {
+            value["model"] = json!(model);
+            value["model_wait_ms"] = json!(pending.model_wait_ms);
         }
     }
     value
@@ -134,14 +96,6 @@ struct OwnerMessage {
     text: String,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyMessage {
-    session: String,
-    text: String,
-    from: String,
-}
-
 async fn send_from_owner(
     State(mailbox): State<Mailbox>,
     request: Request,
@@ -151,26 +105,7 @@ async fn send_from_owner(
         return Err(ApiError::malformed());
     }
     let (id, status) = mailbox
-        .legacy_message(&message.session, &message.text, None)
-        .await?;
-    Ok(Json(json!({ "id": id, "status": status })))
-}
-
-async fn send_from_agent(
-    State(mailbox): State<Mailbox>,
-    Extension(Source(source)): Extension<Source>,
-    request: Request,
-) -> Result<Json<Value>, ApiError> {
-    let message: LegacyMessage = request::json(request, MAX_BODY).await?;
-    if !valid_text(&message.text) || !valid_id(&message.from) {
-        return Err(ApiError::malformed());
-    }
-    let (id, status) = mailbox
-        .legacy_message(
-            &message.session,
-            &message.text,
-            Some((source, &message.from)),
-        )
+        .owner_message(&message.session, &message.text)
         .await?;
     Ok(Json(json!({ "id": id, "status": status })))
 }

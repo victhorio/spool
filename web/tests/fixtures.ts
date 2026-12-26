@@ -1,4 +1,4 @@
-import { projectRetrieval } from "../../plugin/src/projection"
+import { projectRetrieval } from "../../transcript/projection"
 
 const now = Date.UTC(2026, 10, 8, 15, 30)
 const time = (offset: number) => ({ created: now + offset, completed: now + offset + 1 })

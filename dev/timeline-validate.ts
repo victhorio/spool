@@ -1,8 +1,9 @@
 import assert from "node:assert/strict"
 import { mkdir, mkdtemp, rm } from "node:fs/promises"
 import path from "node:path"
-import { projectMessage } from "../plugin/src/projection"
+import { projectMessage } from "../transcript/projection"
 import { requestReader } from "../plugin/src/retrieval"
+import { testArchive } from "./archive"
 import { saveTranscript } from "../plugin/src/transcript"
 import { waitFor } from "./command"
 import { LocalStack } from "./stack"
@@ -25,7 +26,7 @@ try {
   await stack.ready()
   const source = await stack.source("timeline")
   const other = await stack.source("other")
-  const archive = { url: stack.url, token: source.token }
+  const archive = testArchive(stack.url, source.token)
   const session = "synthetic-review"
   const reference = `${source.source_id}/${session}`
   const collectorOnly = "Collector-only zircon rendering"
@@ -327,7 +328,7 @@ try {
   const unprojectedFile = path.join(root, "unprojected.ndjson")
   assert.equal(JSON.parse(await saveTranscript(archive, { session: fallbackReference, revision: fallbackRevision, path: unprojectedFile }, undefined, true)).verified, true)
   assert.match(await Bun.file(unprojectedFile).text(), /Accepted while interpretation was paused/)
-  const legacyWhilePaused = JSON.parse(await requestReader(archive, "read", { session: reference, include_details: true }))
+  const legacyWhilePaused = JSON.parse(await requestReader(archive, "read", { session: reference, include_details: true }, { timeline: false }))
   assert.match(legacyWhilePaused.messages[0].text, /Investigate the skyline revision/)
   await stack.compose("--file", override, "--file", restoredOverride, "up", "--detach", "--wait", "server")
   await stack.ready()

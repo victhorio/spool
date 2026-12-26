@@ -1,7 +1,7 @@
 import { bounded, conversation, record, visible, type Outline } from "./outline"
 export { bounded, visible } from "./outline"
 
-/** Fields shared by native OpenCode exports and normalized Antigravity transcripts. */
+/** Session metadata and IDs used by archive fixtures. */
 export interface Transcript {
   info: { id: string; title?: string; location: { directory?: string }; time: { updated: number } }
   messages: { id: string }[]

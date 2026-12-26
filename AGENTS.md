@@ -3,17 +3,17 @@
 Spool archives coding-agent sessions across machines, starting with OpenCode.
 The archive preserves sessions even when their machines disappear. The artifact
 library keeps documents according to owner activity, favorites, shares and
-embedded images. Delivery reaches online OpenCode plugins to message existing
+embedded images. Delivery reaches online Spool daemons to message existing
 sessions or start new ones on machines that allow remote starts.
 Built-in reader-agent orchestration and session resume remain out of scope.
 
 ## Architecture
 
 `server/` is the Rust service. It owns authentication, validation and durable
-storage in PostgreSQL, with migrations in `server/migrations/`. `plugin/` is the
-TypeScript OpenCode plugin. It owns capture, repository discovery, OpenCode text
-projections, uploads, and tool and skill registration. `web/` is the reader.
-Keep OpenCode-specific parsing in the plugin and reader, not the database.
+storage in PostgreSQL, with migrations in `server/migrations/`. `client/` is the
+Blood daemon for capture, delivery, and local archive access. `plugin/` exposes
+the daemon to OpenCode agents. `transcript/` interprets original messages for
+the archive's indexing worker and `web/`, the reader.
 OpenCode's public exports, not its private SQLite schema, define what Spool
 archives. SDK dependencies are pinned for reproducible builds, not to restrict
 the host's OpenCode version.
@@ -25,9 +25,9 @@ images, scoped to the share UUID.
 The backend must not depend on a user's computer staying online. Railway is
 the initial host; keep the service ordinary Rust and Postgres.
 
-Pushing to `main` deploys production. Each machine keeps running the plugin
-commit it installed until `bun run install-plugin` runs there again, so server
-changes that plugins depend on must deploy first.
+Pushing to `main` deploys production. Run `bun run install-plugin` to update
+the daemon and plugin on each machine. Coordinate breaking server and client
+changes as one rollout.
 
 Efficiency is part of the project's appeal: avoid unnecessary work, copies and
 allocations, and use measured workloads to guide more involved optimizations.

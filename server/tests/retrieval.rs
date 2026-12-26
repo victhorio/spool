@@ -58,7 +58,7 @@ impl Harness {
             .collect();
         let body = json!({
             "base_revision": null, "format": "opencode.v2", "upstream_version": "fixture", "collector_version": "fixture",
-            "captured_at": "2026-11-09T02:00:00Z", "info": {"id": id},
+            "captured_at": "2026-11-09T02:00:00Z", "info": {"id": id, "title": title},
             "message_order": messages.iter().map(|item| item["id"].clone()).collect::<Vec<_>>(),
             "upsert_messages": messages,
             "retrieval": {"version": 1, "repository": repository, "title": title, "activity": 1000, "messages": projections},
@@ -74,6 +74,20 @@ impl Harness {
         let status = response.status();
         let body = response.text().await.unwrap();
         assert_eq!(status, StatusCode::CREATED, "{body}");
+        // Publish synthetic speech for discovery tests running without a worker.
+        let source = Uuid::parse_str(token.split('.').nth(1).unwrap()).unwrap();
+        sqlx::query(
+            "UPDATE timeline_entries t SET role='assistant', discovery_text=m.conversation_text,
+               items=CASE WHEN m.conversation_text='' THEN '[]'::jsonb ELSE
+                 jsonb_build_array(jsonb_build_object('kind','speech','text',m.conversation_text)) END
+             FROM messages m WHERE m.source_id=t.source_id AND m.session_id=t.session_id
+               AND m.message_id=t.message_id AND t.source_id=$1 AND t.session_id=$2",
+        )
+        .bind(source)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .unwrap();
     }
 
     async fn call(&self, operation: &str, input: Value) -> Value {
@@ -344,17 +358,17 @@ async fn exercise(h: &Harness, a: &admin::Credential, b: &admin::Credential) {
 
     let found = h
         .call(
-            "find",
+            "discover",
             json!({"query": "NEEDLE pipeline", "repository": repository, "limit": 1}),
         )
         .await;
     assert_eq!(
         found["coverage"],
-        json!({"total_sessions": 5, "indexed_sessions": 4, "unassigned_repository_sessions": 2})
+        json!({"total_sessions": 5, "indexed_sessions": 5, "unassigned_repository_sessions": 2})
     );
     assert_eq!(found["sessions"].as_array().unwrap().len(), 1);
     let next = h
-        .call("find", json!({"cursor": found["next_cursor"]}))
+        .call("discover", json!({"cursor": found["next_cursor"]}))
         .await;
     assert_eq!(next["sessions"].as_array().unwrap().len(), 1);
     let references: std::collections::BTreeSet<_> = [
@@ -371,14 +385,14 @@ async fn exercise(h: &Harness, a: &admin::Credential, b: &admin::Credential) {
     );
     assert!(next["next_cursor"].is_null());
     assert_eq!(
-        h.call("find", json!({"query":"needle pipeline"})).await["sessions"]
+        h.call("discover", json!({"query":"needle pipeline"})).await["sessions"]
             .as_array()
             .unwrap()
             .len(),
         3
     );
     assert_eq!(
-        h.call("find", json!({"query":"archive fixture"})).await["sessions"][0]["match"],
+        h.call("discover", json!({"query":"archive fixture"})).await["sessions"][0]["match"],
         Value::Null
     );
 
@@ -440,19 +454,9 @@ async fn exercise(h: &Harness, a: &admin::Credential, b: &admin::Credential) {
         .await;
     assert_eq!(tools["matches"][0]["index"], 2);
     assert_eq!(
-        h.call("find", json!({"query":"secret_tool_marker"})).await["sessions"],
+        h.call("discover", json!({"query":"secret_tool_marker"}))
+            .await["sessions"],
         json!([])
-    );
-    assert_eq!(
-        h.call(
-            "find",
-            json!({"query":"secret_tool_marker", "include_tools":true})
-        )
-        .await["sessions"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
     );
     assert_eq!(
         h.call("search", json!({"session": ref_a, "query":"50%_done"}))
@@ -542,11 +546,15 @@ async fn exercise(h: &Harness, a: &admin::Credential, b: &admin::Credential) {
     )
     .await;
     for (operation, body) in [
-        ("find", json!({"source":a.source_id})),
-        ("find", json!({"directory":"atlas"})),
-        ("find", json!({"limit":51})),
-        ("find", json!({"query":" "})),
-        ("find", json!({"query":"x".repeat(513)})),
+        ("discover", json!({"source":a.source_id})),
+        ("discover", json!({"directory":"atlas"})),
+        ("discover", json!({"limit":51})),
+        ("discover", json!({"query":" "})),
+        ("discover", json!({"query":"x".repeat(513)})),
+        (
+            "discover",
+            json!({"query":"secret_tool_marker", "include_tools":true}),
+        ),
         (
             "search",
             json!({"session":ref_a,"query":"needle","limit":101}),
@@ -575,7 +583,7 @@ async fn exercise(h: &Harness, a: &admin::Credential, b: &admin::Credential) {
     let suffix = if h.token.ends_with('A') { 'E' } else { 'A' };
     let forged = format!("{}{suffix}", &h.token[..h.token.len() - 1]);
     for token in [None, Some(forged.as_str())] {
-        let mut request = h.client.post(format!("{}/v1/agent/find", h.url));
+        let mut request = h.client.post(format!("{}/v1/agent/discover", h.url));
         if let Some(token) = token {
             request = request.bearer_auth(token);
         }
@@ -593,7 +601,7 @@ async fn exercise(h: &Harness, a: &admin::Credential, b: &admin::Credential) {
         .unwrap();
     let response = h
         .client
-        .post(format!("{}/v1/agent/find", h.url))
+        .post(format!("{}/v1/agent/discover", h.url))
         .bearer_auth(&a.token)
         .json(&json!({}))
         .send()
@@ -606,6 +614,7 @@ async fn exercise(h: &Harness, a: &admin::Credential, b: &admin::Credential) {
         .await
         .unwrap();
     for (path, status) in [
+        ("/v1/agent/find", StatusCode::NOT_FOUND),
         ("/api/agent/find", StatusCode::NOT_FOUND),
         ("/v1/agent/unknown", StatusCode::NOT_FOUND),
     ] {
@@ -652,7 +661,7 @@ async fn exercise(h: &Harness, a: &admin::Credential, b: &admin::Credential) {
     }
     let mut page = h
         .call(
-            "find",
+            "discover",
             json!({"query":"stress", "repository":long_repository,"limit":50}),
         )
         .await;
@@ -667,7 +676,9 @@ async fn exercise(h: &Harness, a: &admin::Credential, b: &admin::Credential) {
         if page["next_cursor"].is_null() {
             break;
         }
-        page = h.call("find", json!({"cursor":page["next_cursor"]})).await;
+        page = h
+            .call("discover", json!({"cursor":page["next_cursor"]}))
+            .await;
     }
     assert!(pages > 1);
     assert_eq!(seen.len(), 18);
@@ -693,7 +704,7 @@ async fn exercise(h: &Harness, a: &admin::Credential, b: &admin::Credential) {
         .unwrap();
     assert_eq!(
         h.call(
-            "find",
+            "discover",
             json!({"query":"needle pipeline","repository":repository})
         )
         .await["sessions"]
@@ -823,29 +834,13 @@ async fn eligible_passages(h: &Harness, a: &admin::Credential) {
         .await["messages"][0]["text"],
         "private attachment body"
     );
-    let find_and_search = async |query: &str, include_tools| {
+    let search_passage = async |query: &str, include_tools| {
         let search = h
             .call(
                 "search",
                 json!({"session":reference,"query":query,"include_tools":include_tools}),
             )
             .await;
-        let found = h
-            .call("find", json!({"query":query,"include_tools":include_tools}))
-            .await;
-        assert_eq!(
-            found["sessions"].as_array().unwrap().len(),
-            search["matches"].as_array().unwrap().len(),
-            "{query}",
-        );
-        let matched = found["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|item| item["session"] == "eligible-passages")
-            .map(|session| &session["match"])
-            .unwrap_or(&Value::Null);
-        assert_eq!(&search["matches"][0], matched, "{query}");
         search["matches"][0].clone()
     };
     let excerpt_start = |prefix: &str| prefix.char_indices().rev().nth(127).unwrap().0;
@@ -886,7 +881,7 @@ async fn eligible_passages(h: &Harness, a: &admin::Credential) {
     ];
     let mut before = Vec::new();
     for (query, include_tools, expected, offset) in cases {
-        let passage = find_and_search(query, include_tools).await;
+        let passage = search_passage(query, include_tools).await;
         assert_eq!(passage["index"], 1, "{query}");
         assert_eq!(passage["excerpt"], expected, "{query}");
         let page = h
@@ -903,7 +898,7 @@ async fn eligible_passages(h: &Harness, a: &admin::Credential) {
         before.push(passage);
     }
     for query in ["speculation", "shell_header_only", "attachment"] {
-        assert_eq!(find_and_search(query, true).await, Value::Null, "{query}");
+        assert_eq!(search_passage(query, true).await, Value::Null, "{query}");
     }
 
     // Search on packed rows must work even if there is no readable detail.
@@ -925,7 +920,7 @@ async fn eligible_passages(h: &Harness, a: &admin::Credential) {
     .await;
     for ((query, include_tools, _, _), expected) in cases.into_iter().zip(before) {
         assert_eq!(
-            find_and_search(query, include_tools).await,
+            search_passage(query, include_tools).await,
             expected,
             "{query}"
         );
@@ -1079,27 +1074,18 @@ async fn aliases_and_compact_cursors(h: &Harness, a: &admin::Credential, b: &adm
     );
 
     let found = h
-        .call("find", json!({"query":"compactneedle","limit":1}))
+        .call("discover", json!({"query":"compactneedle","limit":1}))
         .await;
-    let v2_find = "AgABDWNvbXBhY3RuZWVkbGUAAAEBAtIPEAAAAAAAAAAAAAAAAAAAAAEec2VzX2NvbXBhY3RfdW5pcXVlMDAwMDAwMDAwMDAw";
-    assert_eq!(h.call("find", json!({"cursor":v2_find})).await, found);
     let first = &found["sessions"][0];
     let first_reference = first["session"].as_str().unwrap();
     assert_eq!(first["url"], format!("{READER}/sessions/{first_reference}"));
-    assert_eq!(
-        first["match"]["url"],
-        format!(
-            "{READER}/sessions/{first_reference}#{}",
-            first["match"]["index"]
-        )
-    );
     let find_cursor = found["next_cursor"].as_str().unwrap();
-    let next = h.call("find", json!({"cursor":find_cursor})).await;
+    let next = h.call("discover", json!({"cursor":find_cursor})).await;
     assert_ne!(next["sessions"][0]["session"], first["session"]);
-    for operation in ["find", "search", "read"] {
+    for operation in ["discover", "search", "read"] {
         let mut bytes = URL_SAFE_NO_PAD
             .decode(match operation {
-                "find" => find_cursor,
+                "discover" => find_cursor.strip_prefix("d.").unwrap(),
                 "search" => search_cursor,
                 _ => read_cursor,
             })
@@ -1112,7 +1098,7 @@ async fn aliases_and_compact_cursors(h: &Harness, a: &admin::Credential, b: &adm
         for bytes in [bytes, unknown_version, trailing] {
             h.error(
                 operation,
-                json!({"cursor":URL_SAFE_NO_PAD.encode(bytes)}),
+                json!({"cursor":format!("{}{}", if operation == "discover" { "d." } else { "" }, URL_SAFE_NO_PAD.encode(bytes))}),
                 StatusCode::BAD_REQUEST,
                 "malformed_request",
             )

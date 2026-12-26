@@ -1,6 +1,6 @@
-import { projectTimeline } from "../plugin/src/timeline"
-import { bounded, record } from "../plugin/src/outline"
-import { toolEvidence } from "../plugin/src/projection"
+import { projectTimeline } from "../transcript/timeline"
+import { bounded, record } from "../transcript/outline"
+import { toolEvidence } from "../transcript/projection"
 
 const responseBytes = 64 * 1024 * 1024
 // The original JSON has a 16 MiB limit. Numbering large structured tool

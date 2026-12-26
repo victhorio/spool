@@ -17,9 +17,7 @@ neither implies all child work has stopped.
 
 Use `spool_search_messages` after selecting a session. Add
 `include_tools: true` to include its tool inputs and outputs alongside speech
-and timeline events. Reasoning and
-inline binary data are never searched. Older clients can still use the legacy
-`/v1/agent/find` contract; new clients use `/v1/agent/discover`.
+and timeline events. Reasoning and inline binary data are never searched.
 
 Terms may occur in different speech or tool spans of one message. The excerpt
 stays within the first span containing the first term, checking speech before
@@ -70,8 +68,8 @@ indexed. A pinned read can return `timeline_pending` while its passage is
 being rebuilt. A repository filter excludes sessions without a known repository.
 
 Short queries have a separate read-only Postgres connection, so an exhaustive
-short search can't occupy the regular discovery connection. Scoped search and
-legacy find share another connection. Search requests wait at most half a
+short search can't occupy the regular discovery connection. Scoped search
+uses another connection. Search requests wait at most half a
 second for a connection. Machine search has a four-second server deadline
 including authentication. PostgreSQL bounds each search statement to three
 seconds, so a statement started late can finish cleaning up after the HTTP

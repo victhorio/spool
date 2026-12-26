@@ -2,9 +2,10 @@
 import assert from "node:assert/strict"
 import { mkdir, mkdtemp, rm } from "node:fs/promises"
 import path from "node:path"
-import { conversation } from "../plugin/src/outline"
-import { projectRetrieval } from "../plugin/src/projection"
+import { conversation } from "../transcript/outline"
+import { projectRetrieval } from "../transcript/projection"
 import { requestReader } from "../plugin/src/retrieval"
+import { testArchive } from "./archive"
 import { startAccess } from "./access"
 import { command, waitFor } from "./command"
 import { LocalStack, type Source } from "./stack"
@@ -158,7 +159,7 @@ async function measure(compress: boolean) {
       assert(result === JSON.stringify(s.messages[i % page]))
       if (j % 2 === 0) {
         const start = performance.now()
-        const hits = JSON.parse(await requestReader({ url, token }, "search", { session, query: "traceEND", include_tools: true }))
+        const hits = JSON.parse(await requestReader(testArchive(url, token), "search", { session, query: "traceEND", include_tools: true }))
         searches.push(performance.now() - start)
         assert.equal(hits.matches.length, 20)
         assert(hits.matches.every((m: { excerpt: string }) => m.excerpt.includes("traceEND")))
@@ -175,7 +176,7 @@ async function measure(compress: boolean) {
     const start = performance.now()
     let cursor: string | null = null
     do {
-      const result = JSON.parse(await requestReader({ url, token }, "read", cursor ? { cursor } : { session, include_details: true }))
+      const result = JSON.parse(await requestReader(testArchive(url, token), "read", cursor ? { cursor } : { session, include_details: true }))
       chunks.push(result.messages[0].text)
       cursor = result.next_cursor
     } while (cursor)

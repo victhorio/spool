@@ -1,0 +1,331 @@
+namespace spool
+
+priv const SNAPSHOT_LIMIT: u64 = 16 * 1024 * 1024
+priv const CHECKPOINT_HEADER: u64 = 16384
+
+@derive(std.Json)
+priv struct CheckpointHeader {
+    revision: str,
+    stamp: str,
+    fingerprint: str,
+    repository: str,
+    remote: str,
+}
+
+priv struct Checkpoint {
+    header: CheckpointHeader,
+    hashes: Map<str, str>,
+}
+
+@derive(std.Json)
+priv struct InventoryItem {
+    session_id: str,
+    revision: str,
+    deleted: bool,
+}
+
+@derive(std.Json)
+priv struct InventoryPage {
+    sessions: Vec<InventoryItem>,
+    next_cursor: Option<str>,
+}
+
+priv struct Sync {
+    http: u64,
+    source: Source,
+    path: str,
+    repository_remote: str,
+    revisions: Map<str, str>,
+    purged: Set<str>,
+}
+
+priv struct Snapshot {
+    id: str,
+    stamp: str,
+    format: str,
+    version: str,
+    rewinds: Vec<str>,
+}
+
+priv struct Manifest {
+    order: std.bytes.Bytes,
+    body: std.bytes.Bytes,
+    hashes: Map<str, str>,
+    has_upserts: bool,
+}
+
+priv struct Baseline {
+    revision: Option<str>,
+    previous: Option<CheckpointHeader>,
+    hashes: Map<str, str>,
+}
+
+@derive(std.Json)
+priv struct ArchivedManifest {
+    revision: str,
+    hashes: Map<str, str>,
+}
+
+@derive(Copy)
+priv struct SnapshotTooLarge {}
+
+priv fn digest(data: [u8]) -> str needs { Native } {
+    let hash = Vec.filled<u8>(32, 0)
+    Native.hash(data, mut hash)
+    hex(hash)
+}
+
+priv fn sync_open(config: Config, source: Source, http: u64) -> Sync needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${config.directory}/checkpoints/${source.id}"
+    std.sys.Fs.make_dir_all(path)?
+    Sync {
+        http,
+        source: source.clone(),
+        path,
+        repository_remote: config.repository_remote.clone(),
+        revisions: Map.new(),
+        purged: Set.new(),
+    }
+}
+
+@derive(std.Json)
+priv struct SetAlias { alias: str }
+
+priv fn inventory(mut sync: Sync) needs { Native } fails { Unavailable, std.Malformed, std.json.Bad } {
+    let next = ""
+    let revisions: Map<str, str> = Map.new()
+    let purged: Set<str> = Set.new()
+    while true {
+        let route = if next.is_empty() { "/v1/sync/sessions" } else { "/v1/sync/sessions?cursor=${escape(next)}" }
+        let reply = request(sync.http, sync.source.archive, "GET", route, [], 15000, 2 * 1024 * 1024)?
+        if !success(reply.status) { fail Unavailable {} }
+        let page = std.json.Cursor.new(reply.body).decode<InventoryPage>()?
+        for item in page.sessions {
+            if item.deleted {
+                let _ = purged.insert(item.session_id.clone())
+            } else {
+                revisions.insert(item.session_id.clone(), item.revision.clone())
+            }
+        }
+        let .Some(cursor) = page.next_cursor else { break }
+        next = cursor
+    }
+    sync.revisions = revisions
+    sync.purged = purged
+}
+
+priv fn register_source(http: u64, source: Source) needs { Native } fails { Unavailable, std.Malformed } {
+    if source.alias.is_empty() { return }
+    let body = std.json.encode(SetAlias { alias: source.alias.clone() })
+    let reply = request(http, source.archive, "PUT", "/v1/sync/source", body, 15000, 16384)?
+    if !success(reply.status) { fail Unavailable {} }
+}
+
+priv fn checkpoint_path(sync: Sync, id: str) -> str needs { Native } {
+    "${sync.path}/${digest(id)}.json"
+}
+
+priv fn checkpoint(sync: Sync, id: str) -> Option<Checkpoint> needs { Native, std.sys.Fs } {
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(checkpoint_path(sync, id), SNAPSHOT_LIMIT)?
+        let end = header_end(bytes.view_of())?
+        let header = std.json.Cursor.new(bytes.view_of()[0..end]).decode<CheckpointHeader>()?
+        let hashes = std.json.Cursor.new(bytes.view_of()[end+1..bytes.len()]).decode<Map<str, str>>()?
+        .Some(Checkpoint { header, hashes })
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.json.Bad { .. } => .None,
+        std.NotFound {} => .None,
+    }
+}
+
+priv fn header_end(bytes: [u8]) -> u64 fails { std.NotFound } {
+    for i in 0..std.num.min(bytes.len(), CHECKPOINT_HEADER) {
+        if bytes[i] == '\n' { return i }
+    }
+    fail std.NotFound {}
+}
+
+priv fn checkpoint_header(sync: Sync, id: str) -> Option<CheckpointHeader> needs { Native, std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(checkpoint_path(sync, id), .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let info = std.sys.Fs.stat_fd(fd)?
+        if info.kind != .File { return .None }
+        let prefix = std.sys.Fs.read_exact_at(fd, 0, std.num.min(info.len, CHECKPOINT_HEADER))?
+        let end = header_end(prefix)?
+        .Some(std.json.Cursor.new(prefix[0..end]).decode<CheckpointHeader>()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.json.Bad { .. } => .None,
+        std.NotFound {} => .None,
+    }
+}
+
+priv fn already_captured(sync: Sync, id: str, stamp: str) -> bool needs { Native, std.sys.Fs } {
+    if sync.purged.contains(id) { return true }
+    let .Some(revision) = sync.revisions.lookup(id) else { return false }
+    let .Some(saved) = checkpoint_header(sync, id) else { return false }
+    saved.revision == revision && saved.stamp == stamp && saved.remote == sync.repository_remote
+}
+
+priv fn baseline(sync: Sync, id: str) -> Baseline needs { Native, std.sys.Fs } {
+    let revision = sync.revisions.lookup(id)
+    let loaded = checkpoint(sync, id)
+    if loaded is .Some(saved) {
+        let hashes = if revision == .Some(saved.header.revision.clone()) { saved.hashes } else { Map.new() }
+        return Baseline { revision, previous: .Some(saved.header), hashes }
+    }
+    Baseline { revision, previous: .None, hashes: Map.new() }
+}
+
+priv fn restore_baseline(mut sync: Sync, id: str, mut base: Baseline)
+    needs { Native } fails { Unavailable, std.Malformed, std.json.Bad } {
+    let .Some(revision) = base.revision else { return }
+    if base.previous is .Some(previous) && previous.revision == revision { return }
+    let path = "/v1/sync/sessions/${escape(id)}/manifest"
+    let reply = request(sync.http, sync.source.archive, "GET", path, [], 30000, 32 * 1024 * 1024)?
+    if reply.status == 404 {
+        let _ = sync.revisions.remove(id)
+        fail Unavailable {}
+    }
+    if !success(reply.status) { fail Unavailable {} }
+    let manifest = std.json.Cursor.new(reply.body).decode<ArchivedManifest>()?
+    if manifest.revision != revision {
+        sync.revisions.insert(id.clone(), manifest.revision)
+        fail Unavailable {}
+    }
+    base.hashes = manifest.hashes
+}
+
+priv fn empty_manifest() -> Manifest {
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"upsert_messages\":[")
+    Manifest { order: std.bytes.Bytes.new(), body, hashes: Map.new(), has_upserts: false }
+}
+
+priv fn append_messages(mut manifest: Manifest, mut entries: std.json.Cursor, base: Baseline)
+    needs { Native } fails { std.json.Bad, SnapshotTooLarge, Unavailable } {
+    while (entries.next_elem()?) is .Some(entry) {
+        if manifest.hashes.len() >= 100000 { fail SnapshotTooLarge {} }
+        let id = entry.field("id")?.as_str()?
+        if manifest.hashes.contains(id) { fail Unavailable {} }
+        let bytes = entry.raw()?
+        let hash = digest(bytes)
+        let encoded_id = std.json.encode(id)
+        if !manifest.order.is_empty() { manifest.order.push_byte(',') }
+        manifest.order.push_str(encoded_id)
+        let prior = base.hashes.get_view(id)
+        if prior.is_none() || (prior is .Some(value) && value != hash) {
+            if manifest.body.len() + manifest.order.len() + bytes.len() >= SNAPSHOT_LIMIT { fail SnapshotTooLarge {} }
+            if manifest.has_upserts { manifest.body.push_byte(',') }
+            manifest.body.push_bytes(bytes)
+            manifest.has_upserts = true
+        }
+        if manifest.body.len() + manifest.order.len() >= SNAPSHOT_LIMIT { fail SnapshotTooLarge {} }
+        manifest.hashes.insert(id, hash)
+    }
+}
+
+@derive(Copy, std.Eq)
+priv enum Uploaded {
+    Done,
+    Retry,
+    Rejected,
+}
+
+priv fn save_checkpoint(sync: Sync, id: str, header: CheckpointHeader, hashes: Map<str, str>)
+    needs { Native, std.sys.Fs } fails { std.sys.IoError } {
+    let output = std.json.Writer.new()
+    output.value(header)
+    output.newline()
+    output.value(hashes)
+    let bytes = output.finish_bytes()
+    std.sys.Fs.write_atomic(checkpoint_path(sync, id), bytes.view_of())?
+}
+
+priv fn upload(mut sync: Sync, transcript: std.json.Cursor, snapshot: Snapshot) -> Uploaded
+    needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio }
+    fails { Unavailable, std.Malformed, std.json.Bad, std.sys.IoError } {
+    if sync.purged.contains(snapshot.id) { return .Done }
+    let base = baseline(sync, snapshot.id)
+    restore_baseline(mut sync, snapshot.id, mut base)?
+    let manifest = empty_manifest()
+    let entries = transcript.field("messages")?
+    try { append_messages(mut manifest, mut entries, base)? } catch {
+        SnapshotTooLarge {} => return oversized(snapshot),
+        _ => ?,
+    }
+    submit(mut sync, snapshot, transcript.field("info")?, base, move manifest)?
+}
+
+priv fn oversized(snapshot: Snapshot) -> Uploaded needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Spool: ${snapshot.format} session ${snapshot.id} exceeds the snapshot upload limit")
+    .Rejected
+}
+
+priv fn submit(mut sync: Sync, snapshot: Snapshot, info: std.json.Cursor, base: Baseline, move manifest: Manifest) -> Uploaded
+    needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio }
+    fails { Unavailable, std.Malformed, std.json.Bad, std.sys.IoError } {
+    if info.field("id")?.as_str()? != snapshot.id { return .Rejected }
+    let directory = info.field("location")?.str_or("directory", "")?
+    let discovered = repository(directory, sync.repository_remote)
+    let repo = if !discovered.is_empty() { discovered.clone() } else {
+        match base.previous {
+            .Some(previous) => previous.repository.clone(),
+            .None => "",
+        }
+    }
+    let raw = info.raw()?
+    let repository = std.json.encode(repo)
+    let fingerprint = digest("${digest(manifest.order.view_of())}${digest(raw)}$repository")
+    let header = CheckpointHeader {
+        revision: (base.revision ?? "").clone(), stamp: snapshot.stamp.clone(), fingerprint,
+        repository: repo, remote: sync.repository_remote.clone(),
+    }
+    if !manifest.has_upserts && base.previous is .Some(previous) &&
+        header.revision == previous.revision && previous.fingerprint == header.fingerprint {
+        if previous.stamp != snapshot.stamp || previous.remote != sync.repository_remote {
+            save_checkpoint(sync, snapshot.id, header, manifest.hashes)?
+        }
+        return .Done
+    }
+    let time = std.json.encode(std.time.format_rfc3339(std.sys.Clock.wall()))
+    let revision = std.json.encode(base.revision)
+    let format = std.json.encode(snapshot.format)
+    let version = std.json.encode(snapshot.version)
+    let rewinds = std.json.encode(snapshot.rewinds)
+    manifest.body.push_str("],\"base_revision\":$revision,\"format\":$format,\"upstream_version\":$version,\"collector_version\":\"0.2.0\",\"captured_at\":$time,\"repository\":$repository,\"rewinds\":$rewinds,\"info\":")
+    manifest.body.push_bytes(raw)
+    manifest.body.push_str(",\"message_order\":[")
+    manifest.body.push_bytes(manifest.order.view_of())
+    manifest.body.push_str("]}")
+    if manifest.body.len() > SNAPSHOT_LIMIT { return oversized(snapshot) }
+    let route = "/v1/sync/sessions/${escape(snapshot.id)}/snapshot"
+    let reply = request(sync.http, sync.source.archive, "POST", route, manifest.body.view_of(), 30000, 32768)?
+    if success(reply.status) {
+        let revision = std.json.Cursor.new(reply.body).field("revision")?.as_str()?
+        sync.revisions.insert(snapshot.id.clone(), revision.clone())
+        header.revision = revision
+        save_checkpoint(sync, snapshot.id, header, manifest.hashes)?
+        return .Done
+    }
+    if reply.status == 410 {
+        let _ = sync.purged.insert(snapshot.id.clone())
+        return .Done
+    }
+    if reply.status == 409 {
+        let error = std.json.Cursor.new(reply.body).field("error")?
+        if error.field("code")?.as_str()? == "revision_conflict" {
+            if error.opt_str("current_revision")? is .Some(revision) {
+                sync.revisions.insert(snapshot.id.clone(), revision)
+            } else {
+                let _ = sync.revisions.remove(snapshot.id)
+            }
+            return .Retry
+        }
+    }
+    if reply.status >= 500 || reply.status == 429 { return .Retry }
+    std.sys.Stdio.eprintln("Spool: rejected ${snapshot.format} snapshot (${reply.status})")
+    .Rejected
+}

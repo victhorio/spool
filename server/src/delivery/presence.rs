@@ -7,7 +7,6 @@ use crate::{error::ApiError, reference::SourceName};
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(i16)]
 pub(super) enum Protocol {
-    Legacy = 1,
     Typed = 2,
 }
 

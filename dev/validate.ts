@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { mkdir, mkdtemp, rm } from "node:fs/promises"
+import { mkdir, mkdtemp, rm, unlink } from "node:fs/promises"
 import path from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { isDeepStrictEqual } from "node:util"
@@ -8,6 +8,8 @@ import { activate, mutateWithoutEvent, seed, type Host } from "./fixtures"
 import { LocalStack, type Source } from "./stack"
 import { conversation, conversationLog, logSteps } from "./antigravity"
 import { requestReader } from "../plugin/src/retrieval"
+import { testArchive } from "./archive"
+import { daemonDirectory } from "./spool-client"
 
 interface Envelope {
   base_revision: string | null
@@ -97,10 +99,9 @@ try {
   await seed(host, id)
   let before = await converged(host, source, id)
   assert.equal(before.messages.length, 3)
-  const pluginLog = await Bun.file(path.join(host.root, "opencode.log")).text()
-  assert.equal(pluginLog.split('"event":"connected"').length - 1, 1, "two active Locations must share one collector")
-  pass("real plugin exports ordered structured messages, inline attachment, tool results, Unicode and NUL")
+  pass("daemon exports ordered structured messages, inline attachment, tool results, Unicode and NUL")
 
+  await host.client.session.command({ sessionID: id, name: "spool-repair", text: "" })
   const captured = await waitFor("Antigravity backfill", () => archived(agy, conversation), 15_000, stack.signal)
   assert.equal(captured.messages.length, 3)
   assert.equal((captured.info as { location: { directory: string } }).location.directory, path.join(host.root, "project-b"))
@@ -108,11 +109,11 @@ try {
   assert.equal(await archived(source, conversation), undefined)
   assert.equal(await stack.sql(`SELECT format FROM sessions WHERE session_id='${conversation}'`), "antigravity.v1")
   assert.equal(await stack.sql(`SELECT count(*) FROM machine_presence WHERE source_id='${agy.source_id}'`), "0")
-  const archive = { url: stack.url, token: source.token }
-  const find = async (query: string, include_tools = false) => JSON.parse(await requestReader(archive, "find", { query, include_tools })).sessions
-  assert.equal((await find("liftoff"))[0].session, conversation)
+  const archive = testArchive(stack.url, source.token)
+  const find = async (query: string) => JSON.parse(await requestReader(archive, "find", { query })).sessions
+  await waitFor("Antigravity search", async () => (await find("liftoff"))[0]?.session === `lab-agy/${conversation}` ? true : undefined)
   assert.equal((await find("launchWindow")).length, 0)
-  assert.equal((await find("launchWindow", true))[0].session, conversation)
+  assert.equal(JSON.parse(await requestReader(archive, "search", { session: conversation, query: "launchWindow", include_tools: true })).session, `lab-agy/${conversation}`)
   const brief = JSON.parse(await requestReader(archive, "read", { session: conversation, start: 1, end: 3, include_details: false }))
   assert.equal(brief.messages[0].text, "Check the launch sequence")
   assert.equal(brief.messages[2].text, "Ready for liftoff. 🚀")
@@ -131,9 +132,9 @@ try {
   // Even an accidental poll with this source must never make an Antigravity session messageable.
   await stack.sql(`INSERT INTO machine_presence (source_id, protocol) VALUES ('${agy.source_id}', 1)`)
   assert.equal((await find("liftoff"))[0].status, "offline")
-  const sent = await fetch(`${stack.url}/v1/messages`, { method: "POST",
+  const sent = await fetch(`${stack.url}/v1/delivery/message`, { method: "POST",
     headers: { authorization: `Bearer ${source.token}`, "content-type": "application/json" },
-    body: JSON.stringify({ from: id, session: conversation, text: "Must not deliver" }) })
+    body: JSON.stringify({ id: Bun.randomUUIDv7(), from: id, session: conversation, text: "Must not deliver" }) })
   assert.equal(sent.status, 409)
   assert.deepEqual(await sent.json(), { error: { code: "session_offline" } })
   pass("Antigravity source backfills, updates sparsely, supports search and read, and rejects delivery")
@@ -158,7 +159,7 @@ try {
   await repairLog(branch, 200)
   assert.equal((await archived(agy, conversation))?.messages.length, 3)
   assert.equal((await find("Telemetry confirmed")).length, 0)
-  assert.equal((await find("Rescheduled"))[0].session, conversation)
+  await waitFor("Antigravity rewind discovery", async () => (await find("Rescheduled"))[0]?.session === `lab-agy/${conversation}` ? true : undefined)
   pass("Antigravity retains the full archive across truncation and compaction, accepts an explicit rewind")
 
   const metadataStart = records.length
@@ -196,6 +197,32 @@ try {
   await host.client.session.update({ sessionID: idB, title: "Still captured after another Location closes" })
   await converged(host, source, idB)
   pass("two Location instances share capture and closing one does not stop the other")
+
+  const long = "ses_spool_long_capture"
+  const largeText = "a".repeat(8 * 1024 * 1024 + 4096)
+  await seed(host, long, "project-a", largeText)
+  await converged(host, source, long, 30_000)
+  const initial = await host.client.experimental.session.export({ sessionID: long })
+  // Reimport through the public API to grow the native history without a model.
+  await host.client.session.remove({ sessionID: long })
+  await host.client.experimental.session.import({
+    ...initial,
+    messages: [...initial.messages, {
+      id: "msg_large_append", type: "user", text: largeText.replace(/^a/, "b"), time: { created: Date.now() },
+    }],
+  })
+  const large = await converged(host, source, long, 45_000)
+  assert.equal(large.messages.length, 4)
+  assert.ok(records.some((record) => record.session === long && record.status === 200 && record.supplied === 1))
+  const checkpoint = new Bun.CryptoHasher("sha256").update(long).digest("hex")
+  await unlink(path.join(daemonDirectory(host.root), "checkpoints", source.source_id, `${checkpoint}.json`))
+  const longTitle = "Metadata on a transcript larger than one upload"
+  await host.client.session.update({ sessionID: long, title: longTitle })
+  const renamedLarge = await converged(host, source, long, 45_000)
+  assert.equal((renamedLarge.info as { title?: string }).title, longTitle)
+  assert.deepEqual(renamedLarge.messages.map((message) => message.xmin), large.messages.map((message) => message.xmin))
+  await host.client.session.remove({ sessionID: long })
+  pass("a cumulative transcript beyond 16 MiB keeps syncing through bounded pages, even after losing its checkpoint")
 
   let heating = true
   let edits = 0
@@ -247,7 +274,7 @@ try {
   await host.client.session.update({ sessionID: id, title: "Trigger competing acceptance" })
   // A database read can see the competing commit before the proxy records the retry.
   await waitFor("fresh upload after conflict", async () => records.slice(recordStart).find(record =>
-    record.session === id && record.status === 200 && record.supplied === 3), 30_000, stack.signal)
+    record.session === id && record.status === 200 && record.supplied === 1), 30_000, stack.signal)
   await converged(host, source, id)
   assert(records.slice(recordStart).some((record) => record.session === id && record.status === 409))
   pass("a real revision conflict discards the stale capture and re-exports fresh source data")

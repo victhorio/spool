@@ -4,7 +4,8 @@ COPY package.json bun.lock tsconfig.json ./
 COPY plugin/package.json ./plugin/package.json
 COPY web/package.json ./web/package.json
 RUN bun install --frozen-lockfile
-COPY plugin/src/outline.ts plugin/src/projection.ts plugin/src/timeline.ts plugin/src/transcript-stream.ts ./plugin/src/
+COPY plugin/src/transcript-stream.ts ./plugin/src/
+COPY transcript ./transcript
 COPY scripts/timeline-worker.ts ./scripts/
 COPY web ./web
 RUN bun run web:build

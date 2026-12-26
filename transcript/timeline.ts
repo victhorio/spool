@@ -1,5 +1,6 @@
 import { bounded, fileMarker, record, toolMarker, toolPreview, visible } from "./outline"
 
+
 export type TimelineItem =
   | { kind: "speech"; text: string; role: "user" | "assistant"; part?: number }
   | { kind: "tool"; label: string; part: number; failed?: true; preview?: string }

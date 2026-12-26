@@ -1,0 +1,78 @@
+namespace spool
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+    provide { Native } {
+        if Native.init() != 0 { return 1 }
+        std.sys.Process.ignore_sigpipe()
+        let args = std.os.args()
+        if args.len() != 2 || (args[0] != "daemon" && args[0] != "check-config") {
+            std.sys.Stdio.eprintln("Usage: spool daemon CONFIG_DIRECTORY | spool check-config CONFIG_FILE")
+            return 2
+        }
+        let validate = args[0] == "check-config"
+        let file = if validate { args[1].clone() } else { "${args[1]}/config.json" }
+        let loaded: Option<Config> = try load_config(args[1], file)
+        let .Some(config) = loaded else {
+            std.sys.Stdio.eprintln("Spool: could not load $file or its source tokens")
+            return 1
+        }
+        if validate { return 0 }
+        let held = provide { std.mem.Arena } {
+            try {
+                Native.lock(std.ffi.CStr.from_str("${config.directory}/daemon.lock")?) == 1
+            } catch { std.Malformed { .. } => false }
+        }
+        if !held {
+            std.sys.Stdio.eprintln("Spool: could not lock the daemon directory")
+            return 1
+        }
+        provide { std.tasks.PoolTasks } { run(config) }
+    }
+}
+
+priv fn run(config: Config) -> u8
+    needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.tasks.Tasks } {
+    let changes = std.sync.Channel.new<Change>(4096)
+    defer std.sync.Channel.release(move changes)
+    let repair = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move repair)
+    let ingress = std.sync.Channel.new<LocalConnection>(8)
+    defer std.sync.Channel.close_drain(move ingress) { move conn => discard_connection(move conn) }
+    let jobs = std.sync.Channel.new<LocalJob>(4)
+    defer std.sync.Channel.close_drain(move jobs) { move job => discard_job(move job) }
+    let bulk = std.sync.Channel.new<LocalJob>(2)
+    defer std.sync.Channel.close_drain(move bulk) { move job => discard_job(move job) }
+    scope {
+        let delivery = fork { delivery_loop(config) ?? std.sys.Process.exit(1) }
+        let events = fork { event_loop(config, changes) ?? std.sys.Process.exit(1) }
+        let capture = fork {
+            let started: Option<()> = try capture_loop(config, changes)
+            if started.is_none() { std.sys.Process.exit(1) }
+        }
+        let agy = fork {
+            if config.antigravity is .Some(source) {
+                let started: Option<()> = try agy_loop(config, source, repair)
+                if started.is_none() { std.sys.Process.exit(1) }
+            }
+        }
+        let first = fork { ipc_worker(config, jobs) ?? std.sys.Process.exit(1) }
+        let second = fork { ipc_worker(config, jobs) ?? std.sys.Process.exit(1) }
+        let large = fork { ipc_worker(config, bulk) ?? std.sys.Process.exit(1) }
+        let route_first = fork { route_clients(config, ingress, jobs, bulk, changes, repair) }
+        let route_second = fork { route_clients(config, ingress, jobs, bulk, changes, repair) }
+        if (try accept_clients("${config.directory}/spool.sock", ingress)).is_err() {
+            std.sys.Stdio.eprintln("Spool: could not listen on the local socket")
+        }
+        std.sys.Process.exit(1)
+        let _ = std.tasks.Task.join_ok(move delivery)
+        let _ = std.tasks.Task.join_ok(move events)
+        let _ = std.tasks.Task.join_ok(move capture)
+        let _ = std.tasks.Task.join_ok(move agy)
+        let _ = std.tasks.Task.join_ok(move first)
+        let _ = std.tasks.Task.join_ok(move second)
+        let _ = std.tasks.Task.join_ok(move large)
+        let _ = std.tasks.Task.join_ok(move route_first)
+        let _ = std.tasks.Task.join_ok(move route_second)
+    }
+    1
+}

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import type { SessionTransferData } from "@opencode/client"
-import { conversation } from "./outline"
-import { bounded, projectMessage, projectRetrieval, type RetrievalMessage } from "./projection"
+import { conversation } from "../../transcript/outline"
+import { bounded, projectMessage, projectRetrieval, type RetrievalMessage } from "../../transcript/projection"
 
 function checkSpans(message: RetrievalMessage): void {
   const bytes = Buffer.from(message.text)

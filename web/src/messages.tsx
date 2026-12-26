@@ -9,7 +9,7 @@ import {
 } from "react"
 import DOMPurify from "dompurify"
 import { Marked } from "marked"
-import { conversation, fileMarker, type Conversation, type Marker, type Outline } from "../../plugin/src/outline"
+import { conversation, fileMarker, type Conversation, type Marker, type Outline } from "../../transcript/outline"
 import { ArchiveError, messageDetailPath, object, read, sessionHref, type ConversationMessage, type Document, type Transcript } from "./api"
 import { plainClick } from "./shell"
 

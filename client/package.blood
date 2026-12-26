@@ -1,0 +1,8 @@
+Package {
+    name: "spool"
+    entry: "spool.main"
+    ffi: Ffi {
+        symbols: ["spool_*"]
+        common: Link { c_sources: ["transport.c"], libs: ["curl"] }
+    }
+}

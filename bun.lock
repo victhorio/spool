@@ -14,7 +14,6 @@
       "name": "@spool/opencode",
       "version": "0.1.0",
       "dependencies": {
-        "@opencode/client": "2.2.5",
         "@opencode/plugin": "2.2.5",
       },
     },

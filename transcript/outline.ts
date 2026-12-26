@@ -1,4 +1,4 @@
-/** Shared by capture and the reader for exports that predate projections. */
+/** Message labels shared by timeline indexing and the archive reader. */
 export type Marker =
   | { kind: "text" }
   | { kind: "tool"; name: string; failed?: true; preview?: string }

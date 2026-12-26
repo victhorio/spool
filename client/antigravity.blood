@@ -1,0 +1,332 @@
+namespace spool
+
+@derive(Copy)
+priv struct InvalidLog {}
+
+@derive(std.Json)
+priv struct ToolCall {
+    name: str,
+    @std.Json(raw)
+    args: str,
+}
+
+@derive(std.Json)
+priv struct Step {
+    step_index: u64,
+    @std.Json(rename: "type")
+    kind: str,
+    status: str,
+    created_at: str,
+    content: Option<str>,
+    error: Option<str>,
+    model: Option<str>,
+    exit_code: Option<i64>,
+    @std.Json(omit_empty)
+    tool_calls: Vec<ToolCall>,
+}
+
+@derive(Copy, std.Json)
+priv struct Created { created: i64 }
+
+@derive(Copy, std.Json)
+priv struct Times { created: i64, updated: i64 }
+
+@derive(std.Json)
+priv struct Workspace {
+    @std.Json(omit_empty)
+    directory: str,
+}
+
+@derive(std.Json)
+priv struct LogInfo { id: str, title: str, location: Workspace, time: Times }
+
+@derive(std.Json)
+priv struct Segment {
+    @std.Json(rename: "type")
+    kind: str,
+    @std.Json(omit_empty)
+    text: Option<str> = .None,
+    @std.Json(omit_empty)
+    name: Option<str> = .None,
+    @std.Json(omit_empty)
+    state: Option<ToolState> = .None,
+}
+
+@derive(std.Json)
+priv struct ToolState {
+    @std.Json(raw)
+    input: str,
+    status: str,
+    @std.Json(omit_empty)
+    content: Vec<Segment> = [],
+    @std.Json(omit_empty)
+    exitCode: Option<i64> = .None,
+    @std.Json(omit_empty)
+    error: str = "",
+}
+
+@derive(std.Json)
+priv struct LogMessage {
+    id: str,
+    time: Created,
+    @std.Json(rename: "type")
+    kind: str,
+    @std.Json(omit_empty)
+    agent: str = "",
+    @std.Json(omit_empty)
+    model: str = "",
+    @std.Json(omit_empty)
+    content: Option<Vec<Segment>> = .None,
+    @std.Json(omit_empty)
+    error: Option<str> = .None,
+    @std.Json(omit_empty)
+    description: str = "",
+    @std.Json(omit_empty)
+    text: Option<str> = .None,
+    @std.Json(omit_empty)
+    status: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct LogTranscript {
+    info: LogInfo,
+    messages: Vec<LogMessage>,
+}
+
+priv struct Normalized {
+    transcript: LogTranscript,
+    rewinds: Vec<str>,
+}
+
+priv fn failed_step(step: Step) -> bool {
+    step.status == "ERROR" || step.status == "INVALID" || step.status == "CANCELED" ||
+        step.status == "INTERRUPTED" || (step.exit_code ?? 0) != 0
+}
+
+priv fn ends_turn(step: Step) -> bool {
+    step.kind == "ERROR_MESSAGE" || (step.kind == "PLANNER_RESPONSE" && (
+        failed_step(step) || (step.status == "DONE" && step.tool_calls.is_empty() && !(step.content ?? "").trim().is_empty())
+    ))
+}
+
+priv fn user_text(content: str) -> str fails { InvalidLog } {
+    let requests: Vec<str> = []
+    let start: u64 = 0
+    while (try content.find_from("<USER_REQUEST>", start)).ok() is .Some(tag) {
+        let from = tag + 14
+        let close = content.find_from("</USER_REQUEST>", from) catch { std.NotFound {} => fail InvalidLog {} }
+        requests.push(content[from..close].trim().clone())
+        start = close + 15
+    }
+    if !requests.is_empty() { return std.text.join(requests, "\n") }
+    let end = std.num.min(content.find("<ADDITIONAL_METADATA>") ?? content.len(),
+        content.find("<USER_SETTINGS_CHANGE>") ?? content.len())
+    content[0..end].trim().clone()
+}
+
+priv fn segment_tool(name: str, args: str, step: Option<Step>) -> Segment {
+    let state = match step {
+        .Some(row) => {
+            let content: Vec<Segment> = match row.content {
+                .Some(text) => [Segment { kind: "text", text: .Some(text.clone()) }],
+                .None => [],
+            }
+            ToolState {
+                input: args.clone(),
+                status: if failed_step(row) { "error" } else { row.status.lower() },
+                content,
+                exitCode: row.exit_code,
+                error: (row.error ?? "").clone(),
+            }
+        },
+        .None => ToolState { input: args.clone(), status: "unknown" },
+    }
+    Segment { kind: "tool", name: .Some(name.clone()), state: .Some(state) }
+}
+
+priv fn normalize_log(id: str, text: str, directory: str) -> Normalized
+    fails { InvalidLog, std.json.Bad, std.Malformed } {
+    if !text.ends_with("\n") { fail InvalidLog {} }
+    let rows: Map<u64, Step> = Map.new()
+    let rewound: Set<u64> = Set.new()
+    let latest: Option<u64> = .None
+    for line in text.trim_end().lines() {
+        let step = std.json.Cursor.new(line).decode<Step>()?
+        if step.step_index > 1000000 { fail InvalidLog {} }
+        let _ = std.time.parse_rfc3339(step.created_at)?
+        for tool in step.tool_calls {
+            if std.json.Cursor.new(tool.args).kind()? != .Object { fail InvalidLog {} }
+        }
+        let index = step.step_index
+        if step.kind == "USER_INPUT" && (latest is .Some(last) && index <= last) {
+            let delete: Vec<u64> = []
+            for key in rows.keys_view() {
+                if key >= index { delete.push(key) }
+            }
+            for key in delete {
+                let _ = rows.remove(key)
+                let _ = rewound.remove(key)
+            }
+            let _ = rewound.insert(index)
+            latest = .Some(index)
+        } else {
+            if rows.contains(index) { fail InvalidLog {} }
+            latest = .Some(std.num.max(latest ?? 0, index))
+        }
+        rows.insert(index, step)
+    }
+    let .Some(first) = rows.get_view(0) else { fail InvalidLog {} }
+    if first.kind != "USER_INPUT" { fail InvalidLog {} }
+    let created = std.time.parse_rfc3339(first.created_at)?.ns / 1000000
+    let keys: Vec<u64> = []
+    for key in rows.keys_view() { keys.push(key) }
+    keys.sort()
+    let finish: Option<u64> = .None
+    for key in keys {
+        if (rows.get_view(key) is .Some(row)) && ends_turn(row) { finish = .Some(key) }
+    }
+    let .Some(last) = finish else { fail InvalidLog {} }
+    let title = ""
+    let updated = created
+    let consumed: Set<u64> = Set.new()
+    let messages: Vec<LogMessage> = []
+    let rewinds: Vec<str> = []
+    for index in keys {
+        if index > last { break }
+        let .Some(row) = rows.get_view(index) else { fail InvalidLog {} }
+        let at = std.time.parse_rfc3339(row.created_at)?.ns / 1000000
+        updated = std.num.max(updated, at)
+        if consumed.contains(index) { continue }
+        let message = LogMessage { id: "step-$index", time: Created { created: at }, kind: "system" }
+        match row.kind {
+            "USER_INPUT" => {
+                if rewound.contains(index) { rewinds.push(message.id.clone()) }
+                message.kind = "user"
+                let prompt = user_text(row.content ?? "")?
+                if title.is_empty() {
+                    let words = prompt.split_whitespace()
+                    let one_line = std.text.join(words, " ")
+                    title = one_line[0..one_line.floor_char_boundary(std.num.min(160, one_line.len()))].clone()
+                }
+                message.text = .Some(if prompt.is_empty() { "(attached media)" } else { prompt.clone() })
+            },
+            "PLANNER_RESPONSE" => {
+                message.kind = "assistant"
+                message.agent = "Antigravity"
+                message.model = (row.model ?? "").clone()
+                let content: Vec<Segment> = []
+                if row.content is .Some(reply) && !reply.is_empty() {
+                    content.push(Segment { kind: "text", text: .Some(reply.clone()) })
+                }
+                for offset in 0..row.tool_calls.len() {
+                    let call = row.tool_calls[offset]
+                    let slot = index + 1 + offset
+                    let output: Option<Step> = match rows.get_view(slot) {
+                        .Some(step) if step.kind == "GENERIC" => {
+                            let _ = consumed.insert(slot)
+                            .Some(step.to_owned())
+                        },
+                        _ => .None,
+                    }
+                    content.push(segment_tool(call.name, call.args, output))
+                }
+                message.content = .Some(content)
+                if failed_step(row) { message.error = .Some((row.error ?? row.status).clone()) }
+            },
+            "GENERIC" => {
+                message.kind = "assistant"
+                message.agent = "Antigravity"
+                message.content = .Some([segment_tool("Tool result", "{}", .Some(row.to_owned()))])
+            },
+            _ => {
+                message.description = if row.kind == "ERROR_MESSAGE" { "Error" } else { "Context" }
+                message.text = .Some((row.content ?? row.error ?? row.kind).clone())
+                message.status = .Some(row.status.clone())
+            },
+        }
+        messages.push(message)
+    }
+    let info = LogInfo {
+        id: id.clone(), title: if title.is_empty() { "Antigravity session" } else { title.clone() },
+        location: Workspace { directory: directory.clone() }, time: Times { created, updated },
+    }
+    Normalized { transcript: LogTranscript { info, messages }, rewinds }
+}
+
+@derive(std.Json)
+priv struct LogWorkspace { conversationId: str, workspace: str }
+
+priv fn workspaces(root: str) -> Map<str, str> needs { std.sys.Fs } {
+    let directories: Map<str, str> = Map.new()
+    let result: Option<str> = try {
+        std.sys.Fs.read_regular_bounded_nofollow("$root/history.jsonl", SNAPSHOT_LIMIT)?.to_str()?
+    }
+    if result is .Some(text) {
+        for line in text.lines() {
+            if (try std.json.Cursor.new(line).decode<LogWorkspace>()).ok() is .Some(item) && item.workspace.starts_with("/") {
+                let existing = directories.lookup(item.conversationId)
+                let value = if existing.is_some() && existing != .Some(item.workspace.clone()) { "" } else { item.workspace.clone() }
+                directories.insert(item.conversationId.clone(), value)
+            }
+        }
+    }
+    directories
+}
+
+priv fn log_stamp(file: std.sys.Stat, directory: str) -> str {
+    "${file.inode}:${file.len}:${file.modified.ns}:$directory"
+}
+
+priv fn capture_log(mut sync: Sync, path: str, id: str, directory: str, force: bool)
+    needs { Native, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, InvalidLog, Unavailable } {
+    let before = std.sys.Fs.lstat(path)?
+    let stamp = log_stamp(before, directory)
+    if before.kind != .File || before.len > SNAPSHOT_LIMIT || (!force && already_captured(sync, id, stamp)) { return }
+    let text = std.sys.Fs.read_regular_bounded_nofollow(path, SNAPSHOT_LIMIT)?.to_str()?
+    if std.sys.Fs.lstat(path)? != before { return }
+    let result = normalize_log(id, text, directory)?
+    let snap = Snapshot { id: id.clone(), stamp, format: "antigravity.v1", version: "unknown", rewinds: result.rewinds }
+    let encoded = std.json.encode(result.transcript)
+    let _ = upload(mut sync, std.json.Cursor.new(encoded), snap)?
+}
+
+priv fn agy_loop(config: Config, source: Source, repair: std.sync.Channel<bool>)
+    needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio }
+    fails { Unavailable, std.sys.IoError } {
+    let http = open_http()?
+    defer Native.close(http)
+    let sync = sync_open(config, source, http)?
+    let root = "${config.home}/.gemini/antigravity-cli"
+    let brain = "$root/brain"
+    let ready = false
+    let force = false
+    while !repair.is_closed() {
+        if !ready || force {
+            let restored: Option<()> = try {
+                register_source(http, source)?
+                inventory(mut sync)?
+            }
+            ready = restored.is_some()
+        }
+        if ready && (try std.sys.Fs.list(brain)).ok() is .Some(files) {
+            let directories = workspaces(root)
+            for file in files {
+                if file.kind != .Dir || !uuid(file.name) || sync.purged.contains(file.name) { continue }
+                let path = "$brain/${file.name}/.system_generated/logs/transcript_full.jsonl"
+                let directory = directories.lookup(file.name) ?? ""
+                let captured: Option<()> = try capture_log(mut sync, path, file.name, directory, force)
+                if captured.is_none() && force { std.sys.Stdio.eprintln("Spool: Antigravity could not capture ${file.name}") }
+            }
+        }
+        force = repair.recv_timeout(if ready { 120000000000 } else { 10000000000 }).is_ok()
+    }
+}
+
+test "Antigravity retains completed turns and ignores prompt metadata" {
+    let text = "{\"step_index\":0,\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-11-01T09:00:00Z\",\"content\":\"<USER_REQUEST>hello</USER_REQUEST><ADDITIONAL_METADATA>skip</ADDITIONAL_METADATA>\"}\n{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-11-01T09:00:01Z\",\"content\":\"answer\"}\n{\"step_index\":2,\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-11-01T09:00:02Z\",\"content\":\"next\"}\n"
+    let normalized = normalize_log("agy", text, "")?
+    assert normalized.transcript.info.title == "hello"
+    assert normalized.transcript.messages.len() == 2
+    assert normalized.transcript.messages[0].text == .Some("hello")
+}

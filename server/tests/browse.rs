@@ -424,8 +424,8 @@ async fn access_assertions_and_origin_guards() {
         ("GET", "/healthz", StatusCode::SERVICE_UNAVAILABLE),
         ("GET", "/v1/sync/sessions", StatusCode::UNAUTHORIZED),
         ("GET", "/v1/transcript-export", StatusCode::UNAUTHORIZED),
-        ("POST", "/v1/agent/find", StatusCode::UNAUTHORIZED),
-        ("GET", "/v1/agent/find", StatusCode::UNAUTHORIZED),
+        ("POST", "/v1/agent/discover", StatusCode::UNAUTHORIZED),
+        ("GET", "/v1/agent/discover", StatusCode::UNAUTHORIZED),
         (
             "GET",
             "/v1/sync/sessions/x/snapshot",
@@ -446,7 +446,7 @@ async fn access_assertions_and_origin_guards() {
     for (method, path) in [
         ("GET", "/v1/sync/sessions"),
         ("GET", "/v1/transcript-export"),
-        ("POST", "/v1/agent/find"),
+        ("POST", "/v1/agent/discover"),
     ] {
         let response = client
             .request(method.parse().unwrap(), format!("{url}{path}"))
@@ -661,12 +661,12 @@ async fn search_isolation(client: &Client, url: &str, pool: &PgPool, search: &Pg
         .await
         .unwrap()
         .token;
-    let find_url = format!("{url}/v1/agent/find");
-    let find = || {
+    let search_url = format!("{url}/v1/agent/search");
+    let scoped = || {
         client
-            .post(&find_url)
+            .post(&search_url)
             .bearer_auth(&token)
-            .json(&json!({"query":"isolation"}))
+            .json(&json!({"session":"isolation","query":"fixture","timeline":true}))
     };
     let read = || {
         client
@@ -694,10 +694,6 @@ async fn search_isolation(client: &Client, url: &str, pool: &PgPool, search: &Pg
     .await
     .unwrap();
     assert_eq!(settings, ("on".into(), "3s".into()));
-    let message_search = client
-        .post(format!("{url}/v1/agent/search"))
-        .bearer_auth(&token)
-        .json(&json!({"session":"isolation","query":"fixture"}));
     let ordinary = async {
         let response = snapshot.send().await.unwrap();
         assert_eq!(
@@ -741,38 +737,37 @@ async fn search_isolation(client: &Client, url: &str, pool: &PgPool, search: &Pg
         );
     };
     time::timeout(Duration::from_secs(2), async {
-        let (find, matches, ()) = tokio::join!(find().send(), message_search.send(), ordinary);
-        search_error(find.unwrap(), "search_busy").await;
+        let (matches, ()) = tokio::join!(scoped().send(), ordinary);
         search_error(matches.unwrap(), "search_busy").await;
     })
     .await
     .expect("ordinary reads and search admission should finish while the search slot is occupied");
     drop(held);
-    assert_eq!(find().send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(scoped().send().await.unwrap().status(), StatusCode::OK);
 
     // An actual search statement is interrupted by Postgres; the same pool must recover.
     let mut lock = pool.begin().await.unwrap();
-    sqlx::query("LOCK TABLE messages IN ACCESS EXCLUSIVE MODE")
+    sqlx::query("LOCK TABLE timeline_entries IN ACCESS EXCLUSIVE MODE")
         .execute(&mut *lock)
         .await
         .unwrap();
-    search_error(find().send().await.unwrap(), "search_canceled").await;
+    search_error(scoped().send().await.unwrap(), "search_canceled").await;
     lock.rollback().await.unwrap();
-    assert_eq!(find().send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(scoped().send().await.unwrap().status(), StatusCode::OK);
 
     // Close the client socket while Postgres is doing work for the request.
     let mut lock = pool.begin().await.unwrap();
-    sqlx::query("LOCK TABLE messages IN ACCESS EXCLUSIVE MODE")
+    sqlx::query("LOCK TABLE timeline_entries IN ACCESS EXCLUSIVE MODE")
         .execute(&mut *lock)
         .await
         .unwrap();
     let host = url.strip_prefix("http://").unwrap();
     let mut socket = TcpStream::connect(host).await.unwrap();
-    let body = r#"{"query":"isolation"}"#;
+    let body = r#"{"session":"isolation","query":"fixture","timeline":true}"#;
     socket
         .write_all(
             format!(
-                "POST /v1/agent/find HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\
+                "POST /v1/agent/search HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\
                  Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             )
@@ -785,7 +780,7 @@ async fn search_isolation(client: &Client, url: &str, pool: &PgPool, search: &Pg
             let blocked: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE \
                  application_name = 'spool_search' AND datname = current_database() \
-                 AND wait_event_type = 'Lock' AND query LIKE 'WITH ranked AS%')",
+                 AND wait_event_type = 'Lock')",
             )
             .fetch_one(pool)
             .await
@@ -807,7 +802,7 @@ async fn search_isolation(client: &Client, url: &str, pool: &PgPool, search: &Pg
     .await
     .expect("a disconnected search must release the pool slot");
     lock.rollback().await.unwrap();
-    assert_eq!(find().send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(scoped().send().await.unwrap().status(), StatusCode::OK);
 
     // Authentication is part of the same four-second deadline, even on the write pool.
     let mut lock = pool.begin().await.unwrap();
@@ -815,14 +810,14 @@ async fn search_isolation(client: &Client, url: &str, pool: &PgPool, search: &Pg
         .execute(&mut *lock)
         .await
         .unwrap();
-    let response = find()
+    let response = scoped()
         .timeout(Duration::from_secs(5))
         .send()
         .await
         .expect("a plugin with a five-second deadline should receive an HTTP error");
     search_error(response, "search_timeout").await;
     lock.rollback().await.unwrap();
-    assert_eq!(find().send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(scoped().send().await.unwrap().status(), StatusCode::OK);
 
     // An idle connection may have gone away between requests.
     let connections_closed: Vec<bool> = sqlx::query_scalar(
@@ -833,7 +828,7 @@ async fn search_isolation(client: &Client, url: &str, pool: &PgPool, search: &Pg
     .await
     .unwrap();
     assert_eq!(connections_closed, [true]);
-    assert_eq!(find().send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(scoped().send().await.unwrap().status(), StatusCode::OK);
 }
 
 async fn search_error(response: Response, code: &str) {

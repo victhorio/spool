@@ -1,9 +1,8 @@
 import { link, mkdtemp, open, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
-import { archiveFetch, type Archive } from "./archive"
-import { validUUID } from "./config"
-import { readerLink, validSession } from "./reference"
+import { archiveFetch, type Archive, DaemonError } from "./archive"
+import { readerLink, validSession, validUUID } from "./reference"
 import { toolError, type Tool } from "./tools"
 import { revisionPattern, verifyTranscript } from "./transcript-stream"
 
@@ -67,13 +66,14 @@ export async function saveTranscript(archive: Archive, input: unknown, signal?: 
     }
     return JSON.stringify({ ...receipt, path: destination ?? temporary })
   } catch (error) {
+    if (error instanceof DaemonError) throw error
     return toolError(object(error) && error.code === "EEXIST" ? "destination_exists" : "export_failed")
   } finally {
     if (staging && !published) await rm(staging, { recursive: true, force: true })
   }
 }
 
-export function transcriptTool(archive: Archive): Tool {
+export function transcriptTool(): Tool {
   return {
     name: "save_transcript",
     description: "Save a complete, verified transcript for one selected session to a private file on this machine. Includes original records and full archived renderings when present. Returns a local path, not transcript contents.",
@@ -86,6 +86,6 @@ export function transcriptTool(archive: Archive): Tool {
         revision: { type: "string", description: "If supplied, the exact current revision to save.", pattern: revisionPattern.source },
       },
     },
-    run: (input, context) => saveTranscript(archive, input, context.signal),
+    run: (archive, input, context) => saveTranscript(archive, input, context.signal),
   }
 }

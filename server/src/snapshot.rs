@@ -6,13 +6,14 @@ use std::{
 
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
+use futures_util::TryStreamExt;
 use serde::{
     Deserialize, Deserializer,
     de::{self, MapAccess, SeqAccess, Visitor},
 };
-use serde_json::value::RawValue;
+use serde_json::{Value, value::RawValue};
 use sha2::{Digest, Sha256};
-use sqlx::{FromRow, PgPool};
+use sqlx::{FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::{detail, error::ApiError, lineage, outline, reference::valid_id, request};
@@ -116,6 +117,7 @@ struct Envelope {
     upstream_version: String,
     collector_version: String,
     captured_at: DateTime<Utc>,
+    repository: Option<String>,
     info: Box<RawValue>,
     #[serde(deserialize_with = "bounded_list")]
     message_order: Vec<String>,
@@ -184,12 +186,14 @@ fn valid_spans(text: &str, searchable: &str, spans: &[[usize; 2]]) -> bool {
 }
 
 #[derive(Deserialize)]
-struct ObjectId {
+struct ObjectId<'a> {
     id: String,
+    #[serde(borrow, rename = "type")]
+    kind: Option<&'a RawValue>,
 }
 
-impl ObjectId {
-    fn parse(document: &RawValue) -> Result<Self, ApiError> {
+impl<'a> ObjectId<'a> {
+    fn parse(document: &'a RawValue) -> Result<Self, ApiError> {
         if !document.get().starts_with('{') {
             return Err(ApiError::manifest());
         }
@@ -200,6 +204,7 @@ impl ObjectId {
 struct Message {
     body: detail::Stored,
     hash: Vec<u8>,
+    user: bool,
     projection: Option<Projection>,
 }
 
@@ -282,6 +287,13 @@ impl Snapshot {
         if info.id != session_id {
             return Err(ApiError::manifest());
         }
+        if envelope
+            .repository
+            .as_ref()
+            .is_some_and(|value| value.len() > 1024 || value.contains('\0'))
+        {
+            return Err(ApiError::manifest());
+        }
         let mut order = HashSet::with_capacity(envelope.message_order.len());
         for id in &envelope.message_order {
             if !valid_id(id) || !order.insert(id.as_str()) {
@@ -295,6 +307,7 @@ impl Snapshot {
                 return Err(ApiError::manifest());
             }
             let hash = Sha256::digest(payload.get().as_bytes()).to_vec();
+            let user = message.kind.is_some_and(|kind| kind.get() == r#""user""#);
             messages.insert(
                 message.id,
                 Message {
@@ -303,6 +316,7 @@ impl Snapshot {
                         text: None,
                     },
                     hash,
+                    user,
                     projection: None,
                 },
             );
@@ -367,6 +381,98 @@ struct MessageRow {
     message_id: String,
     position: i32,
     payload_hash: Vec<u8>,
+}
+
+// Antigravity v1 was produced by two JSON encoders. Compare their decoded
+// records on a byte mismatch, and keep the original evidence if they agree.
+fn same_antigravity_value(old: &Value, new: &Value) -> bool {
+    match (old, new) {
+        (Value::Number(old), Value::Number(new)) => {
+            old == new
+                || ((old.is_f64() || new.is_f64())
+                    && old.as_f64() == new.as_f64()
+                    && old
+                        .as_f64()
+                        .is_some_and(|n| n.abs() < 9_007_199_254_740_992.0))
+        }
+        (Value::Array(old), Value::Array(new)) => {
+            old.len() == new.len()
+                && old
+                    .iter()
+                    .zip(new)
+                    .all(|(a, b)| same_antigravity_value(a, b))
+        }
+        (Value::Object(old), Value::Object(new)) => {
+            old.len() == new.len()
+                && old.iter().all(|(key, value)| {
+                    new.get(key)
+                        .is_some_and(|other| same_antigravity_value(value, other))
+                })
+        }
+        _ => old == new,
+    }
+}
+
+async fn equivalent_prefix(
+    connection: &mut PgConnection,
+    source: Uuid,
+    session: &str,
+    rows: &[MessageRow],
+    snapshot: &Snapshot,
+) -> Result<HashSet<String>, ApiError> {
+    let ids: Vec<_> = rows
+        .iter()
+        .filter_map(|row| {
+            let id = row.message_id.as_str();
+            let new = snapshot.messages.get(id)?;
+            (snapshot
+                .envelope
+                .message_order
+                .get(row.position as usize)?
+                .as_str()
+                == id
+                && row.payload_hash != new.hash)
+                .then_some(id)
+        })
+        .collect();
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut prior = sqlx::query_as::<_, (String, Option<String>, Option<Vec<u8>>, Vec<u8>)>(
+        "SELECT message_id, payload::text, detail, payload_hash FROM messages \
+         WHERE source_id = $1 AND session_id = $2 AND message_id = ANY($3)",
+    )
+    .bind(source)
+    .bind(session)
+    .bind(ids)
+    .fetch(connection);
+    let mut equal = HashSet::new();
+    while let Some((id, payload, detail, payload_hash)) = prior
+        .try_next()
+        .await
+        .map_err(ApiError::database("snapshot.antigravity_prefix"))?
+    {
+        let old = detail::Evidence {
+            payload,
+            retrieval_text: None,
+            detail,
+            payload_hash,
+        }
+        .open()?;
+        let new = match &snapshot.messages[&id].body {
+            detail::Stored::Plain { payload, .. } => serde_json::from_str::<Value>(payload),
+            detail::Stored::Packed(frame) => {
+                let decoded = detail::decode(frame).map_err(|_| detail::invalid())?;
+                serde_json::from_str(decoded.payload())
+            }
+        };
+        if let (Ok(old), Ok(new)) = (serde_json::from_str(old.payload()), new)
+            && same_antigravity_value(&old, &new)
+        {
+            equal.insert(id);
+        }
+    }
+    Ok(equal)
 }
 
 /// Parallel columns for the sparse message upsert.
@@ -509,6 +615,12 @@ pub(crate) async fn accept(
     // A log rewrite can stop at a perfectly valid earlier turn. Preserve the
     // archived prefix unless the first difference is a replacement user step.
     let mut preserve_prefix = envelope.format == "antigravity.v1";
+    let equivalent = if preserve_prefix {
+        equivalent_prefix(&mut tx, source, session, &rows, &snapshot).await?
+    } else {
+        HashSet::new()
+    };
+    let rewinds: HashSet<_> = envelope.rewinds.iter().map(String::as_str).collect();
     for (position, id) in envelope.message_order.iter().enumerate() {
         let in_prefix = preserve_prefix && position < rows.len();
         let old = existing.remove(id.as_str());
@@ -516,13 +628,15 @@ pub(crate) async fn accept(
         if old.is_none() && supplied.is_none() {
             return Err(ApiError::manifest());
         }
-        let replacement = supplied.filter(|new| old.is_none_or(|old| old.payload_hash != new.hash));
+        let reencoded = in_prefix && equivalent.contains(id);
+        let replacement =
+            supplied.filter(|new| !reencoded && old.is_none_or(|old| old.payload_hash != new.hash));
         let projection = supplied.and_then(|message| message.projection.as_ref());
         let position = i32::try_from(position).map_err(|_| ApiError::manifest())?;
         if in_prefix && (replacement.is_some() || old.is_none_or(|row| row.position != position)) {
             if replacement.is_none()
-                || !envelope.rewinds.contains(id)
-                || projection.is_none_or(|p| p.role != "user")
+                || !rewinds.contains(id.as_str())
+                || supplied.is_none_or(|message| !message.user)
             {
                 return Err(ApiError::manifest());
             }
@@ -532,7 +646,9 @@ pub(crate) async fn accept(
         changed |= replacement.is_some() || moved;
         // Identical exports may still gain or change a projection. A raw
         // retransmission alone must not strip an existing projection.
-        if let Some(message) = supplied.filter(|_| replacement.is_some() || projection.is_some()) {
+        if let Some(message) =
+            supplied.filter(|_| !reencoded && (replacement.is_some() || projection.is_some()))
+        {
             upserted.push(id, position, message);
         } else if moved {
             moved_ids.push(id.as_str());
@@ -648,7 +764,12 @@ pub(crate) async fn accept(
     .bind(&envelope.collector_version)
     .bind(envelope.captured_at)
     .bind(retrieval.map(|retrieval| retrieval.title.as_str()))
-    .bind(retrieval.and_then(|retrieval| retrieval.repository.as_deref()))
+    .bind(
+        envelope
+            .repository
+            .as_deref()
+            .or_else(|| retrieval.and_then(|retrieval| retrieval.repository.as_deref())),
+    )
     .bind(retrieval.map(|retrieval| retrieval.activity as i64))
     .bind(lineage::parent_id(session, envelope.info.get()))
     .bind(metadata.archive_title(session))

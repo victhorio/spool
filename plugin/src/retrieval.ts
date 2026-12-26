@@ -1,4 +1,4 @@
-import { type Archive, archiveFetch, boundedText } from "./archive"
+import { type Archive, archiveFetch, boundedText, DaemonError } from "./archive"
 import { ambiguous, readerLink, validSession, type ReaderLink } from "./reference"
 import { type Tool, toolError } from "./tools"
 
@@ -51,7 +51,7 @@ export function validInput(route: Route, value: unknown): value is Record<string
   if ("cursor" in input) return keys.length === 1 && text(input.cursor, 8192)
   const definition = definitions[route]
   if (keys.some((key) => !Object.hasOwn(definition.properties, key) &&
-      !(route === "find" && key === "include_tools") && !(route === "read" && key === "passage")) ||
+      !(route === "read" && key === "passage")) ||
       definition.required.some((key) => !Object.hasOwn(input, key))) return false
   for (const [key, item] of Object.entries(input)) {
     if (key === "query") {
@@ -92,28 +92,22 @@ function fromLink(route: Route, value: Json, link: ReaderLink): unknown {
 
 /** Callers supplying a deadline receive a distinct error when it expires. */
 export async function requestReader(archive: Archive, route: Route, given: unknown, {
-  signal, timeoutMs, timeline,
+  signal, timeoutMs, timeline = true,
 }: { signal?: AbortSignal; timeoutMs?: number; timeline?: boolean } = {}): Promise<string> {
   const value = given as Json
   const link = readerLink(archive, value?.session)
   if (route === "read" && link?.unverifiedPassage) return toolError("passage_changed")
   const input = link ? fromLink(route, value, link) : given
   if (!validInput(route, input)) return toolError("malformed_request")
-  if (timeline && route === "find" && input.include_tools === true) {
-    return toolError("scope_retired", { message: "Find a session by conversation first, then search tool evidence within that session." })
-  }
   const body = route === "read" && !("cursor" in input)
     ? { include_details: false, ...input, ...(timeline || input.entry ? { timeline: true } : {}) } : input
   const request = route === "search" && timeline && !("cursor" in input) ? { ...body, timeline: true } : body
-  const endpoint = route === "find" && (
-    typeof input.cursor === "string" ? input.cursor.startsWith("d.") :
-      timeline && input.include_tools !== true
-  ) ? "discover" : route
+  const endpoint = route === "find" ? "discover" : route
   try {
     const response = await archiveFetch(archive, `/v1/agent/${endpoint}`, {
       method: "POST", body: JSON.stringify(request), timeout: timeoutMs ?? 5_000, signal,
       // The reader URL lets results link to the reader within the server's page budget.
-      headers: { "content-type": "application/json", accept: "application/json", "spool-reader-url": archive.url },
+      headers: { "content-type": "application/json", accept: "application/json", ...(archive.url && { "spool-reader-url": archive.url }) },
     })
     const raw = await boundedText(response, maximumBytes)
     if (raw === undefined) return toolError("response_too_large")
@@ -126,6 +120,7 @@ export async function requestReader(archive: Archive, route: Route, given: unkno
     }
     return raw
   } catch (error) {
+    if (error instanceof DaemonError) throw error
     if (timeoutMs !== undefined && !signal?.aborted && error instanceof DOMException && error.name === "TimeoutError") {
       return toolError("reader_timeout")
     }
@@ -133,7 +128,7 @@ export async function requestReader(archive: Archive, route: Route, given: unkno
   }
 }
 
-export function retrievalTools(archive: Archive): Tool[] {
+export function retrievalTools(): Tool[] {
   return (["find", "search", "read"] as const).map((route) => ({
     name: definitions[route].name,
     description: definitions[route].description,
@@ -147,6 +142,6 @@ export function retrievalTools(archive: Archive): Tool[] {
           : "`next_cursor` from a previous result, given without other arguments." },
       },
     },
-    run: (input, context) => requestReader(archive, route, input, { signal: context.signal, timeline: true }),
+    run: (archive, input, context) => requestReader(archive, route, input, { signal: context.signal }),
   }))
 }

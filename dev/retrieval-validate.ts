@@ -1,11 +1,11 @@
 import assert from "node:assert/strict"
-import { chmod, mkdtemp, realpath, rm } from "node:fs/promises"
-import { tmpdir } from "node:os"
+import { chmod, mkdir, mkdtemp, realpath, rm } from "node:fs/promises"
 import path from "node:path"
 import { isDeepStrictEqual } from "node:util"
 import type { JsonValue, SessionTransferData } from "@opencode/client"
 import { command, waitFor } from "./command"
 import { packPlugin, startOpenCode } from "./opencode"
+import { attachDaemon, socketPath } from "./spool-client"
 import { agentQuery, evidence, longText, needle, seed, location, type Host } from "./retrieval-fixture/conversations"
 import { RetrievalRuntime } from "./retrieval-fixture/runtime"
 import { DeliveryFixture, type DeliveryResult } from "./retrieval-fixture/delivery"
@@ -18,7 +18,9 @@ interface Searched { session: string; parent_session: string | null; revision: s
 interface Read { session: string; parent_session: string | null; url: string; revision: string; messages: { index: number; id: string; role: string; text: string; offset_bytes: number; total_bytes: number; url: string; activity?: Record<string, JsonValue>[] }[]; next_cursor: string | null }
 
 const repository = path.resolve(import.meta.dir, "..")
-const root = await realpath(await mkdtemp(path.join(tmpdir(), "retrieval-validate-")))
+const local = path.join(repository, ".local")
+await mkdir(local, { recursive: true })
+const root = await realpath(await mkdtemp(path.join(local, "r-")))
 await chmod(root, 0o700)
 const runtime = new RetrievalRuntime(root, repository)
 const releaseSignals = runtime.handleSignals()
@@ -42,12 +44,11 @@ async function host(label: string, source: Source, proxy?: string, registerRemot
   await chmod(tokenFile, 0o600)
   plugin ??= packPlugin(root)
   const hostRoot = path.join(root, label)
-  const value = await startOpenCode(hostRoot, await plugin, {
-    url: proxy ?? runtime.url, tokenFile, ...(source.alias ? { sourceAlias: source.alias } : {}),
-  }, runtime.signal, [{ package: path.join(repository, "dev", "retrieval-fixture"),
+  const value = await startOpenCode(hostRoot, await plugin, socketPath(hostRoot), runtime.signal, [{ package: path.join(repository, "dev", "retrieval-fixture"),
     options: { query: agentQuery, expectedText: evidence,
       ...(registerRemoteModel ? { remoteModelDirectory: path.join(hostRoot, "project-b") } : {}) } }],
   { model: `${providerID}/availability` })
+  await attachDaemon(value, { url: proxy ?? runtime.url, tokenFile, sourceAlias: source.alias })
   hosts.push(value)
   return value
 }
@@ -67,7 +68,7 @@ async function converged(host: Host, source: Source, id: string) {
     const raw = await runtime.sql(`SELECT json_build_object('revision', revision::text, 'repository', repository,
       'info', info, 'messages', COALESCE((SELECT json_agg(json_build_array(payload, encode(detail,'base64')) ORDER BY position) FROM messages m
       WHERE m.source_id=s.source_id AND m.session_id=s.session_id), '[]'::json)) FROM sessions s
-      WHERE source_id=${quote(source.source_id)} AND session_id=${quote(id)} AND retrieval_title IS NOT NULL AND deleted_at IS NULL
+       WHERE source_id=${quote(source.source_id)} AND session_id=${quote(id)} AND archive_title IS NOT NULL AND deleted_at IS NULL
         AND NOT EXISTS (SELECT 1 FROM timeline_entries t WHERE t.source_id=s.source_id AND t.session_id=s.session_id AND t.items IS NULL)`)
     if (!raw) return undefined
     const actual = JSON.parse(raw)
@@ -239,7 +240,7 @@ try {
   }
   const toolHit = await tool<Searched>(first, "search", { session: reference, query: "toolinputquartz", include_tools: true })
   assert.doesNotMatch(toolHit.matches[0]!.excerpt, /speculative|guess/)
-  assert.equal(await runtime.sql(`SELECT count(detail) FROM messages WHERE session_id=${quote(sharedID)} AND position=1`), "2")
+  assert.equal(await runtime.sql(`SELECT count(*) FROM messages WHERE session_id=${quote(sharedID)} AND (detail IS NOT NULL OR retrieval_text IS NOT NULL)`), "0")
   const rawTool = await tool<Read>(first, "read", { cursor: toolHit.matches[0]!.read_cursor })
   assert.ok(rawTool.messages[0]!.offset_bytes < 1000)
   assert.doesNotMatch(rawTool.messages[0]!.text, /reasoningonlyquartz/)
@@ -267,7 +268,7 @@ try {
   assert.deepEqual([...reconstructed.keys()], [3, 4])
   for (const message of reconstructed.values()) assert.equal(Buffer.byteLength(message.text), message.total)
   assert.ok(reconstructed.get(3)!.text.includes(longText), "Continuation did not preserve the full original user text")
-  assert.match(reconstructed.get(4)!.text, /syntheticonlyquartz continuation/)
+  assert.match(reconstructed.get(4)!.text, /Synthetic captured continuation/)
   pass("24 KiB bounded read continuation reconstructs long Unicode text and completes the requested inclusive range")
 
   const agentsBefore = await first.client.agent.list({ location: location(first) })
@@ -286,12 +287,9 @@ try {
     agentsBefore.data.map(({ id, permissions }) => ({ id, permissions })))
   pass("real General agent loop finds and reads evidence and saves a verified transcript; Explore permissions unchanged (scripted model)")
 
-  const restored = JSON.parse(await runtime.admin("session", "unpack", "--limit", "100"))
-  assert.ok(restored.converted > 0)
-  assert.equal(await runtime.sql(`SELECT count(detail) FROM messages WHERE session_id=${quote(sharedID)}`), "0")
   assert.deepEqual(await converged(first, primary, sharedID), captured[0])
   assert.deepEqual(await tool<Read>(first, "read", { cursor: toolHit.matches[0]!.read_cursor }), rawTool)
-  pass("tool evidence cursors, exported messages and revisions survive compression and rollback")
+  pass("tool evidence cursors and verified exports use the original-only capture")
 
   interface Published { artifact: { id: string; revision: string; type: string; title: string; session: string | null; url: string } }
   assert.ok((await first.client.skill.list({ location: location(first) })).data.some((skill) => skill.id === "spool.publishing-artifacts"))
@@ -379,7 +377,7 @@ try {
   await error("search", { session: reference, revision: found.revision, query: needle }, "session_changed")
   pass("real plugin preserves malformed/not-found/session-changed errors and rejects stale evidence cursors")
 
-  // Supplemental legacy snapshot: production capture above always supplies projections.
+  // Seed an original-only archive record for a machine without presence.
   const legacy: Source = JSON.parse(await runtime.admin("source", "add", "--label", "synthetic-legacy-only"))
   const transcript: SessionTransferData = await first.client.experimental.session.export({ sessionID: sharedID })
   const legacyID = "ses_retrieval_legacy"
@@ -401,8 +399,6 @@ try {
   assert.equal(offline.error.code, "session_offline", "a machine that does not poll is offline")
   const offlineStart = await execute<{ error: { code: string } }>(first, "spool_start_session", { machine: legacy.source_id, text: "Hello" })
   assert.equal(offlineStart.error.code, "machine_offline")
-  await delivery.verifyOlderClients({ first, execute, source: legacy, session: legacyID })
-  pass("legacy messages still acknowledge; an earlier typed plugin advertises starts and rejects explicit model selection")
   const coverage = (await tool<Found>(first, "find", {})).coverage
   assert.equal(coverage.total_sessions - coverage.indexed_sessions, 0)
   pass("legacy raw archives gain typed discovery and scoped reads from the captured JSON")

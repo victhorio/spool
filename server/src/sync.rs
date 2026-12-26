@@ -42,6 +42,7 @@ pub(crate) fn machine_routes(pool: PgPool) -> anyhow::Result<Router> {
     Ok(Router::new()
         .route("/v1/sync/source", put(assign_source_alias))
         .route("/v1/sync/sessions", get(inventory))
+        .route("/v1/sync/sessions/{id}/manifest", get(manifest))
         .route("/v1/sync/sessions/{id}/snapshot", post(upload))
         .with_state(Sync {
             pool,
@@ -151,6 +152,34 @@ async fn inventory(
     Ok(Json(
         json!({"sessions": sessions, "next_cursor": next_cursor}),
     ))
+}
+
+async fn manifest(
+    State(sync): State<Sync>,
+    Extension(Source(source)): Extension<Source>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    if !valid_id(&id) {
+        return Err(ApiError::malformed());
+    }
+    // One statement: the hashes and revision must describe the same capture.
+    let body: String = sqlx::query_scalar(
+        "SELECT json_build_object('revision', s.revision::text, 'hashes', coalesce(\
+         (SELECT json_object_agg(m.message_id, encode(m.payload_hash, 'hex')) FROM messages m \
+          WHERE m.source_id = s.source_id AND m.session_id = s.session_id), '{}'::json))::text \
+         FROM sessions s WHERE s.source_id = $1 AND s.session_id = $2 AND s.deleted_at IS NULL",
+    )
+    .bind(source)
+    .bind(id)
+    .fetch_optional(&sync.pool)
+    .await
+    .map_err(ApiError::database("manifest.fetch"))?
+    .ok_or_else(ApiError::not_found)?;
+    Ok((
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response())
 }
 
 async fn upload(

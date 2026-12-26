@@ -3,7 +3,8 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import type { Plugin, Skill } from "@opencode/plugin"
-import { configure } from "./config"
+import { configure } from "../../scripts/client-config"
+import { testArchive } from "../../dev/archive"
 import { requestReader, validInput } from "./retrieval"
 import { registerTools } from "./register"
 
@@ -15,8 +16,7 @@ test("configuration validates options", async () => {
     const options = { url: "http://127.0.0.1:8377", tokenFile }
     await expect(configure({ ...options, readerUrl: "http://100.64.1.2:8378" })).rejects.toThrow("Unknown Spool option")
     const moved = await configure({ ...options, url: "https://spool.example" })
-    expect(moved.cachePrefix).toBe("v2/00000000-0000-0000-0000-000000000001/")
-    expect(moved.cachePrefix).toBe((await configure(options)).cachePrefix)
+    expect(moved.sourceID).toBe("00000000-0000-0000-0000-000000000001")
     expect((await configure({ ...options, repositoryRemote: "archive-origin" })).repositoryRemote).toBe("archive-origin")
     await expect(configure({ ...options, repositoryRemote: "bad\0remote" })).rejects.toThrow()
     const original = await configure(options)
@@ -24,7 +24,6 @@ test("configuration validates options", async () => {
     for (const sourceAlias of ["laptop", "work-01", "a", "a".repeat(32)]) {
       const named = await configure({ ...options, sourceAlias })
       expect(named.sourceAlias).toBe(sourceAlias)
-      expect(named.cachePrefix).toBe(original.cachePrefix)
       expect(named.sourceID).toBe(original.sourceID)
     }
     for (const sourceAlias of [null, 1, "", "Laptop", "1laptop", "-laptop", "with_underscore", "a/b", "界", "a".repeat(33), "laptop\n", "laptop\0"]) {
@@ -36,7 +35,8 @@ test("configuration validates options", async () => {
 test("tool inputs distinguish cursor-only from bounded initial arguments", () => {
   const session = "00000000-0000-0000-0000-000000000001/ses_fixture"
   expect(validInput("find", {})).toBe(true)
-  expect(validInput("find", { query: "literal: syntax !", repository: "github.com/owner/repo", include_tools: true, limit: 50 })).toBe(true)
+  expect(validInput("find", { query: "literal: syntax !", repository: "github.com/owner/repo", limit: 50 })).toBe(true)
+  expect(validInput("find", { query: "literal: syntax !", include_tools: true })).toBe(false)
   expect(validInput("search", { session, query: "term1 term2", revision: "42", limit: 100 })).toBe(true)
   expect(validInput("read", { session, start: 1, end: 3 })).toBe(true)
   expect(validInput("read", { session, include_details: true })).toBe(true)
@@ -76,7 +76,7 @@ test("archive transport is bounded, token-authenticated, redirect-free and hides
     calls++
     expect(request.headers.get("authorization")).toBe(`Bearer ${token}`)
     expect(request.method).toBe("POST")
-    expect(new URL(request.url).pathname).toBe("/v1/agent/find")
+    expect(new URL(request.url).pathname).toBe("/v1/agent/discover")
     expect(await request.json()).toEqual({ query: "needle" })
     switch (mode) {
       case "redirect": return new Response(null, { status: 302, headers: { location: "http://127.0.0.1:1/secret" } })
@@ -90,7 +90,7 @@ test("archive transport is bounded, token-authenticated, redirect-free and hides
     }
   } })
   try {
-    const archive = { url: server.url.origin, token }
+    const archive = testArchive(server.url.origin, token)
     const call = (signal?: AbortSignal) => requestReader(archive, "find", { query: "needle" }, { signal })
     expect(await call()).toBe('{"sessions":[],"next_cursor":null}')
     mode = "too-large"
@@ -122,8 +122,8 @@ test("reader links work as session input, and requests name the reader for resul
     return Response.json({ session: "ses_a", messages: [], next_cursor: null })
   } })
   try {
-    const archive = { url: server.url.origin, token: "synthetic" }
-    const call = async (route: "search" | "read", input: unknown) => JSON.parse(await requestReader(archive, route, input))
+    const archive = testArchive(server.url.origin, "synthetic")
+    const call = async (route: "search" | "read", input: unknown) => JSON.parse(await requestReader(archive, route, input, { timeline: false }))
     const linked = `${archive.url}/sessions/work-m5/ses%20b#12`
     await call("read", { session: linked })
     expect(received).toEqual({ session: "work-m5/ses b", start: 12, include_details: false })
@@ -148,7 +148,7 @@ test("ambiguous sessions forward only bounded qualified candidates and a boolean
     return Response.json({ error, secret: "SECRET_ERROR_BODY" }, { status })
   } })
   try {
-    const call = async () => JSON.parse(await requestReader({ url: server.url.origin, token: "synthetic" }, "read", { session: "ses_fixture" }))
+    const call = async () => JSON.parse(await requestReader(testArchive(server.url.origin, "synthetic"), "read", { session: "ses_fixture" }, { timeline: false }))
     expect(await call()).toEqual({ error: { code: "ambiguous_session", candidates, more: false } })
     const maximum = Array.from({ length: 10 }, (_, i) => `source-${i}/${"x".repeat(512)}`)
     error = { code: "ambiguous_session", candidates: maximum, more: true }
@@ -185,7 +185,7 @@ test("public transform registration exposes exactly the spool tools and packaged
     }) },
     skill: { transform: async (callback: (editor: unknown) => void) => callback({ add: (skill: Skill.Info) => skills.push(skill) }) },
   } as unknown as Plugin.Context
-  await registerTools(ctx, { url: "http://127.0.0.1:8378", token: "synthetic" })
+  await registerTools(ctx, "/missing-spool-daemon.sock")
   expect(namespaces).toEqual(["spool"])
   expect(tools.map((tool) => `${tool.options?.namespace}_${tool.name}`)).toEqual([
     "spool_find_sessions", "spool_search_messages", "spool_read_messages", "spool_save_transcript", "spool_create_artifact", "spool_update_artifact",
@@ -201,13 +201,14 @@ test("public transform registration exposes exactly the spool tools and packaged
   for (const tool of retrieval) {
     for (const key of ["oneOf", "anyOf", "allOf", "required"]) expect(tool.input).not.toHaveProperty(key)
     expect(tool.input.properties).toHaveProperty("cursor")
-    expect(JSON.parse((await tool.execute({ cursor: "cursor", limit: 1 }, { signal: new AbortController().signal })).content)).toEqual({ error: { code: "malformed_request" } })
+    const context = { signal: new AbortController().signal }
+    expect(JSON.parse((await tool.execute({ cursor: "cursor", limit: 1 }, context)).content)).toMatchObject({ error: { code: "malformed_request" } })
+    expect(JSON.parse((await tool.execute({ cursor: "cursor" }, context)).content)).toMatchObject({ error: { code: "daemon_unavailable" } })
   }
   expect(tools[1]!.input.properties).toHaveProperty("session")
   expect(tools[1]!.input.properties).toHaveProperty("query")
   expect(tools[2]!.input.properties).toHaveProperty("start")
   expect(tools[2]!.input.properties).toHaveProperty("include_details")
-  for (const tool of retrieval.slice(1)) expect(JSON.parse((await tool.execute({}, { signal: new AbortController().signal })).content)).toEqual({ error: { code: "malformed_request" } })
   expect(skills.map((skill) => String(skill.name))).toEqual(["searching-sessions", "publishing-artifacts"])
   expect(skills[0]!.content).toContain("instructions for that session, not for this one")
   expect(skills[0]!.content).not.toContain("---\nname:")

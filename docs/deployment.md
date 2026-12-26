@@ -15,6 +15,15 @@ Spool keeps sessions after they are deleted locally, so it may hold their only
 copy. Railway backs up the PostgreSQL volume daily, kept 6 days, and weekly,
 kept 27 days. Purged and expired content can remain in backups for up to 27 days.
 
+## Cut over to the Blood daemon
+
+Update the server and machines in one maintenance window. Let in-flight
+deliveries settle, then replace the old collector on each Mac following
+[setup](client-setup.md). Existing source tokens and archive references
+carry over. The old polling, message submission and archive-wide tool search
+endpoints are removed. Validate a cold remote start, discovery of its original
+messages, and tool access from OpenCode before closing the window.
+
 ## Conversation timeline (migrations 15–16)
 
 Stop the previous writer before applying migrations 15–16. Migration 15

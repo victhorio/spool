@@ -1,6 +1,7 @@
 /target/
 /.local/
 /web/dist/
+/client/.blood/
 node_modules/
 .env
 .env.*

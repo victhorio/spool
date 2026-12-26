@@ -1,0 +1,260 @@
+namespace spool
+
+priv struct LocalRequest {
+    method: str,
+    route: str,
+    media: str,
+    size: u64,
+    prefix: std.bytes.Bytes,
+}
+
+linear struct LocalJob {
+    conn: std.os.Fd,
+    input: LocalRequest,
+}
+
+linear struct LocalConnection {
+    fd: std.os.Fd,
+    deadline: u64,
+}
+
+priv const HEADER_BUDGET: u64 = 750000000
+
+priv fn read_request(fd: std.os.Fd, deadline: u64) -> LocalRequest
+    needs { Native, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Unavailable } {
+    let input = std.bytes.Bytes.new()
+    let limit: u64 = 16384
+    let finish: u64 = 0
+    while input.len() < limit {
+        let now = std.sys.Clock.now()
+        if now >= deadline || Native.socket_timeout(fd.borrow().raw_fd(), (deadline - now) / 1000000 + 1) == 0 {
+            fail Unavailable {}
+        }
+        let before = input.len()
+        if std.sys.Net.recv_upto(fd, mut input, std.num.min(4096, limit - before))? == 0 { fail Unavailable {} }
+        if input.len() < 4 { continue }
+        let first = if before > 3 { before - 3 } else { 0 }
+        let bytes = input.view_of()
+        for i in first..bytes.len() - 3 {
+            if bytes[i] == '\r' && bytes[i+1] == '\n' && bytes[i+2] == '\r' && bytes[i+3] == '\n' {
+                finish = i + 4
+                break
+            }
+        }
+        if finish != 0 { break }
+    }
+    if finish == 0 { fail Unavailable {} }
+    let head = std.text.from_utf8_slice(input.view_of()[0..finish])?
+    let lines = head.split("\r\n")
+    let parts = lines[0].split(" ")
+    if parts.len() != 3 || parts[2] != "HTTP/1.1" || parts[1].contains("\0") { fail Unavailable {} }
+    let length: Option<u64> = .None
+    let media = ""
+    for i in 1..lines.len() {
+        if lines[i].is_empty() { break }
+        let colon = lines[i].find(":") ?? 0
+        if colon == 0 { fail Unavailable {} }
+        let name = lines[i][0..colon].lower()
+        let value = lines[i][colon+1..lines[i].len()].trim()
+        if name == "transfer-encoding" { fail Unavailable {} }
+        if name == "content-length" {
+            if length.is_some() { fail Unavailable {} }
+            let parsed: Option<u64> = try std.num.parse_u64(value)
+            if parsed.is_none() { fail Unavailable {} }
+            length = parsed
+        }
+        if name == "content-type" { media = value.clone() }
+    }
+    let size = length ?? 0
+    if size > 32 * 1024 * 1024 || input.len() - finish > size { fail Unavailable {} }
+    let prefix = std.bytes.Bytes.new()
+    prefix.push_bytes(input.view_of()[finish..input.len()])
+    LocalRequest { method: parts[0].clone(), route: parts[1].clone(), media, size, prefix }
+}
+
+priv fn read_body(fd: std.os.Fd, input: LocalRequest) -> std.bytes.Bytes
+    needs { std.sys.Net } fails { std.sys.IoError, Unavailable } {
+    let body = std.bytes.Bytes.with_capacity(input.size)
+    body.push_bytes(input.prefix.view_of())
+    while body.len() < input.size {
+        if std.sys.Net.recv_upto(fd, mut body, input.size - body.len())? == 0 { fail Unavailable {} }
+    }
+    body
+}
+
+priv fn reply(fd: std.os.Fd, status: i32, body: str, extra: str = "") needs { std.sys.Net } fails { std.sys.IoError } {
+    let head = "HTTP/1.1 $status Spool\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n$extra\r\n"
+    std.sys.Net.send(fd, head)?
+    std.sys.Net.send(fd, body)?
+}
+
+priv fn archive_route(route: str, method: str) -> bool {
+    let end = route.find("?") ?? route.len()
+    let path = route[0..end]
+    if method == "POST" {
+        return path == "/v1/agent/discover" || path == "/v1/agent/search" || path == "/v1/agent/read" ||
+            path == "/v1/delivery/machines" || path == "/v1/delivery/start" || path == "/v1/delivery/message" ||
+            path == "/v1/artifacts"
+    }
+    if method == "GET" {
+        if path == "/v1/artifacts" || path == "/v1/transcript-export" { return true }
+        if path.starts_with("/v1/delivery/") {
+            return uuid(path[13..path.len()])
+        }
+    }
+    if (method == "GET" || method == "PUT" || method == "PATCH") && path.starts_with("/v1/artifacts/art_") {
+        let id = path[18..path.len()]
+        if id.len() != 12 { return false }
+        for i in 0..id.len() {
+            let byte = id.byte(i)
+            if !(byte >= 'a' && byte <= 'z') && !(byte >= '0' && byte <= '9') { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn relay(http: u64, endpoint: Endpoint, fd: std.os.Fd, input: LocalRequest, body: [u8]) -> bool
+    needs { Native } fails { std.Malformed } {
+    let export = input.route.starts_with("/v1/transcript-export")
+    let limit: u64 = if export { 0 } else { 1024 * 1024 }
+    let timeout: u64 = if export { 180000 } else { 120000 }
+    provide { std.mem.Arena } {
+        let url = std.ffi.CStr.from_str("${endpoint.base}${input.route}")?
+        let verb = std.ffi.CStr.from_str(input.method)?
+        let auth = std.ffi.CStr.from_str(endpoint.auth)?
+        let type = std.ffi.CStr.from_str(if input.media.is_empty() { "" } else { "Content-Type: ${input.media}" })?
+        let header = std.ffi.CStr.from_str("spool-reader-url: ${endpoint.base}")?
+        Native.request(http, url, verb, auth, type, header, 0, body, timeout, limit, fd.borrow().raw_fd()) != 0
+    }
+}
+
+@derive(std.Json)
+priv struct Status { url: str }
+
+priv fn serve(http: u64, config: Config, conn: std.os.Fd, input: LocalRequest)
+    needs { Native, std.sys.Net } fails { std.sys.IoError, std.Malformed, Unavailable } {
+    if Native.socket_timeout(conn.borrow().raw_fd(), 5000) == 0 { fail Unavailable {} }
+    let body = read_body(conn, input)?
+    if !relay(http, config.source.archive, conn, input, body.view_of())? {
+        reply(conn, 502, r#"{"error":{"code":"archive_unavailable"}}"#)?
+    }
+}
+
+priv fn ipc_worker(config: Config, jobs: std.sync.Channel<LocalJob>)
+    needs { Native, std.sys.Net } fails { Unavailable } {
+    let http = open_http()?
+    defer Native.close(http)
+    while (try jobs.recv()).ok() is .Some(job) {
+        let LocalJob { conn, input } = move job
+        defer std.sys.Net.close_quiet(move conn)
+        let served: Option<()> = try serve(http, config, conn, input)
+        if served.is_none() {
+            try { reply(conn, 400, r#"{"error":{"code":"malformed_request"}}"#)? } catch {
+                std.sys.IoError { .. } => continue,
+            }
+        }
+    }
+}
+
+priv fn finish(move conn: std.os.Fd, status: i32, body: str, extra: str = "") needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move conn)
+    try { reply(conn, status, body, extra)? } catch { std.sys.IoError { .. } => return }
+}
+
+priv fn busy(move conn: std.os.Fd) needs { std.sys.Net } {
+    finish(move conn, 503, r#"{"error":{"code":"daemon_busy"}}"#, "spool-daemon-busy: true\r\n")
+}
+
+priv fn is_bulk(input: LocalRequest) -> bool {
+    input.route.starts_with("/v1/transcript-export") || input.size > 256 * 1024
+}
+
+priv fn route_clients(config: Config, ingress: std.sync.Channel<LocalConnection>,
+    jobs: std.sync.Channel<LocalJob>, bulk: std.sync.Channel<LocalJob>,
+    changes: std.sync.Channel<Change>, repair: std.sync.Channel<bool>) needs { Native, std.sys.Net, std.sys.Clock } {
+    while (try ingress.recv()).ok() is .Some(connection) {
+        let LocalConnection { fd: conn, deadline } = move connection
+        if std.sys.Clock.now() >= deadline {
+            reject_overload(move conn)
+            continue
+        }
+        let .Some(input) = (try read_request(conn, deadline)).ok() else {
+            finish(move conn, 400, r#"{"error":{"code":"malformed_request"}}"#)
+            continue
+        }
+        if input.method == "GET" && input.route == "/local/status" {
+            finish(move conn, 200, std.json.encode(Status { url: config.source.archive.base.clone() }))
+            continue
+        }
+        if input.method == "POST" && input.route == "/local/repair" {
+            if changes.try_send(.Repair).is_err() { busy(move conn) } else {
+                let _ = repair.try_send(true)
+                finish(move conn, 200, r#"{"queued":true}"#)
+            }
+            continue
+        }
+        if !archive_route(input.route, input.method) {
+            finish(move conn, 404, r#"{"error":{"code":"not_found"}}"#)
+            continue
+        }
+        let job = LocalJob { conn: move conn, input }
+        let dispatched = if is_bulk(job.input) { bulk.try_send(move job) } else { jobs.try_send(move job) }
+        match move dispatched {
+            .Ok(_) => (),
+            .Err(.Closed { item }) => {
+                discard_job(move item)
+                return
+            },
+            .Err(.Full { item }) => {
+                let LocalJob { conn, input: _ } = move item
+                busy(move conn)
+            },
+        }
+    }
+}
+
+priv fn accept_clients(path: str, ingress: std.sync.Channel<LocalConnection>)
+    needs { Native, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    let server = std.sys.Unix.listen_with_mode(path, 8, 384)?
+    defer std.sys.Net.close_quiet(move server)
+    while true {
+        let fd = std.sys.Unix.accept(server)?
+        let deadline = std.sys.Clock.now() + HEADER_BUDGET
+        match move ingress.try_send(LocalConnection { fd: move fd, deadline }) {
+            .Ok(_) => (),
+            .Err(.Closed { item }) => {
+                discard_connection(move item)
+                return
+            },
+            .Err(.Full { item }) => {
+                let LocalConnection { fd, deadline: _ } = move item
+                reject_overload(move fd)
+            },
+        }
+    }
+}
+
+priv fn reject_overload(move conn: std.os.Fd) needs { Native, std.sys.Net } {
+    if Native.socket_timeout(conn.borrow().raw_fd(), 50) == 0 { std.sys.Net.close_quiet(move conn) } else {
+        busy(move conn)
+    }
+}
+
+priv fn discard_connection(move connection: LocalConnection) needs { std.sys.Net } {
+    let LocalConnection { fd, deadline: _ } = move connection
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn discard_job(move job: LocalJob) needs { std.sys.Net } {
+    let LocalJob { conn, input: _ } = move job
+    std.sys.Net.close_quiet(move conn)
+}
+
+test "IPC exposes current tool operations, not a generic archive proxy" {
+    assert archive_route("/v1/delivery/01234567-0000-0000-0000-000000000001", "GET")
+    assert archive_route("/v1/artifacts/art_123456789abc?offset=42", "GET")
+    assert !archive_route("/v1/agent/find", "POST")
+    assert !archive_route("/v1/artifacts/../../delivery/poll", "PUT")
+}

@@ -163,6 +163,7 @@ struct Pending {
     sender_name: Option<String>,
     replayed: bool,
     expires_in_ms: i64,
+    model_wait_ms: i64,
 }
 
 #[derive(FromRow)]
@@ -211,12 +212,7 @@ impl Mailbox {
             .await
     }
 
-    async fn legacy_message(
-        &self,
-        session: &str,
-        text: &str,
-        sender: Option<Sender<'_>>,
-    ) -> Result<(Uuid, Status), ApiError> {
+    async fn owner_message(&self, session: &str, text: &str) -> Result<(Uuid, Status), ApiError> {
         let target = self.target(session).await?;
         if target.status == Status::Offline {
             return Err(conflict("session_offline"));
@@ -227,7 +223,7 @@ impl Mailbox {
             text,
         };
         match self
-            .enqueue(id, target.source_id, command, sender, None)
+            .enqueue(id, target.source_id, command, None, None)
             .await?
         {
             Enqueue::Queued => Ok((id, target.status)),
@@ -464,26 +460,6 @@ impl Mailbox {
         Ok(())
     }
 
-    async fn acknowledge_legacy(&self, source: Uuid, ids: &[Uuid]) -> Result<(), ApiError> {
-        if ids.is_empty() {
-            return Ok(());
-        }
-        sqlx::query(
-            "WITH acknowledged AS (SELECT id FROM deliveries WHERE source_id = $1 \
-             AND id = ANY($2) AND kind = 'message' AND offered_protocol = $3 AND outcome IS NULL \
-             ORDER BY id FOR UPDATE) \
-             UPDATE deliveries d SET outcome = 'legacy_acknowledged', text = NULL \
-             FROM acknowledged WHERE d.id = acknowledged.id",
-        )
-        .bind(source)
-        .bind(ids)
-        .bind(Protocol::Legacy as i16)
-        .execute(&self.pool)
-        .await
-        .map_err(ApiError::database("delivery.legacy_ack"))?;
-        Ok(())
-    }
-
     async fn collect(
         &self,
         source: Uuid,
@@ -515,7 +491,8 @@ impl Mailbox {
                  WHERE d.id = pending.id RETURNING d.*, pending.replayed) \
                  SELECT d.id, d.kind, d.session_id, d.directory, d.model, d.text, d.sender_session_id, \
                  coalesce(sender.alias, sender.id::text) AS sender_name, d.replayed, \
-                 (extract(epoch FROM d.created_at + ", delivery_age!(), " - now()) * 1000)::bigint AS expires_in_ms \
+                 (extract(epoch FROM d.created_at + ", delivery_age!(), " - now()) * 1000)::bigint AS expires_in_ms, \
+                 greatest(0, (extract(epoch FROM d.created_at + interval '20 seconds' - now()) * 1000)::bigint) AS model_wait_ms \
                  FROM offered d LEFT JOIN sources sender ON sender.id = d.sender_source_id \
                  ORDER BY d.replayed, d.created_at, d.id",
             ))

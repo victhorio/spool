@@ -22,14 +22,16 @@ export async function packPlugin(root: string): Promise<string> {
   return unpacked
 }
 
-export async function startOpenCode(root: string, plugin: string, options: Record<string, unknown>, signal: AbortSignal,
+export async function startOpenCode(root: string, plugin: string, socket: string, signal: AbortSignal,
   extraPlugins: { package: string; options?: Record<string, unknown> }[] = [], settings: Record<string, unknown> = {}) {
   signal.throwIfAborted()
   await Promise.all(["home", "config", "state", "data", "cache", "tmp", "project-a", "project-b"].map((name) => mkdir(path.join(root, name), { recursive: true })))
-  await Bun.write(path.join(root, "config", "opencode.json"), JSON.stringify({ ...settings, plugins: [{ package: plugin, options }, ...extraPlugins] }))
+  await Bun.write(path.join(root, "config", "opencode.json"), JSON.stringify({ ...settings, plugins: [{ package: plugin }, ...extraPlugins] }))
   const cwd = path.join(root, "home")
   const env = {
     PATH: process.env.PATH,
+    SPOOL_SOCKET: socket,
+    GIT_CEILING_DIRECTORIES: root,
     HOME: cwd,
     OPENCODE_TEST_HOME: cwd,
     XDG_CONFIG_HOME: path.join(root, "config"),
@@ -85,7 +87,7 @@ export async function startOpenCode(root: string, plugin: string, options: Recor
     const info = await client.server.info()
     if (info.pid !== child.pid) throw new Error("Discovered a different OpenCode process")
     console.log(`Isolated OpenCode ${info.version}`)
-    return { child, client, endpoint, root, signal, stop }
+    return { child, client, endpoint, root, signal, stop, env }
   } catch (error) {
     await stop()
     throw error
