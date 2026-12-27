@@ -48,15 +48,16 @@ test("the owner messages a running session, and only sessions on online machines
   const message = page.getByRole("textbox", { name: "Message" })
   await message.fill("Please rerun the checks.\nThen report back.")
   const fixture = fixtures.find(f => f.id === "ses_security")!
+  await expect(page.getByRole("button", { name: "Inspect tracker.png" })).toBeVisible()
   const updated = await fetch(`${process.env.SPOOL_INGEST_URL}/v1/sync/sessions/ses_security/snapshot`, {
     method: "POST",
     headers: { authorization: `Bearer ${sources.studio!.token}`, "content-type": "application/json" },
     body: JSON.stringify(envelope(fixture, "1")),
   })
   expect(updated.status).toBe(200)
-  await page.locator("summary").filter({ hasText: "tracker.png" }).click()
+  await page.getByRole("button", { name: "Inspect notes.txt" }).click()
   await page.getByRole("button", { name: "Reload session" }).click()
-  await expect(page.locator("summary").filter({ hasText: "tracker.png" })).toBeVisible()
+  await expect(page.getByRole("button", { name: "Inspect tracker.png" })).toBeVisible()
   await expect(message).toHaveValue("Please rerun the checks.\nThen report back.")
   await page.screenshot({ path: path.join(artifacts, "spool-composer.png") })
   await message.press("ControlOrMeta+Enter")
@@ -101,7 +102,7 @@ for (const [index, format] of ["raw", "before-outline", "current"].entries()) {
     await page.goto(`/sessions/${id}#2`)
     await expect(page.getByText("Ready for liftoff. 🚀")).toBeVisible()
     await expect(page.getByRole("textbox", { name: "Message" })).toHaveCount(0)
-    await expect(page.locator(".agent-label")).toHaveText("Antigravity")
+    await expect(page.getByRole("group", { name: "Assistant · Antigravity" })).toBeVisible()
     const event = page.locator('[id="4"]')
     await expect(event.locator("summary")).toContainText("Error")
     await event.locator("summary").click()

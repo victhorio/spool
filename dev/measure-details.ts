@@ -178,8 +178,9 @@ async function measure(binary: string, compress: boolean) {
     const start = performance.now()
     let cursor: string | null = null
     do {
-      const result = JSON.parse(await requestReader(testArchive(url, token), "read",
-        cursor ? { cursor } : { session, include_details: true }, { timeline: false }))
+      const result: { messages: { text: string }[]; next_cursor: string | null } =
+        JSON.parse(await requestReader(testArchive(url, token), "read",
+          cursor ? { cursor } : { session, include_details: true }, { timeline: false }))
       chunks.push(result.messages[0].text)
       cursor = result.next_cursor
     } while (cursor)

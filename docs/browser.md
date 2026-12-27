@@ -1,7 +1,9 @@
-# Session browser
+# Reader
 
-The reader lists sessions recent-first, with a source filter and search over
-the archive timeline as well as titles, directories and source labels. A session opens at
+The reader opens to **Favorites** in the [artifact library](artifacts.md#personal-library).
+Choose **Sessions** to browse conversations. Sessions are listed recent-first, with
+optional project grouping. You can filter by source and search the archive timeline,
+titles, directories and source labels. A session opens at
 `/sessions/{reference}`, using the same [session
 reference](retrieval.md#session-references) as the agent tools, at its latest
 messages. Message links generated in the transcript pin the source entry and
@@ -19,9 +21,9 @@ were archived without capture-time digests. The CLI and agent use the same check
 Related sessions stay on their original source. A child links back to its
 parent, a fork links to its origin, and a parent can show up to eight recent
 archived children.
-Archived HTML is inert, remote images aren't loaded, and Markdown is sanitized.
-The [artifact library](artifacts.md#personal-library) has searchable Recent,
-Favorites and Shared views. Star an artifact from the list or its page.
+In transcripts, HTML is inert, remote images aren't loaded, and Markdown is sanitized.
+The artifact library has searchable Recent, Favorites and Shared views. Star an
+artifact from the list or its page.
 [Artifact retention](artifacts.md#retention) is automatic. Expired links
 still show the artifact's provenance and link to its original session when
 known. The reader also approves [device

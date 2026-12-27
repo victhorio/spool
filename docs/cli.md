@@ -1,6 +1,6 @@
 # Spool CLI
 
-Run the CLI from a Spool checkout with Bun. It connects to Spool's
+Run the CLI from a Spool checkout with Bun 1.5.0. It connects to Spool's
 [background service](client-setup.md), which holds the archive credentials.
 OpenCode does not need to be running for archive operations.
 

@@ -45,25 +45,32 @@ priv fn artifact_list(pairs: [(str, str)], reader: bool) -> str
     let search = optional_param(pairs, name)?
     let view: u64 = 0
     let view_arg: Option<str> = if reader { optional_param(pairs, "view")? } else { .None }
+    let kind: Option<str> = if reader { optional_param(pairs, "kind")? } else { .None }
     if view_arg is .Some(value) {
         view = match value { "recent" => 0, "favorites" => 1, "shared" => 2, _ => fail ArchiveError.Malformed }
     }
     for (key, _) in pairs {
-        if key != "limit" && key != "cursor" && key != name && !(reader && key == "view") { fail ArchiveError.Malformed }
+        if key != "limit" && key != "cursor" && key != name && !(reader && (key == "view" || key == "kind")) {
+            fail ArchiveError.Malformed
+        }
     }
     let limit = if size is .Some(text) { std.num.parse_u64(text) ?? 0 } else { 20 }
     let updated = ""
     let after = ""
     if reader && search is .Some(text) && trim_whitespace(text).is_empty() { search = .None }
     if cursor is .Some(token) {
-        if size.is_some() || search.is_some() || view_arg.is_some() { fail ArchiveError.Malformed }
+        if size.is_some() || search.is_some() || view_arg.is_some() || kind.is_some() { fail ArchiveError.Malformed }
         let bytes = cursor_bytes(token)?
         let at: u64 = 1
         if take_flag(bytes, mut at)? { search = .Some(take_string(bytes, mut at)?) }
         limit = take_varint(bytes, mut at)?
         updated = take_string(bytes, mut at)?
         after = take_string(bytes, mut at)?
-        if reader { view = take_varint(bytes, mut at)? }
+        if reader {
+            view = take_varint(bytes, mut at)?
+            // Unfiltered reader cursors end after the view.
+            if at < bytes.len() { kind = .Some(take_string(bytes, mut at)?) }
+        }
         if at != bytes.len() || view > 2 || !valid_artifact_id(after) || !(try std.time.parse_rfc3339(updated)).is_ok() {
             fail ArchiveError.Malformed
         }
@@ -83,9 +90,18 @@ priv fn artifact_list(pairs: [(str, str)], reader: bool) -> str
     if reader {
         extra = "LEFT JOIN artifact_owner owner ON owner.artifact_id=a.id"
         favorite = "coalesce(owner.favorite,false)::text"
+        if kind is .Some(value) {
+            filter.push(match value {
+                "html" => " AND a.media_type = 'text/html'",
+                "markdown" => " AND a.media_type = 'text/markdown'",
+                "text" => " AND a.media_type = 'text/plain'",
+                "image" => " AND a.media_type LIKE 'image/%'",
+                _ => fail ArchiveError.Malformed,
+            })
+        }
         if view == 1 { filter.push(" AND owner.favorite") }
         else if view == 2 { filter.push(" AND a.share_token IS NOT NULL") }
-        else if terms.is_empty() {
+        else if kind.is_none() && terms.is_empty() {
             filter.push("""
                  AND (a.media_type NOT LIKE 'image/%' OR owner.favorite OR a.share_token IS NOT NULL OR NOT EXISTS
                    (SELECT 1 FROM artifact_image_references ref WHERE ref.image_id=a.id AND ref.embedded))
@@ -113,7 +129,10 @@ priv fn artifact_list(pairs: [(str, str)], reader: bool) -> str
             put_varint(mut bytes, limit)
             put_string(mut bytes, required_text(result, row, 11)?)
             put_string(mut bytes, required_text(result, row, 0)?)
-            if reader { put_varint(mut bytes, view) }
+            if reader {
+                put_varint(mut bytes, view)
+                if kind is .Some(value) { put_string(mut bytes, value) }
+            }
             next = .Some(std.enc.base64_str(bytes.view_of(), .UrlNoPad))
         }
     }

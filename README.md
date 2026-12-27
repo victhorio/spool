@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/mark.svg" width="72" height="72" alt="">
+  <img src="web/src/spool.svg" width="72" height="72" alt="">
 </p>
 
 <h1 align="center">Spool</h1>
@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/reader.png" width="820" alt="A conversation open in the Spool reader">
+  <img src="docs/assets/reader.png" width="820" alt="An HTML report open beside the Favorites list in the Spool reader">
 </p>
 
 Agent sessions pile up on whichever laptop they ran on, then vanish. Spool

@@ -1,4 +1,5 @@
 .share-control,
+.share-cancel,
 .share-primary,
 .share-revoke {
   display: inline-flex;
@@ -10,12 +11,27 @@
   border: 1px solid var(--line-strong);
   border-radius: 6px;
   background: var(--paper);
-  font-size: 13px;
-  font-weight: 550;
+  font-weight: 500;
   white-space: nowrap;
 }
-.share-control:hover {
+.share-control:hover, .share-cancel:hover {
   background: var(--hover);
+}
+.share-control, .share-cancel {
+  border-color: transparent;
+  background: transparent;
+}
+.share-control {
+  color: var(--ink);
+  padding: 0 8px;
+}
+@media (max-width: 720px) {
+  .share-control {
+    width: 36px;
+    min-height: 36px;
+    margin: 0;
+  }
+  .share-control span { display: none; }
 }
 .share-control svg,
 .share-close svg,
@@ -46,7 +62,8 @@
 }
 .share-dialog-heading h2 {
   margin: 0 0 4px;
-  font-size: 19px;
+  font-size: 1.125rem;
+  font-weight: 600;
   line-height: 1.25;
   letter-spacing: -0.02em;
 }
@@ -54,8 +71,6 @@
 .share-dialog-body p {
   margin: 0;
   color: var(--muted);
-  font-size: 13px;
-  line-height: 1.5;
   overflow-wrap: anywhere;
 }
 .share-dialog-heading .share-close {
@@ -71,31 +86,21 @@
 }
 .share-access {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 10px;
-  padding: 9px 10px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--block);
-  font-size: 13px;
+  padding-block: 4px 8px;
 }
 .share-access strong {
-  font-weight: 650;
+  font-weight: 600;
 }
 .share-access-icon {
   display: grid;
   flex: none;
   place-items: center;
-  width: 32px;
-  height: 32px;
-  border-radius: 7px;
-  background: var(--hover);
+  height: 1.5em;
   color: var(--muted);
 }
-.share-access-icon.public {
-  background: var(--accent-soft);
-  color: var(--accent);
-}
+.share-access-icon.public { color: var(--accent); }
 .share-link {
   display: flex;
   align-items: center;
@@ -114,7 +119,7 @@
   min-width: 0;
   padding-inline: 9px;
   overflow: hidden;
-  font: 12px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace;
+  font: var(--code)/1.5 var(--mono);
   white-space: nowrap;
   text-overflow: ellipsis;
 }
@@ -130,8 +135,7 @@
   border-radius: 0 5px 5px 0;
   color: var(--accent);
   background: var(--accent-soft);
-  font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
 }
 .share-copy-action svg,
 .share-open svg {
@@ -150,6 +154,7 @@
 }
 .share-dialog-footer {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   align-items: center;
   gap: 8px;
@@ -183,7 +188,6 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 13px;
   text-decoration: none;
 }
 .share-open:hover {

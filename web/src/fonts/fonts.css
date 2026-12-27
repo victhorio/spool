@@ -1,0 +1,45 @@
+/* Katagami Sans 2.0.1: https://github.com/Kevin-Liu-01/Katagami/releases/tag/v2.0.1 */
+@font-face {
+  font-family: "Katagami Sans";
+  src: url("KatagamiSans.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Katagami Sans";
+  src: url("KatagamiSans-Italic.woff2") format("woff2");
+  font-style: italic;
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+/* OpenMono: https://github.com/anomalyco/openmono/tree/6a91729ee0fcdd22894bac658db77145cf128401 */
+@font-face {
+  font-family: OpenMono;
+  src: url("OpenMono-Regular.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: OpenMono;
+  src: url("OpenMono-Bold.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+}
+
+body {
+  font-family: "Katagami Sans", system-ui, sans-serif;
+}
+
+button, input, select, textarea {
+  font-family: inherit;
+}
+
+code, kbd, pre, samp {
+  font-family: OpenMono, ui-monospace, monospace;
+}

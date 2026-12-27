@@ -21,12 +21,14 @@ a source created count against its 1 GiB quota, whoever updates them later.
 
 ## Personal library
 
-**Recent** shows the latest published and updated artifacts. Images embedded
-in other artifacts stay out of the unfiltered list unless favorited or shared.
-Standalone images still appear, and a title search or direct link can find any
-image. **Favorites** and **Shared** each have their own search. Use the star
-beside an artifact or on its page to keep it in Favorites, independently of
-whether it has a public link.
+**Recent** shows the latest published and updated artifacts. **Favorites**
+shows starred artifacts. **Shared** shows artifacts with public links.
+You can star an artifact from the list or its page, independently of sharing.
+
+Use the filter beside Search to show only HTML, Markdown, plain text, or
+images. The filter and search stay active when you switch views. **Recent**
+normally hides images embedded in other artifacts unless you star or share
+them. Choose **Images** or search by title to find them.
 
 ## Retention
 
@@ -62,8 +64,8 @@ pass after its last referring document expires.
 
 ## Trust
 
-The reader serves active HTML and SVG on a separate preview site. Preview and
-**Open raw** URLs grant access to one artifact revision for 15 minutes. A
+The reader serves active HTML and SVG on a separate preview site. The embedded
+preview and **Open in new tab** grant access to one artifact revision for 15 minutes. A
 report can still load public resources and display its embedded Spool images.
 Its scripts cannot act with the reader's sign-in. Scripts do see the report
 they run in, so use self-contained reports for sensitive content. Copy the
@@ -97,4 +99,4 @@ artifact links still require sign-in. Use public assets or self-contained HTML
 for resources loaded by scripts or CSS.
 
 Shared HTML can run scripts in an isolated browser origin. Shared Markdown
-opens as raw text, like **Open raw**.
+opens as raw text.

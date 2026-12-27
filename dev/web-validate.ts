@@ -113,7 +113,7 @@ try {
   assert.equal(unauthenticated.status, 403, "the reader must require an Access assertion")
   console.log(`Testing the built frontend against Blood HTTP, synthetic Access and isolated PostgreSQL: ${readerRelay.origin}`)
   stack.signal.throwIfAborted()
-  tests = Bun.spawn([path.join(repository, "web/node_modules/.bin/playwright"), "test"], {
+  tests = Bun.spawn([process.execPath, "run", "test"], {
     cwd: path.join(repository, "web"),
     env: {
       ...process.env,

@@ -58,8 +58,9 @@ Run the checks relevant to the change from the repository root. See
 
 ```sh
 bun install --frozen-lockfile
-bun run typecheck
-bun test plugin scripts
+bun check
+bun lint
+bun test
 bun run validate
 bun run daemon:validate
 bun run timeline:validate

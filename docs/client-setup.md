@@ -7,7 +7,7 @@ CLI connect to Spool through a private local socket.
 
 ## Install or upgrade
 
-Use an up-to-date checkout of a commit on GitHub. You need Bun, Git access to
+Use an up-to-date checkout of a commit on GitHub. You need Bun 1.5.0, Git access to
 the repository, OpenCode on `PATH`, Blood 0.0.22, and the Clang command-line
 tools. On a machine upgrading from the old collector plugin, stop OpenCode
 once active sessions finish (`opencode service stop`) before running the

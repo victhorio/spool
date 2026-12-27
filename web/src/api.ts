@@ -29,6 +29,16 @@ export interface SessionPage {
   next_cursor: string | null
 }
 
+export function title(session: Session): string {
+  return typeof session.info.title === "string" && session.info.title.trim() || "Untitled session"
+}
+
+export function sessionLink(session: Session) {
+  return session.hit
+    ? sessionHref(sessionKey(session), undefined, { ...session.hit, revision: session.revision })
+    : sessionHref(session.session)
+}
+
 export interface Transcript extends Session {
   /** The latest messages loaded so far, starting at message `first_index`. */
   messages: ConversationMessage[]
@@ -130,9 +140,9 @@ export function sessionHref(reference: string, index?: number, citation?: Citati
   return `/sessions/${encodeReference(reference)}${query}${index ? `#${index}` : ""}`
 }
 
-/** The session reference in the current reader URL, if any. */
-export function linkedSession(): string | null {
-  const encoded = /^\/sessions\/(.+)$/.exec(window.location.pathname)?.[1]
+/** The session reference in a reader URL, if any. */
+export function linkedSession(pathname: string): string | null {
+  const encoded = /^\/sessions\/(.+)$/.exec(pathname)?.[1]
   try {
     return encoded ? encoded.split("/").map(decodeURIComponent).join("/") : null
   } catch {

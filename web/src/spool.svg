@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" fill="#172739">
+  <style>
+    @media (max-width: 20px) {
+      .rim { stroke-width: 5 }
+      .cord { stroke-width: 13 }
+      .thread { stroke-width: 7 }
+    }
+  </style>
+  <g transform="translate(49 46.5) scale(.925) rotate(-27) translate(-48 -48)" stroke-linecap="round" stroke-linejoin="round">
+    <g class="rim" stroke="#172739" stroke-width="3.7">
+      <path fill="#fff0cb" d="M16 57C16 40 80 40 80 57V67C80 84 16 84 16 67Z"/>
+      <ellipse cx="48" cy="57" rx="32" ry="12" stroke="none"/>
+      <path fill="#31dacc" d="M24 22H72V57C72 70 24 70 24 57Z"/>
+      <path fill="none" d="M25 44Q47 51 71 37"/>
+      <path stroke="none" d="M24 58Q50 64 72 54V62Q48 71 24 64Z"/>
+      <path d="M16 19C16 3 80 3 80 19V25C80 41 16 41 16 25Z"/>
+      <ellipse fill="#fff0cb" cx="48" cy="19" rx="32" ry="12"/>
+      <ellipse cx="48" cy="19" rx="11" ry="4.8" stroke="none"/>
+    </g>
+    <path class="cord" fill="none" stroke="#172739" stroke-width="11" d="M71 55C48 66 16 46 6 60C-4 75 23 94 34 74"/>
+    <path class="thread" fill="none" stroke="#ff6386" stroke-width="5" d="M71 55C48 66 16 46 6 60C-4 75 23 94 34 74"/>
+  </g>
+</svg>

@@ -1,24 +1,35 @@
-import { useCallback, useEffect, useState } from "react"
+import { Fragment, useCallback, useContext, useEffect, useState } from "react"
 import {
   linkedSession,
   sessionHref,
+  sessionLink,
   sessionKey,
+  title,
   type Citation,
   type Session,
   type SessionPage,
   type Transcript,
 } from "./api"
-import { Conversation, title } from "./conversation"
-import { ArchiveIcon, Layout, SpoolMark, plainClick, usePagedList, useSidebar } from "./shell"
+import { Conversation, project } from "./conversation"
+import { Icon } from "./icons"
+import { Layout, plainClick, usePagedList, useSidebar } from "./shell"
+import { ReaderSection } from "./sections"
+
+const groupPreference = "spool.groupSessions"
 
 /** The session archive: recent sessions beside the selected conversation. */
 export function App() {
+  const { route, navigate, target } = useContext(ReaderSection)
   const [query, setQuery] = useState("")
   const [source, setSource] = useState("")
-  const [selection, setSelection] = useState(linkedSession)
-  const [citationQuery, setCitationQuery] = useState(() => window.location.search)
+  const [grouped, setGrouped] = useState(() => {
+    try { return localStorage.getItem(groupPreference) === "project" } catch { return false }
+  })
   // The source and session the selected reference resolved to, once loaded.
-  const [opened, setOpened] = useState<{ reference: string; key: string }>()
+  const [opened, setOpened] = useState<{ reference: string; key: string; session: string }>()
+  const requested = linkedSession(route.url.pathname) ?? route.state?.preview ?? null
+  const selection = opened && (requested === opened.key || requested === opened.session) ? opened.reference : requested
+  const citationQuery = route.state?.preview ? "" : route.url.search
   const sidebar = useSidebar()
   const listPath = `/api/sessions?${new URLSearchParams({ limit: "50", q: query.trim(), ...(source ? { source } : {}) })}`
   const list = usePagedList<SessionPage, Session>({
@@ -29,89 +40,88 @@ export function App() {
     next: (cursor) => `${listPath}&cursor=${encodeURIComponent(cursor)}`,
   })
   const sources = list.first?.sources ?? []
-
+  const latest = list.items[0]?.session
   useEffect(() => {
-    const onPopState = () => {
-      const reference = linkedSession()
-      setSelection(reference === opened?.key ? opened.reference : reference)
-      setCitationQuery(window.location.search)
+    if (!selection && !list.pending && !query && !source && latest && target === "sessions") {
+      navigate(route.url.href, { state: { preview: latest }, replace: true })
     }
-    window.addEventListener("popstate", onPopState)
-    return () => window.removeEventListener("popstate", onPopState)
-  }, [opened])
+  }, [selection, list.pending, query, source, latest, target, navigate, route])
 
   const selected =
     opened?.reference === selection
       ? list.items.find((session) => sessionKey(session) === opened.key)
       : list.items.find((session) => session.session === selection)
 
-  const navigate = useCallback((reference: string | null, citation?: Citation) => {
-    window.history.pushState(null, "", reference ? sessionHref(reference, undefined, citation) : "/")
-    setSelection(reference === opened?.key ? opened.reference : reference)
-    setCitationQuery(window.location.search)
-  }, [opened])
+  const openSession = useCallback((reference: string, citation?: Citation) => {
+    navigate(sessionHref(reference, undefined, citation))
+  }, [navigate])
 
   const open = useCallback((reference: string, transcript: Transcript) => {
     const key = sessionKey(transcript)
-    setOpened(current => current?.reference === reference && current.key === key ? current : { reference, key })
+    const { session } = transcript
+    setOpened(current => current?.reference === reference && current.key === key && current.session === session
+      ? current : { reference, key, session })
   }, [])
 
+  // The server orders the whole archive by activity, or by relevance for a search.
+  const order = query.trim() ? "Best match" : "Most recent"
+  let position = 0
+  function row(session: Session) {
+    const reference = session.hit ? sessionKey(session) : session.session
+    const citation = session.hit && { ...session.hit, revision: session.revision }
+    const index = position++
+    return (
+      <a
+        className={`session-row ${session === selected ? "selected" : ""}`}
+        key={sessionKey(session)}
+        href={sessionLink(session)}
+        aria-label={title(session)}
+        aria-current={session === selected ? "page" : undefined}
+        onClick={(event) => {
+          if (!plainClick(event)) return
+          event.preventDefault()
+          openSession(reference, citation)
+          sidebar.chose()
+        }}
+        data-tip={`${title(session)}\n${project(session)} · ${session.source_label}${session.hit ? `\n${session.hit.excerpt}` : ""}`}
+      >
+        <span className="session-row-text">
+          <span className="session-title">{title(session)}</span>
+          {session.hit && <span className="session-excerpt">{session.hit.excerpt}</span>}
+        </span>
+        {session.status === "running" && <span className="running-dot" role="img" aria-label="Running" />}
+        {index < 10 && <span className="session-digit" aria-hidden="true" data-digit={(index + 1) % 10} />}
+      </a>
+    )
+  }
   return (
     <Layout
       section="sessions"
       sidebar={sidebar}
-      label="Session archive"
-      listLabel="Sessions"
-      onHome={() => navigate(null)}
       search={{ label: "Find a session", value: query, onChange: setQuery }}
-      controls={
-        sources.length > 1 && (
-          <select
-            className="source-filter"
-            aria-label="Filter by source"
-            value={source}
-            onChange={(event) => setSource(event.target.value)}
-          >
-            <option value="">All sources</option>
-            {sources.map(({ source_id, source_label }) => (
-              <option key={source_id} value={source_id}>
-                {source_label}
-              </option>
-            ))}
-          </select>
-        )
-      }
+      sort={{
+        label: "Order by",
+        options: [["default", order], ["project", "By project"]],
+        value: grouped ? "project" : "default",
+        onChange: value => {
+          setGrouped(value === "project")
+          try { localStorage.setItem(groupPreference, value) } catch { /* Storage is optional. */ }
+        },
+      }}
+      filter={sources.length > 1 || source || (list.loading && !list.first) ? {
+        label: "Filter by source",
+        options: [["", "All sources"], ...sources.map((item): [string, string] => [item.source_id, item.source_label])],
+        value: source,
+        onChange: setSource,
+      } : undefined}
       list={{
         ...list,
-        children: list.items.map((session) => {
-          const reference = session.hit ? sessionKey(session) : session.session
-          const citation = session.hit && { ...session.hit, revision: session.revision }
-          return (
-            <a
-              className={`session-row ${session === selected ? "selected" : ""}`}
-              key={sessionKey(session)}
-              href={sessionHref(reference, undefined, citation)}
-              aria-label={title(session)}
-              aria-current={session === selected ? "page" : undefined}
-              onClick={(event) => {
-                if (!plainClick(event)) return
-                event.preventDefault()
-                navigate(reference, citation)
-                sidebar.chose()
-              }}
-              title={`${title(session)}\n${session.hit?.excerpt ?? session.source_label}`}
-            >
-              <ArchiveIcon section="sessions" />
-              <span className="session-row-text">
-                <span className="session-title">{title(session)}</span>
-                {session.hit && <span className="session-excerpt">{session.hit.excerpt}</span>}
-              </span>
-              {session.status === "running" && (
-                <span className="running-dot" role="img" aria-label="Running" />
-              )}
-            </a>
-          )
-        }),
+        children: grouped ? Array.from(Map.groupBy(list.items, project), ([name, sessions]) => (
+          <Fragment key={name}>
+            <div className="project-name"><Icon name="folder" /><span>{name}</span></div>
+            {sessions.map(row)}
+          </Fragment>
+        )) : list.items.map(row),
       }}
       empty={
         <>
@@ -129,31 +139,10 @@ export function App() {
           )}
         </>
       }
-      footer={
-        <>
-          <span>
-            {list.loading
-              ? "Loading archive…"
-              : `${list.items.length.toLocaleString()} ${list.more ? "shown" : "sessions"}`}
-          </span>
-          <span>
-            {sources.length} {sources.length === 1 ? "source" : "sources"}
-          </span>
-        </>
-      }
-      title={selected ? title(selected) : selection ? "Session" : undefined}
     >
-      {selection ? (
-        <Conversation key={selection} reference={selection} citationQuery={citationQuery} onOpen={open} onNavigate={navigate} />
-      ) : (
-        <div className="empty-state">
-          <SpoolMark large />
-          <h1>A little less lost.</h1>
-          <p>Your conversations, kept together.</p>
-          <button className="text-button" onClick={sidebar.focusSearch}>
-            Find a session <span aria-hidden="true">↗</span>
-          </button>
-        </div>
+      {selection && (
+        <Conversation key={selection} reference={selection} sidebar={sidebar}
+          citationQuery={citationQuery} hash={route.url.hash} onOpen={open} onNavigate={openSession} />
       )}
     </Layout>
   )

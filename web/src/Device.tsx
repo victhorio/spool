@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react"
 import { ArchiveError, request } from "./api"
-import { SpoolMark } from "./shell"
+import { SpoolMark } from "./icons"
 
 interface Login {
   user_code: string

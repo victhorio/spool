@@ -2,10 +2,12 @@
   "name": "spool",
   "private": true,
   "type": "module",
+  "packageManager": "bun@1.5.0",
+  "engines": { "bun": "1.5.0" },
   "workspaces": ["plugin", "web"],
   "scripts": {
     "spool": "bun scripts/spool.ts",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "bun check",
     "install-plugin": "bun scripts/install-plugin.ts",
     "web:build": "bun run --cwd web build",
     "web:validate": "bun dev/web-validate.ts",
@@ -18,8 +20,7 @@
   },
   "devDependencies": {
     "@opencode/client": "2.2.5",
-    "@types/bun": "1.4.4",
-    "typescript": "7.0.2"
+    "@types/bun": "1.5.0"
   },
   "dependencies": {
     "entities": "9.0.0",

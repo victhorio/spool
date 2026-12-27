@@ -131,6 +131,10 @@ export const fixtures = [
         ...assistant("safety-file", ""),
         content: [{ type: "file", name: "result.png", mime: "image/png", data: "inline-fixture" }],
       },
+      {
+        ...assistant("safety-note", ""),
+        content: [{ type: "file", name: "notes.txt", mime: "text/plain", data: "fixture" }],
+      },
     ],
   },
   {

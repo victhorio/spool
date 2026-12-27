@@ -1,32 +1,7 @@
 import { useId, useRef, useState } from "react"
 import { ArchiveError, request, type Artifact } from "./api"
 import "./artifact-share.css"
-
-const paths = {
-  share: "M12 15V3m-4 4 4-4 4 4m-9 3H5a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-9a1 1 0 0 0-1-1h-2",
-  lock: "M7 10V7a5 5 0 0 1 10 0v3M6 10h12a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2Zm6 5v2",
-  globe: "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM2 12h20M12 2a15 15 0 0 1 0 20 15 15 0 0 1 0-20Z",
-  copy: "M9 9h10a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2V9Zm6 0V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h4",
-  check: "m5 12 4 4L19 6",
-  close: "m6 6 12 12M18 6 6 18",
-  open: "M13 5h6v6m0-6-9 9m8-1v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5",
-}
-
-function Icon({ name }: { name: keyof typeof paths }) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.65"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d={paths[name]} />
-    </svg>
-  )
-}
+import { Icon } from "./icons"
 
 type Action = { method: "GET" | "PUT" } | { method: "DELETE"; token: string }
 type Link = { token: string; url: string }
@@ -37,7 +12,7 @@ const errors: Record<Action["method"], string> = {
   DELETE: "Couldn’t revoke the link. Try again.",
 }
 
-export function ArtifactShare({ artifact, onChange }: { artifact: Artifact; onChange: (shared: boolean) => void }) {
+export function ArtifactShare({ artifact, onChange }: { artifact: Artifact; onChange: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const titleID = useId()
   const [link, setLink] = useState<Link | null>()
@@ -60,7 +35,7 @@ export function ArtifactShare({ artifact, onChange }: { artifact: Artifact; onCh
       const { share }: { share: Link | null } = await response.json()
       setLink(share)
       setConfirmRevoke(false)
-      if (method !== "GET") onChange(share !== null)
+      if (method !== "GET") onChange()
     } catch (error) {
       if (error instanceof ArchiveError && error.code === "share_changed") {
         setLink(undefined)
@@ -111,8 +86,8 @@ export function ArtifactShare({ artifact, onChange }: { artifact: Artifact; onCh
 
   return (
     <>
-      <button className="share-control" onClick={show} aria-haspopup="dialog">
-        <Icon name="share" /> Share
+      <button className="share-control" onClick={show} aria-haspopup="dialog" aria-label="Share" data-tip="Share">
+        <Icon name="share" /> <span>Share</span>
       </button>
       <dialog ref={dialog} className="share-dialog" aria-labelledby={titleID}>
         <header className="share-dialog-heading">
@@ -141,7 +116,7 @@ export function ArtifactShare({ artifact, onChange }: { artifact: Artifact; onCh
                 </span>
                 <div>
                   <strong>{link ? "Anyone with the link" : "Private"}</strong>
-                  {!link && <p>{artifact.type === "text/html" ? "Includes embedded images." : "Anyone with the link can view this artifact."}</p>}
+                  {!link && <p>Creating a public link lets anyone with it view this artifact{artifact.type === "text/html" ? " and its embedded images" : ""}.</p>}
                 </div>
               </div>
               {link && (
@@ -170,7 +145,7 @@ export function ArtifactShare({ artifact, onChange }: { artifact: Artifact; onCh
             </>
           ) : (
             <>
-              <button className="share-control" disabled={confirmRevoke && pending} onClick={() => {
+              <button className="share-cancel" disabled={confirmRevoke && pending} onClick={() => {
                 if (confirmRevoke) {
                   setConfirmRevoke(false)
                   setError("")

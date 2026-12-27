@@ -120,6 +120,7 @@ async function agent(host: Host, id: "general" | "explore", model = "availabilit
   return { result, text }
 }
 
+let stops: PromiseSettledResult<void>[]
 try {
   await runtime.up()
   const primary: Source = { ...JSON.parse(await runtime.admin("source", "add", "--label", "synthetic-retrieval-primary")), alias: "work-m5" }
@@ -416,10 +417,10 @@ try {
 } finally {
   try {
     delivery.stop()
-    const results = await Promise.allSettled(hosts.map((host) => host.stop()))
+    stops = await Promise.allSettled(hosts.map((host) => host.stop()))
     await runtime.down()
-    for (const result of results) if (result.status === "rejected") throw result.reason
   } finally { releaseSignals() }
-  if (passed) await rm(root, { recursive: true, force: true })
 }
+for (const stop of stops) if (stop.status === "rejected") throw stop.reason
+if (passed) await rm(root, { recursive: true, force: true })
 if (passed) console.log(JSON.stringify({ result: "passed", cases, tool_calls: calls, synthetic_database: runtime.container, cleanup: "complete" }, null, 2))

@@ -1,6 +1,6 @@
-FROM oven/bun:1.4.3 AS web
+FROM oven/bun:1.5.0 AS web
 WORKDIR /build
-COPY package.json bun.lock tsconfig.json ./
+COPY package.json bun.lock bunfig.toml tsconfig.json ./
 COPY plugin/package.json ./plugin/package.json
 COPY web/package.json ./web/package.json
 RUN bun install --frozen-lockfile

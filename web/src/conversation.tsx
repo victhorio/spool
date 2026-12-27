@@ -16,16 +16,20 @@ import {
   sessionHref,
   sessionKey,
   sessionPath,
+  title,
   type Citation,
   type Session,
   type Transcript,
 } from "./api"
 import { Disclosure, TranscriptMessages } from "./messages"
 import { EvidenceSearch } from "./evidence-search"
-import { plainClick } from "./shell"
+import { Topbar, plainClick, type useSidebar } from "./shell"
+import { HeaderInfo } from "./tooltips"
+import { Icon } from "./icons"
 import { TranscriptDownload } from "./transcript-download"
+import { useSectionReady } from "./sections"
 
-function project(session: Session): string {
+export function project(session: Session): string {
   const directory = object(session.info.location) && session.info.location.directory
   return typeof directory === "string"
     ? directory.split(/[\\/]/).filter(Boolean).at(-1) || "Other sessions"
@@ -39,15 +43,9 @@ function updated(session: Session): number {
     : Date.parse(session.received_at)
 }
 
-export function title(session: Session): string {
-  return typeof session.info.title === "string"
-    ? session.info.title.trim() || "Untitled session"
-    : "Untitled session"
-}
-
 /** The one-based message index in the URL fragment, such as `#12`. */
-function linkedIndex(): number | null {
-  const index = /^#([1-9][0-9]{0,5})$/.exec(window.location.hash)?.[1]
+function linkedIndex(hash: string): number | null {
+  const index = /^#([1-9][0-9]{0,5})$/.exec(hash)?.[1]
   return index ? Number(index) : null
 }
 
@@ -66,23 +64,28 @@ function errorText(error: unknown): string {
 
 export const Conversation = memo(function Conversation({
   reference,
+  sidebar,
   citationQuery,
+  hash,
   onOpen,
   onNavigate,
 }: {
   reference: string
+  sidebar: ReturnType<typeof useSidebar>
   citationQuery: string
+  hash: string
   onOpen: (reference: string, transcript: Transcript) => void
   onNavigate: (reference: string, citation?: Citation) => void
 }) {
   const [transcript, setTranscript] = useState<Transcript>()
   const [loading, setLoading] = useState(true)
+  useSectionReady(!loading && (!sidebar.mobile || !sidebar.open))
   const [error, setError] = useState("")
   const [candidates, setCandidates] = useState<string[]>()
   const [attempt, setAttempt] = useState(0)
   const [loadingMore, setLoadingMore] = useState<"earlier" | "later">()
   const [stale, setStale] = useState(false)
-  const [target, setTarget] = useState(linkedIndex)
+  const target = transcript?.anchor_index ?? linkedIndex(hash)
   const reached = useRef<HTMLElement | null>(null)
   const pageDirection = useRef<"earlier" | "later" | undefined>(undefined)
   const lifetime = useRef<AbortController | null>(null)
@@ -93,9 +96,9 @@ export const Conversation = memo(function Conversation({
   // resolution, paging, reloads and the draft all stay on the same source.
   const resolved = useRef(reference)
   const reload = useCallback(() => {
-    if (new URLSearchParams(window.location.search).has("revision")) onNavigate(resolved.current)
+    if (new URLSearchParams(citationQuery).has("revision")) onNavigate(resolved.current)
     else setAttempt((attempt) => attempt + 1)
-  }, [onNavigate])
+  }, [onNavigate, citationQuery])
   const cite = useCallback((citation: Citation) => onNavigate(resolved.current, citation), [onNavigate])
   useEffect(() => {
     const controller = new AbortController()
@@ -114,7 +117,6 @@ export const Conversation = memo(function Conversation({
       .then((transcript) => {
         if (controller.signal.aborted) return
         resolved.current = sessionKey(transcript)
-        setTarget(transcript.anchor_index ?? linkedIndex())
         setTranscript(transcript)
         onOpen(reference, transcript)
       })
@@ -133,14 +135,7 @@ export const Conversation = memo(function Conversation({
     return () => controller.abort()
   }, [reference, citationQuery, attempt, onOpen])
 
-  useEffect(() => {
-    const onHashChange = () => {
-      reached.current = null
-      setTarget(linkedIndex())
-    }
-    window.addEventListener("hashchange", onHashChange)
-    return () => window.removeEventListener("hashchange", onHashChange)
-  }, [])
+  useEffect(() => { reached.current = null }, [hash])
 
   // A session opens at its end; adding earlier messages keeps what is in view in place.
   useLayoutEffect(() => {
@@ -214,77 +209,72 @@ export const Conversation = memo(function Conversation({
     onNavigate(reference)
   }
 
-  return (
+  const related = !!(transcript?.parent_session || transcript?.fork_session || transcript?.children)
+  return <>
+    <Topbar sidebar={sidebar} section="sessions" title={transcript && title(transcript)}>
+      {transcript && <>
+        {transcript.status !== "offline" && (
+          <span className="session-status">{statusLabels[transcript.status]}</span>
+        )}
+        {transcript.anchor_index && (
+          <a className="icon-button" aria-label="Latest conversation" data-tip="Latest conversation"
+            href={sessionHref(sessionKey(transcript))} onClick={(event) => follow(event, sessionKey(transcript))}>
+            <Icon name="latest" />
+          </a>
+        )}
+        <HeaderInfo label="Session details" interactive={related}>
+          <strong>{title(transcript)}</strong>
+          <span>{project(transcript)} · {transcript.source_label}</span>
+          <time dateTime={new Date(updated(transcript)).toISOString()}>
+            Updated {new Intl.DateTimeFormat(undefined, {
+              dateStyle: "medium",
+              timeStyle: "short",
+            }).format(updated(transcript))}
+          </time>
+          {related && (
+            <nav className="conversation-lineage" aria-label="Related sessions">
+              {transcript.parent_session && (
+                <a
+                  href={sessionHref(transcript.parent_session)}
+                  onClick={(event) => follow(event, transcript.parent_session!)}
+                >
+                  <span aria-hidden="true">↖</span> Parent session
+                </a>
+              )}
+              {transcript.fork_session && (
+                <a href={sessionHref(transcript.fork_session)} onClick={(event) => follow(event, transcript.fork_session!)}>
+                  <span aria-hidden="true">↖</span> Forked from
+                </a>
+              )}
+              {transcript.children && (
+                <Disclosure label="Child sessions">
+                  <ul>
+                    {transcript.children.sessions.map(({ session, title }) => (
+                      <li key={session}>
+                        <a href={sessionHref(session)} onClick={(event) => follow(event, session)}>
+                          {title}
+                        </a>
+                      </li>
+                    ))}
+                  </ul>
+                  {transcript.children.more && (
+                    <p>Showing the {transcript.children.sessions.length} most recent child sessions.</p>
+                  )}
+                </Disclosure>
+              )}
+            </nav>
+          )}
+        </HeaderInfo>
+        <EvidenceSearch key={`search-${transcript.revision}`} transcript={transcript} onCitation={cite} />
+        <TranscriptDownload key={transcript.revision} transcript={transcript} />
+      </>}
+    </Topbar>
     <div className="conversation-scroll" ref={column}>
       <div className="conversation" aria-label="Conversation" aria-busy={loading}>
         {loading && (
           <p className="loading-note" role="status">
             Opening conversation…
           </p>
-        )}
-        {transcript && (
-          <>
-            <div className="conversation-heading">
-              <p className="conversation-project">{project(transcript)}</p>
-              <h1>{title(transcript)}</h1>
-              <div className="conversation-meta">
-                <span>{transcript.source_label}</span>
-                <span aria-hidden="true">·</span>
-                <time dateTime={new Date(updated(transcript)).toISOString()}>
-                  {new Intl.DateTimeFormat(undefined, {
-                    dateStyle: "medium",
-                    timeStyle: "short",
-                  }).format(updated(transcript))}
-                </time>
-                {transcript.status !== "offline" && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="session-status">{statusLabels[transcript.status]}</span>
-                  </>
-                )}
-                {transcript.anchor_index && (
-                  <a href={sessionHref(sessionKey(transcript))} onClick={(event) => follow(event, sessionKey(transcript))}>
-                    Latest conversation
-                  </a>
-                )}
-                <TranscriptDownload key={transcript.revision} transcript={transcript} />
-              </div>
-              <EvidenceSearch key={transcript.revision} transcript={transcript} onCitation={cite} />
-              {(transcript.parent_session || transcript.fork_session || transcript.children) && (
-                <nav className="conversation-lineage" aria-label="Related sessions">
-                  {transcript.parent_session && (
-                    <a
-                      href={sessionHref(transcript.parent_session)}
-                      onClick={(event) => follow(event, transcript.parent_session!)}
-                    >
-                      <span aria-hidden="true">↖</span> Parent session
-                    </a>
-                  )}
-                  {transcript.fork_session && (
-                    <a href={sessionHref(transcript.fork_session)} onClick={(event) => follow(event, transcript.fork_session!)}>
-                      <span aria-hidden="true">↖</span> Forked from
-                    </a>
-                  )}
-                  {transcript.children && (
-                    <Disclosure label="Child sessions">
-                      <ul>
-                        {transcript.children.sessions.map(({ session, title }) => (
-                          <li key={session}>
-                            <a href={sessionHref(session)} onClick={(event) => follow(event, session)}>
-                              {title}
-                            </a>
-                          </li>
-                        ))}
-                      </ul>
-                      {transcript.children.more && (
-                        <p>Showing the {transcript.children.sessions.length} most recent child sessions.</p>
-                      )}
-                    </Disclosure>
-                  )}
-                </nav>
-              )}
-            </div>
-          </>
         )}
         {error && (
           <div className="error-state" role="alert">
@@ -293,7 +283,7 @@ export const Conversation = memo(function Conversation({
               <ul className="candidates">
                 {candidates.map((candidate) => (
                   <li key={candidate}>
-                    <a href={sessionHref(candidate) + window.location.hash}>{candidate}</a>
+                    <a href={sessionHref(candidate) + hash}>{candidate}</a>
                   </li>
                 ))}
               </ul>
@@ -344,7 +334,7 @@ export const Conversation = memo(function Conversation({
         <Composer session={transcript && transcript.status !== "offline" ? sessionKey(transcript) : undefined} />
       </div>
     </div>
-  )
+  </>
 })
 
 /** Sends the owner's message to a session whose machine is online. */

@@ -1,18 +1,57 @@
 import { useEffect, useRef, useState, type FormEvent } from "react"
 import { ArchiveError, read, sessionHref, sessionKey, type Citation, type Transcript } from "./api"
-import { Disclosure } from "./messages"
+import { Icon } from "./icons"
 import { plainClick } from "./shell"
 
 type EvidencePage = {
-  matches: { entry: string; index: number; read_cursor: string; excerpt: string }[]
+  matches: { entry: string; index: number; kind: string; read_cursor: string; excerpt: string }[]
   next_cursor: string | null
   coverage?: { pending: boolean; incomplete: boolean }
 }
 
-type Props = { transcript: Transcript; onCitation: (citation: Citation) => void }
+type Props = { transcript: Transcript; onCitation: (citation: Extract<Citation, { passage: string }>) => void }
+
+// Tool excerpts include the archive's field names. Prefer the line with the most search terms.
+function matchingLine(excerpt: string, query: string) {
+  const terms = query.trim().split(/\s+/).map(term => term.toLowerCase())
+  const lines = excerpt.split("\n")
+  let best = ""
+  let score = 0
+  for (const line of lines) {
+    const lower = line.toLowerCase()
+    const hits = terms.filter(term => lower.includes(term)).length
+    if (hits > score) {
+      best = line.trim()
+      score = hits
+    }
+  }
+  return score === terms.length ? best : excerpt
+}
+
+function Match({ excerpt, query }: { excerpt: string; query: string }) {
+  const line = matchingLine(excerpt, query)
+  const terms = query.trim().split(/\s+/).map(term => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+  const pattern = new RegExp(`(${terms.join("|")})`, "iu")
+  const start = line.search(pattern)
+  const preview = start > 48 ? "…" + line.slice(start - 48).trimStart() : line
+  return preview.split(pattern).map((text, index) => index % 2 ? <mark key={index}>{text}</mark> : text)
+}
 
 export function EvidenceSearch(props: Props) {
-  return <Disclosure className="evidence-search" label="Search this transcript"><SearchForm {...props} /></Disclosure>
+  const panel = useRef<HTMLDivElement>(null)
+  return <>
+    <button className="icon-button" aria-label="Search this transcript" data-tip="Search this transcript"
+      popoverTarget="evidence-search"><Icon name="search" size={18} /></button>
+    <div ref={panel} popover="auto" id="evidence-search" className="evidence-search"
+      onToggle={event => {
+        if (event.newState === "open") panel.current?.querySelector("input")?.select()
+      }}>
+      <SearchForm transcript={props.transcript} onCitation={citation => {
+        panel.current?.hidePopover()
+        props.onCitation(citation)
+      }} />
+    </div>
+  </>
 }
 
 function SearchForm({ transcript, onCitation }: Props) {
@@ -74,11 +113,14 @@ function SearchForm({ transcript, onCitation }: Props) {
     {!!result?.matches.length && <ul>{result.matches.map(hit => {
       const citation = { passage: hit.read_cursor, revision: transcript.revision }
       const href = sessionHref(session, undefined, citation)
-      return <li key={hit.entry}><a href={href} onClick={event => {
+      return <li key={hit.read_cursor}><a href={href} onClick={event => {
         if (!plainClick(event)) return
         event.preventDefault()
         onCitation(citation)
-      }}>#{hit.index} · {hit.excerpt}</a></li>
+      }}>
+        <span>#{hit.index}{hit.kind === "tool" && " · Tool"}</span>
+        <span><Match excerpt={hit.excerpt} query={query} /></span>
+      </a></li>
     })}</ul>}
     {result?.next_cursor && <button className="subtle-button" disabled={busy} onClick={() => void search(query.trim(), result.next_cursor!)}>More matches</button>}
   </>

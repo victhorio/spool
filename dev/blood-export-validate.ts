@@ -806,7 +806,7 @@ try {
   const machineSource = await stack.source("blood-capture-daemon")
   const agyToken = path.join(root, "agy.token")
   await writeFile(agyToken, agy.token, { mode: 0o600 })
-  const captureHost = await stack.openCode("blood-capture", machineSource, uploadOrigin, { tokenFile: agyToken, sourceAlias: "blood-agy" })
+  const captureHost = await stack.openCode("capture", machineSource, uploadOrigin, { tokenFile: agyToken, sourceAlias: "blood-agy" })
   const agyRoot = path.join(captureHost.root, "home/.gemini/antigravity-cli")
   const agyFile = path.join(agyRoot, "brain", conversation, ".system_generated/logs/transcript_full.jsonl")
   await mkdir(path.dirname(agyFile), { recursive: true })

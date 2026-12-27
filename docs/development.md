@@ -1,8 +1,12 @@
 # Local development
 
-The local sandbox requires Docker with Compose, Bun, OpenCode, Blood 0.0.22,
-and Clang. The daemon links macOS system libcurl. The harness runs the installed
-OpenCode with isolated state and credentials.
+The local sandbox requires Docker with Compose, Bun 1.5.0, OpenCode, Blood
+0.0.22, and Clang. The daemon links macOS system libcurl. The harness runs the
+installed OpenCode with isolated state and credentials.
+
+Bun installs dependencies, checks types (`bun check`), lints (`bun lint`),
+runs unit tests (`bun test`), and builds the reader (`bun run web:build`).
+Use `bun fmt <path>` to format specific files.
 
 ## Sandbox
 
@@ -50,9 +54,9 @@ isolated OpenCode hosts exercise remote starts, immediate follow-ups and
 replay after a lost acknowledgement and restart. The script controls the
 model's choices.
 
-`bun run web:validate` enables compressed fixture writes, builds the reader
-and runs Playwright against Blood in installed Google Chrome with a disposable
-profile, a synthetic archive and a synthetic Access team (`dev/access.ts`).
+`bun run web:validate` enables compressed fixture writes, builds the reader,
+and runs Playwright under Bun. It tests Blood in installed Google Chrome with a
+disposable profile, a synthetic archive and a synthetic Access team (`dev/access.ts`).
 Screenshots and traces go to `.local/web-artifacts/`.
 
 `bun run timeline:validate` tests historical discovery, raw-only backfill,

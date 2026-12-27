@@ -1,61 +1,10 @@
-import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react"
+import { useContext, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from "react"
 import { read } from "./api"
-
-export function SpoolMark({ large = false }: { large?: boolean }) {
-  return (
-    <svg
-      className={large ? "spool-mark large" : "spool-mark"}
-      viewBox="0 0 32 32"
-      fill="none"
-      aria-hidden="true"
-    >
-      <path
-        d="M9 7h14M9 25h14M11 7v18M21 7v18M11 11h10M11 16h10M11 21h10"
-        stroke="currentColor"
-        strokeWidth="1.5"
-        strokeLinecap="round"
-      />
-      <path
-        d="M7 5v4M25 5v4M7 23v4M25 23v4"
-        stroke="currentColor"
-        strokeWidth="1.5"
-        strokeLinecap="round"
-      />
-    </svg>
-  )
-}
-
-function PanelIcon() {
-  return (
-    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-      <rect x="3" y="4" width="18" height="16" rx="2" stroke="currentColor" strokeWidth="1.5" />
-      <path d="M9 4v16" stroke="currentColor" strokeWidth="1.5" />
-    </svg>
-  )
-}
-
-export function ArchiveIcon({ section }: { section: "sessions" | "artifacts" }) {
-  return (
-    <svg
-      className="archive-icon"
-      width="16"
-      height="16"
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.25"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      {section === "sessions" ? (
-        <path d="M3.5 2.75h9a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H7l-3.5 2.5v-2.5a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1Z" />
-      ) : (
-        <path d="M4.5 2h4.75l3.25 3.25V13a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1ZM9 2v3.5h3.5M6 8h4M6 10.5h4" />
-      )}
-    </svg>
-  )
-}
+import { Icon, SpoolMark } from "./icons"
+import { sessionsURL, useNavigation, viewKeys, views, type LibraryView } from "./navigation"
+import { Tooltips } from "./tooltips"
+import { ListPicker, choiceLabel, type ListChoice } from "./ListPicker"
+import { ReaderSection, useSectionReady, type Section } from "./sections"
 
 const narrow = "(max-width: 720px)"
 
@@ -66,17 +15,52 @@ export function plainClick(event: MouseEvent): boolean {
 
 /**
  * The sidebar opens beside the page on wide screens and over it on narrow
- * ones, where choosing an item closes it. ⌘K opens it and focuses search.
+ * ones, where choosing an item closes it.
  */
-export function useSidebar(initiallyOpen = !window.matchMedia(narrow).matches) {
+export function useSidebar(openOnMobile = false, artifact?: string | null) {
   const [mobile, setMobile] = useState(() => window.matchMedia(narrow).matches)
-  const [open, setOpen] = useState(initiallyOpen)
+  const [open, setOpen] = useState(() => !window.matchMedia(narrow).matches || openOnMobile)
   const search = useRef<HTMLInputElement>(null)
+  const opener = useRef<HTMLButtonElement>(null)
+  const closer = useRef<HTMLButtonElement>(null)
+  const focus = useRef<"open" | "close" | "search">(undefined)
+  const previousArtifact = useRef(artifact)
+
+  function show() {
+    if (open) return
+    focus.current = "open"
+    setOpen(true)
+  }
+
+  function close() {
+    if (!open) return
+    focus.current = "close"
+    setOpen(false)
+  }
 
   function focusSearch() {
-    setOpen(true)
-    requestAnimationFrame(() => search.current?.focus())
+    if (open) search.current?.select()
+    else {
+      focus.current = "search"
+      setOpen(true)
+    }
   }
+
+  useLayoutEffect(() => {
+    if (mobile && previousArtifact.current !== artifact) {
+      if (open === !!artifact) focus.current = artifact ? "close" : "open"
+      setOpen(!artifact)
+    }
+    previousArtifact.current = artifact
+  }, [artifact, mobile, open])
+
+  useLayoutEffect(() => {
+    if (focus.current === "search" && open) search.current?.select()
+    else if (focus.current === "open" && open) closer.current?.focus()
+    else if (focus.current === "close" && !open) opener.current?.focus()
+    else return
+    focus.current = undefined
+  }, [open])
 
   useEffect(() => {
     const viewport = window.matchMedia(narrow)
@@ -84,31 +68,22 @@ export function useSidebar(initiallyOpen = !window.matchMedia(narrow).matches) {
       setMobile(viewport.matches)
       setOpen(!viewport.matches)
     }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
-        event.preventDefault()
-        focusSearch()
-      }
-      if (event.key === "Escape" && viewport.matches) setOpen(false)
-    }
     viewport.addEventListener("change", onResize)
-    window.addEventListener("keydown", onKeyDown)
-    return () => {
-      viewport.removeEventListener("change", onResize)
-      window.removeEventListener("keydown", onKeyDown)
-    }
+    return () => viewport.removeEventListener("change", onResize)
   }, [])
 
   return {
     mobile,
     open,
-    setOpen,
+    show,
+    close,
+    toggle: open ? close : show,
     search,
+    opener,
+    closer,
     focusSearch,
     /** Closes the sidebar if it covers the page. */
-    chose: () => {
-      if (window.matchMedia(narrow).matches) setOpen(false)
-    },
+    chose: () => { if (mobile) close() },
   }
 }
 
@@ -125,6 +100,7 @@ export function usePagedList<Page extends { next_cursor: string | null }, Item>(
   key,
   next,
   load = read<Page>,
+  revision,
 }: {
   path: string
   delay: number
@@ -132,36 +108,42 @@ export function usePagedList<Page extends { next_cursor: string | null }, Item>(
   key: (item: Item) => string
   next: (cursor: string) => string
   load?: (path: string, signal: AbortSignal) => Promise<Page>
+  revision?: number
 }) {
   const [loaded, setLoaded] = useState<Item[]>([])
   const [first, setFirst] = useState<Page>()
   const [cursor, setCursor] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [loadingMore, setLoadingMore] = useState(false)
-  const [error, setError] = useState("")
+  const [failure, setFailure] = useState<{ path: string; text: string }>()
   const [attempt, setAttempt] = useState(0)
   const lifetime = useRef<AbortController | null>(null)
-  const refreshPath = useRef<string | undefined>(undefined)
+  const [requestedPath, setRequestedPath] = useState(path)
+  const [loadedPath, setLoadedPath] = useState<string>()
+  const error = failure?.path === path ? failure.text : ""
 
   useEffect(() => {
     const controller = new AbortController()
     lifetime.current = controller
+    setRequestedPath(path)
     setLoading(true)
     setLoadingMore(false)
-    setError("")
-    if (refreshPath.current !== path) setLoaded([])
-    refreshPath.current = undefined
+    setFailure(undefined)
     setCursor(null)
     const timer = setTimeout(() => {
       void load(path, controller.signal)
         .then((page) => {
           if (controller.signal.aborted) return
           setLoaded(items(page))
+          setLoadedPath(path)
           setFirst(page)
           setCursor(page.next_cursor)
         })
         .catch(() => {
-          if (!controller.signal.aborted) setError(listError)
+          if (!controller.signal.aborted) {
+            setLoaded([])
+            setFailure({ path, text: listError })
+          }
         })
         .finally(() => {
           if (!controller.signal.aborted) setLoading(false)
@@ -171,12 +153,12 @@ export function usePagedList<Page extends { next_cursor: string | null }, Item>(
       clearTimeout(timer)
       controller.abort()
     }
-  }, [path, attempt, load])
+  }, [path, attempt, load, revision])
 
   async function more() {
-    if (!cursor || loadingMore) return
+    if (loadedPath !== path || !cursor || loading || loadingMore) return
     setLoadingMore(true)
-    setError("")
+    setFailure(undefined)
     const signal = lifetime.current!.signal
     try {
       const page = await load(next(cursor), signal)
@@ -188,7 +170,7 @@ export function usePagedList<Page extends { next_cursor: string | null }, Item>(
       })
       setCursor(page.next_cursor)
     } catch {
-      if (!signal.aborted) setError(listError)
+      if (!signal.aborted) setFailure({ path, text: listError })
     } finally {
       if (!signal.aborted) setLoadingMore(false)
     }
@@ -196,184 +178,203 @@ export function usePagedList<Page extends { next_cursor: string | null }, Item>(
 
   return {
     items: loaded,
+    pending: loadedPath !== path && !error,
     /** The first page, for what it says about the whole list. */
     first,
-    more: cursor ? more : undefined,
-    loading,
+    more: loadedPath === path && cursor ? more : undefined,
+    loading: requestedPath !== path || loading,
     loadingMore,
     error,
-    /** Refresh the same view without removing rows while the request is in flight. */
-    reload: () => {
-      refreshPath.current = path
-      setAttempt((value) => value + 1)
-    },
     /** Retries whatever failed: the next page, or the first. */
-    retry: () => (cursor ? void more() : setAttempt((value) => value + 1)),
+    retry: () => (loadedPath === path && cursor ? void more() : setAttempt((value) => value + 1)),
+    loadedPath,
   }
 }
 
-/** Switches between the session archive and artifacts, which are separate sections. */
-function ModeSwitch({ current }: { current: "sessions" | "artifacts" }) {
+type Sidebar = ReturnType<typeof useSidebar>
+
+export function Topbar({ section, sidebar, title, children }: {
+  section: Section; sidebar: Sidebar; title?: string; children?: ReactNode
+}) {
+  const name = section === "sessions" ? "Sessions" : "Artifacts"
   return (
-    <nav className="mode-switch" aria-label="Archive section">
-      <a href="/" aria-current={current === "sessions" ? "page" : undefined}>
-        <ArchiveIcon section="sessions" />
-        Sessions
-      </a>
-      <a href="/artifacts" aria-current={current === "artifacts" ? "page" : undefined}>
-        <ArchiveIcon section="artifacts" />
-        Artifacts
-      </a>
-    </nav>
+    <header className="topbar">
+      {!sidebar.open && (
+        <button ref={sidebar.opener} className="icon-button" aria-label={`Show ${section}`} data-tip="Show sidebar" aria-keyshortcuts="B"
+          aria-controls={`${section}-sidebar`} aria-expanded={false} onClick={sidebar.show}>
+          <Icon name="panel" size={19} />
+        </button>
+      )}
+      <div className="topbar-path">
+        <span className="crumb"><Icon name={section} /> {name}</span>
+        {title && <><span className="slash">/</span>
+          <h1 className="topbar-title" data-tip={title}>{title}</h1></>}
+      </div>
+      {children}
+    </header>
   )
 }
 
-/** A section of the reader: a searchable sidebar list beside the selected item. */
-export function Layout({
-  section,
-  sidebar,
-  label,
-  listLabel,
-  onHome,
-  search,
-  controls,
-  list,
-  empty,
-  footer,
-  title,
-  topbar,
-  children,
-}: {
-  section: "sessions" | "artifacts"
-  sidebar: ReturnType<typeof useSidebar>
-  /** The sidebar's accessible name. */
-  label: string
-  listLabel: string
-  /** Handles a plain click on the brand, which otherwise loads the home page. */
-  onHome?: () => void
+export function Layout({ section, sidebar, library, search, sort, filter, list, empty, children }: {
+  section: Section
+  sidebar: Sidebar
+  library?: { view: LibraryView; change: (view: LibraryView) => void }
   search: { label: string; value: string; onChange: (value: string) => void }
-  controls?: ReactNode
+  sort?: ListChoice
+  filter?: ListChoice
   list: ReturnType<typeof usePagedList> & { children: ReactNode }
-  /** Shown when the list has loaded with nothing in it. */
   empty: ReactNode
-  footer: ReactNode
-  title?: string
-  topbar?: ReactNode
-  children: ReactNode
+  children?: ReactNode
 }) {
-  const id = `${section}-sidebar`
-  const sectionName = section === "sessions" ? "Sessions" : "Artifacts"
+  const rows = useRef<HTMLElement>(null)
+  const root = useRef<HTMLDivElement>(null)
+  const { target, route, navigate } = useContext(ReaderSection)
+  const visible = useSectionReady(!list.loading && ((sidebar.mobile && sidebar.open) ||
+    (!children && (!list.items.length || (!!library && library.view !== "favorites")))))
+  const active = target === section
+  useLayoutEffect(() => {
+    if (rows.current) rows.current.scrollTop = 0
+  }, [list.loadedPath])
+  useLayoutEffect(() => {
+    root.current?.querySelectorAll<HTMLDialogElement>("dialog[open]").forEach(dialog => dialog.close())
+    root.current?.querySelectorAll<HTMLElement>("[popover]:popover-open").forEach(popover => popover.hidePopover())
+  }, [route.url.href, active])
+  function switchSection(event: MouseEvent<HTMLAnchorElement>) {
+    if (!plainClick(event)) return
+    event.preventDefault()
+    if (event.currentTarget.hasAttribute("aria-current")) {
+      library?.change("favorites")
+    } else navigate(event.currentTarget.href)
+  }
+  const [picker, setPicker] = useState<"filter" | "sort">()
+  const trigger = useRef<HTMLButtonElement>(null)
+  function closePicker(restoreFocus = false) {
+    setPicker(undefined)
+    if (restoreFocus) trigger.current?.focus()
+  }
+  const choice = picker === "filter" ? filter : picker === "sort" ? sort : undefined
+  function openPicker(name: "filter" | "sort") {
+    sidebar.show()
+    setPicker(current => current === name ? undefined : name)
+  }
+  function control(name: "filter" | "sort", option: ListChoice) {
+    const active = option.value !== option.options[0]?.[0]
+    const key = name === "filter" ? "F" : "O"
+    return (
+      <button ref={picker === name ? trigger : undefined} className="icon-button list-option" aria-label={option.label}
+        aria-keyshortcuts={key}
+        data-tip={picker ? undefined : `${option.label}: ${choiceLabel(option) ?? option.value}`}
+        aria-haspopup="listbox" aria-expanded={picker === name} data-active={active || undefined}
+        onMouseDown={event => { if (picker) event.preventDefault() }}
+        onClick={() => openPicker(name)}>
+        <Icon name={name === "sort" && active ? "folder" : name} size={18} />
+      </button>
+    )
+  }
+  function choose(index: number) {
+    if (list.pending) return
+    const row = rows.current?.querySelectorAll<HTMLAnchorElement>("a.session-row")[index]
+    row?.scrollIntoView({ block: "nearest" })
+    row?.click()
+  }
+  const palette = useNavigation({
+    library, search: sidebar.focusSearch, choose,
+    filter: filter && (() => openPicker("filter")),
+    sort: sort && (() => openPicker("sort")),
+    show: sidebar.show,
+    toggle: sidebar.toggle,
+    escape: () => {
+      sidebar.search.current?.blur()
+      sidebar.chose()
+    },
+  })
+  const heading = library ? views[library.view] : "Sessions"
+  const scope = filter?.value && choiceLabel(filter)
+  const listStatus = <>
+    {list.loading && !list.items.length && <p className="sidebar-note" role="status">Loading {section}…</p>}
+    {list.error && (
+      <div className="sidebar-note" role="alert">
+        <p>{list.error}</p>
+        <button className="text-button" onClick={list.retry}>Try again</button>
+      </div>
+    )}
+  </>
   return (
-    <div className="app">
-      {sidebar.open && (
-        <button
-          className="sidebar-backdrop"
-          aria-label={`Close ${section}`}
-          tabIndex={-1}
-          onClick={() => sidebar.setOpen(false)}
-        />
+    <div ref={root} className="app" data-staging={!visible || undefined} inert={!active || !visible}>
+      {sidebar.mobile && sidebar.open && (
+        <button className="sidebar-backdrop" aria-label={`Close ${section}`} tabIndex={-1}
+          onClick={sidebar.close} />
       )}
-      <aside id={id} className="sidebar" aria-label={label} hidden={!sidebar.open}>
+      <aside id={`${section}-sidebar`} className="sidebar" aria-label={library ? "Artifacts" : "Session archive"}
+        hidden={!sidebar.open}>
         <div className="brand-row">
-          <a
-            className="brand"
-            href="/"
-            aria-label="Spool home"
-            onClick={(event) => {
-              if (!onHome || !plainClick(event)) return
-              event.preventDefault()
-              onHome()
-            }}
-          >
-            <SpoolMark />
-            <span>Spool</span>
-          </a>
-          <button
-            className="icon-button"
-            aria-label={`Hide ${section}`}
-            onClick={() => sidebar.setOpen(false)}
-          >
-            <PanelIcon />
+          <a className="brand" href="/" aria-label="Spool home" onClick={event => {
+            if (!plainClick(event)) return
+            event.preventDefault()
+            navigate("/")
+          }}><SpoolMark />Spool</a>
+          <button ref={sidebar.closer} className="icon-button" aria-label={`Hide ${section}`} data-tip="Hide sidebar" aria-keyshortcuts="B"
+            onClick={sidebar.close}>
+            <Icon name="panel" size={19} />
           </button>
         </div>
-        <ModeSwitch current={section} />
+        <nav className="modes" aria-label="Archive section">
+          <a href="/" onClick={switchSection} aria-current={target === "artifacts" ? "page" : undefined}>
+            <Icon name="artifacts" />Artifacts
+          </a>
+          <a href={sessionsURL} onClick={switchSection} aria-current={target === "sessions" ? "page" : undefined}>
+            <Icon name="sessions" />Sessions
+          </a>
+        </nav>
         <div className="sidebar-controls">
           <div className="search-field">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <circle cx="10.5" cy="10.5" r="6.5" stroke="currentColor" strokeWidth="1.6" />
-              <path d="m16 16 4 4" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
-            </svg>
-            <input
-              ref={sidebar.search}
-              aria-label={search.label}
-              placeholder={`${search.label}…`}
-              value={search.value}
-              onChange={(event) => search.onChange(event.target.value)}
-            />
-            <kbd>⌘K</kbd>
+            <Icon name="search" />
+            <input ref={sidebar.search} aria-label={search.label} aria-keyshortcuts="/" placeholder={scope ? `Search ${scope}` : "Search"}
+              value={search.value} onChange={event => search.onChange(event.target.value)} />
+            {search.value
+              ? <button aria-label="Clear search text" onClick={() => { search.onChange(""); sidebar.focusSearch() }}><Icon name="close" /></button>
+              : <kbd>/</kbd>}
           </div>
-          {controls}
+          {sort && control("sort", sort)}
+          {filter && control("filter", filter)}
+          {choice && <ListPicker key={picker} choice={choice} close={closePicker} />}
         </div>
-        <nav className="session-list" aria-label={listLabel}>
-          {(section === "sessions" || search.value.trim()) && (
-            <h2 className="list-caption">{search.value.trim() ? "Search results" : "Recent"}</h2>
-          )}
-          {list.loading && list.items.length === 0 && (
-            <p className="sidebar-note" role="status">
-              Loading {section}…
-            </p>
-          )}
-          {list.error && (
-            <div className="sidebar-note" role="alert">
-              <p>{list.error}</p>
-              <button className="text-button" onClick={list.retry}>
-                Try again
-              </button>
-            </div>
-          )}
-          {!list.loading && !list.error && list.items.length === 0 && (
-            <div className="sidebar-note">{empty}</div>
-          )}
+        {library && (
+          <div className="artifact-filters" role="group" aria-label="Artifact views">
+            {(Object.keys(views) as LibraryView[]).map((value) => (
+              <button key={value} data-tip={views[value]} aria-keyshortcuts={viewKeys[value]}
+                aria-pressed={value === library.view} onClick={() => library.change(value)}>{views[value]}</button>
+            ))}
+          </div>
+        )}
+        <nav ref={rows} className="session-list" tabIndex={-1} data-digits={palette.digits || undefined}
+          aria-busy={list.pending} inert={list.pending && list.items.length > 0}
+          aria-label={library ? "Artifact list" : "Sessions"}>
+          {listStatus}
+          {!list.loading && !list.error && !list.items.length && <div className="sidebar-note">{empty}</div>}
           {list.children}
-          {list.more && !list.error && (
-            <button
-              className="more-sessions text-button"
-              disabled={list.loadingMore}
-              onClick={list.more}
-            >
+          {list.more && !list.error && !list.pending && (
+            <button className="more-sessions text-button" disabled={list.loadingMore} onClick={list.more}>
               {list.loadingMore ? "Loading…" : `Load more ${section}`}
             </button>
           )}
         </nav>
-        <div className="sidebar-footer">{footer}</div>
       </aside>
       <main className="main" inert={sidebar.mobile && sidebar.open}>
-        <header className="topbar">
-          {!sidebar.open && (
-            <button
-              className="icon-button"
-              aria-label={`Show ${section}`}
-              aria-controls={id}
-              aria-expanded={sidebar.open}
-              onClick={sidebar.focusSearch}
-            >
-              <PanelIcon />
-            </button>
-          )}
-          <div className="topbar-path">
-            <ArchiveIcon section={section} />
-            {title && (
-              <>
-                <span>{sectionName}</span>
-                <span aria-hidden="true">/</span>
-              </>
-            )}
-            <span className="topbar-title">{title ?? sectionName}</span>
-          </div>
-          {topbar}
-        </header>
-        {children}
+        {children || <>
+          <Topbar sidebar={sidebar} section={section} title={library && heading} />
+          {!sidebar.open && listStatus}
+          {!list.loading && !list.error && <div className="empty-pane">
+            {list.items.length > 0
+              ? <button className="text-button" onClick={sidebar.focusSearch}>Choose {library ? "an artifact" : "a session"}</button>
+              : library && library.view !== "recent" && !search.value
+                ? <button className="text-button" onClick={() => library.change("recent")}>Browse recent artifacts</button>
+                : !sidebar.open && empty}
+          </div>}
+        </>}
       </main>
+      {palette.dialog}
+      {active && <Tooltips />}
     </div>
   )
 }

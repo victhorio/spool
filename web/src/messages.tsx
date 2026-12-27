@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react"
@@ -12,6 +13,8 @@ import { Marked } from "marked"
 import { conversation, fileMarker, type Conversation, type Marker, type Outline } from "../../transcript/outline"
 import { ArchiveError, messageDetailPath, object, read, sessionHref, type ConversationMessage, type Document, type Transcript } from "./api"
 import { plainClick } from "./shell"
+import { Icon } from "./icons"
+import { ActivitySummary } from "./activity"
 
 const escape = (text: string) =>
   text
@@ -85,9 +88,6 @@ export function Disclosure({
       onToggle={keepMounted ? undefined : (event) => setOpen(event.currentTarget.open)}
     >
       <summary>
-        <span className="chevron" aria-hidden="true">
-          ›
-        </span>
         <span className="disclosure-label">{label}</span>
         {meta && <span className="disclosure-meta">{meta}</span>}
       </summary>
@@ -102,6 +102,50 @@ function Code({ value }: { value: unknown }) {
       <code>{typeof value === "string" ? value : JSON.stringify(value, null, 2)}</code>
     </pre>
   )
+}
+
+const imageType = /^image\/(png|jpeg|webp|gif|avif)$/
+
+function embeddedImage(file: unknown) {
+  if (!object(file) || typeof file.mime !== "string" || !imageType.test(file.mime)) return
+  const prefix = `data:${file.mime};base64,`
+  if (typeof file.uri === "string" && file.uri.startsWith(prefix)) return file.uri
+  if (typeof file.data !== "string" || !file.data) return
+  if (file.data.startsWith(prefix)) return file.data
+  if (/^[a-zA-Z0-9+/]+={0,2}$/.test(file.data)) return prefix + file.data
+}
+
+function AttachmentDialog({ name, src, onError, children }: {
+  name: string; src?: string; onError?: () => void; children?: ReactNode
+}) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const [open, setOpen] = useState(false)
+  return <>
+    <button className={src ? "image-preview" : "file-preview"} data-tip={name}
+      aria-label={`${src ? "Enlarge" : "Inspect"} ${name}`} aria-haspopup="dialog"
+      onClick={() => { setOpen(true); dialog.current?.showModal() }}>
+      {src ? <img src={src} alt={name} onError={onError} /> :
+        <><Icon name="text" /><span>{name}</span></>}
+    </button>
+    <dialog ref={dialog} className="image-viewer" aria-label={name}
+      onClose={() => setOpen(false)}
+      onClick={event => { if (event.target === event.currentTarget) dialog.current?.close() }}>
+      <div>
+        <span>{name}</span>
+        <button className="icon-button" aria-label="Close attachment" onClick={() => dialog.current?.close()}>
+          <Icon name="close" />
+        </button>
+      </div>
+      {open && (src ? <img src={src} alt={name} /> : children)}
+    </dialog>
+  </>
+}
+
+function FileContent({ file }: { file: unknown }) {
+  const [failed, setFailed] = useState(false)
+  const src = useMemo(() => embeddedImage(file), [file])
+  return <AttachmentDialog name={fileMarker(file).name || "Attachment"} src={failed ? undefined : src}
+    onError={() => setFailed(true)}><Code value={file} /></AttachmentDialog>
 }
 
 function ExecutionOutcome({ exit, truncated }: { exit: unknown; truncated?: unknown }) {
@@ -137,7 +181,7 @@ function ToolDetails({ tool }: { tool: unknown }) {
             object(content) && content.type === "text" && typeof content.text === "string" ? (
               <Code key={index} value={content.text} />
             ) : object(content) && content.type === "file" ? (
-              <PartDetail key={index} part={fileMarker(content)}><Code value={content} /></PartDetail>
+              <FileContent key={index} file={content} />
             ) : (
               <Code key={index} value={content} />
             ),
@@ -227,20 +271,36 @@ const Details = createContext<{
   followCitation: (entry: string) => void
 } | null>(null)
 
-function OriginalMessageLink({ index, gutter = false, label = "Open original message" }: { index: number; gutter?: boolean; label?: string }) {
+function OriginalMessageLink({ index, label = "Open original message", icon = false }: {
+  index: number; label?: string; icon?: boolean
+}) {
   const { path } = useContext(Details)!
-  return (
-    <a
-      className={gutter ? "message-original" : undefined}
-      href={path(index)}
-      target="_blank"
-      rel="noopener"
-      aria-label={gutter ? `Open original message ${index}` : undefined}
-      title={gutter ? "Open original message" : undefined}
-    >
-      {gutter ? "{}" : label}
-    </a>
-  )
+  if (icon) return <a className="icon-button message-original" href={path(index)} target="_blank" rel="noopener"
+    aria-label={`${label} ${index}`} data-tip={label}>{"{}"}</a>
+  return <a href={path(index)} target="_blank" rel="noopener">{label}</a>
+}
+
+function CopyMessage({ message }: { message: MessageView }) {
+  const [feedback, setFeedback] = useState("")
+  useEffect(() => {
+    if (!feedback) return
+    const timer = window.setTimeout(() => setFeedback(""), 1800)
+    return () => clearTimeout(timer)
+  }, [feedback])
+  async function copy() {
+    const text = message.parts.flatMap(part => part.kind === "text" && part.text.trim() ? [part.text] : [])
+    try {
+      await navigator.clipboard.writeText(text.join("\n\n"))
+      setFeedback("Copied")
+    } catch {
+      setFeedback("Couldn’t copy")
+    }
+  }
+  return <button className="message-copy icon-button" aria-label={`Copy text of message ${message.index}`}
+    data-tip="Copy message text" onClick={copy}>
+    <Icon name={feedback === "Copied" ? "check" : "copy"} size={15} />
+    {feedback && <span role="status">{feedback}</span>}
+  </button>
 }
 
 /** The archive validates counts, but only the original establishes which part a label describes. */
@@ -316,7 +376,8 @@ function Evidence({
 type Detail = Exclude<Marker, { kind: "text" }>
 type Part = { position: number } & (
   Detail | { kind: "text"; text: string } | { kind: "details" } |
-  { kind: "activity"; label: string; preview?: string } | { kind: "more_activity" } | { kind: "event"; label: string; child?: string }
+  { kind: "activity"; label: string; preview?: string } | { kind: "more_activity" } |
+  { kind: "event"; label: string; child?: string }
 )
 
 type MessageView = {
@@ -363,7 +424,7 @@ function timelineView(message: Extract<ConversationMessage, { timeline: unknown 
       case "error": return { kind: "error", position }
       case "activity": return { kind: "activity", position, label: item.label, preview: item.preview }
       case "more_activity": return { kind: "more_activity", position }
-      case "compaction": return { kind: "event", position, label: item.text }
+      case "compaction": return { kind: "event", position, label: item.status === "completed" ? "Compacted" : item.text }
       case "delegation_call":
       case "delegation_report": return { kind: "event", position, label: item.text, child: item.child }
     }
@@ -393,7 +454,7 @@ function MessageFrame({
       data-message-id={id}
       data-part-message={part === undefined ? undefined : index}
       data-part-index={part}
-      aria-label={message.role === "user" ? "Prompt" : undefined}
+      aria-label={message.role === "user" ? "User" : undefined}
     >
       <a className="message-link" href={citation(id)} aria-label={`Link to message ${index}`} onClick={event => {
         if (!plainClick(event)) return
@@ -402,7 +463,10 @@ function MessageFrame({
       }}>
         #{index}
       </a>
-      <OriginalMessageLink index={index} gutter />
+      <div className="message-actions">
+        {message.parts.some(part => part.kind === "text" && part.text.trim()) && <CopyMessage message={message} />}
+        <OriginalMessageLink index={index} icon />
+      </div>
       {children}
     </article>
   )
@@ -415,20 +479,50 @@ function ToolLabel({ name, preview }: { name: string; preview?: string }) {
   </>
 }
 
-function partLabel(part: Detail): ReactNode {
+type FilePart = Extract<Part, { kind: "file" }>
+
+// Attachment bytes live in the pinned original. Only fetch originals near the viewport.
+function Attachment({ message, part }: { message: MessageView; part: FilePart }) {
+  const frame = useRef<HTMLDivElement>(null)
+  const [load, setLoad] = useState(!!message.original)
+  const image = imageType.test(part.mime ?? "")
+  useEffect(() => {
+    if (load || !image) return
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) setLoad(true)
+    }, { rootMargin: "240px" })
+    observer.observe(frame.current!)
+    return () => observer.disconnect()
+  }, [load, image])
+  const content = <Evidence message={message} render={({ raw }) => {
+    const items = message.role === "user" ? raw.files : raw.content
+    const file = Array.isArray(items) && items[part.position]
+    if (!file) return <OriginalMessageLink index={message.index} />
+    return image ? <FileContent file={file} /> : <Code value={file} />
+  }} />
+  if (!image) return <div className="attachment-slot">
+    <AttachmentDialog name={part.name || "File attachment"}>{content}</AttachmentDialog>
+  </div>
+  return <div ref={frame} className="attachment-slot image-slot">
+    {load ? content : <Icon name="image" />}
+  </div>
+}
+
+type DetailPart = Exclude<Detail, { kind: "file" }>
+
+function partLabel(part: DetailPart): ReactNode {
   switch (part.kind) {
     case "tool": return <ToolLabel name={part.name} preview={part.preview} />
-    case "file": return part.name || "File attachment"
     case "reasoning": return "Thinking"
     case "error": return "Assistant error"
     case "other": return "Message content"
   }
 }
 
-function PartDetail({ part, children }: { part: Detail; children: ReactNode }) {
+function PartDetail({ part, children }: { part: DetailPart; children: ReactNode }) {
   const failed = part.kind === "error" || (part.kind === "tool" && part.failed)
   const classes = [part.kind === "tool" && "tool", failed && "failed"].filter(Boolean).join(" ")
-  const meta = part.kind === "file" ? part.mime : part.kind === "tool" && failed ? "Failed" : undefined
+  const meta = part.kind === "tool" && failed ? "Failed" : undefined
   return (
     <Disclosure label={partLabel(part)} meta={meta} className={classes}>
       {children}
@@ -438,22 +532,26 @@ function PartDetail({ part, children }: { part: Detail; children: ReactNode }) {
 
 function MessagePart({ message, part }: { message: MessageView; part: Part }) {
   const { source } = useContext(Details)!
+  if (part.kind === "file") return <Attachment message={message} part={part} />
   if (part.kind === "text") return message.role === "user"
     ? <div className="user-text">{part.text}</div>
     : <Markdown text={part.text} />
   if (part.kind === "more_activity") return <OriginalMessageLink index={message.index} label="More activity in original message" />
-  if (part.kind === "activity" || part.kind === "event") return (
-    <Disclosure label={part.kind === "activity" && part.preview
-      ? <ToolLabel name={part.label} preview={part.preview} /> : part.label}>
-      {part.kind === "event" && part.child && (
-        <p><a href={sessionHref(`${source}/${part.child}`)}>Referenced session</a></p>
-      )}
-      <Evidence message={message} render={({ raw }) => {
-        const selected = Array.isArray(raw.content) && raw.content[part.position]
-        return selected ? <Code value={selected} /> : contextDetails(message.role, raw, message.outline)
-      }} />
-    </Disclosure>
-  )
+  if (part.kind === "activity" || part.kind === "event") {
+    const delegation = part.kind === "event" && message.role !== "compaction"
+    const label = part.kind === "activity" && part.preview ? <ToolLabel name={part.label} preview={part.preview} /> : part.label
+    return (
+      <Disclosure label={label} className={delegation ? "delegation" : message.role === "compaction" ? "compaction" : ""}>
+        {part.kind === "event" && part.child && (
+          <p><a href={sessionHref(`${source}/${part.child}`)}>Referenced session</a></p>
+        )}
+        <Evidence message={message} render={({ raw }) => {
+          const selected = Array.isArray(raw.content) && raw.content[part.position]
+          return selected ? <Code value={selected} /> : contextDetails(message.role, raw, message.outline)
+        }} />
+      </Disclosure>
+    )
+  }
   if (part.kind === "details") return (
     <Disclosure label="Message details">
       <Evidence message={message} render={(evidence) => {
@@ -461,7 +559,6 @@ function MessagePart({ message, part }: { message: MessageView; part: Part }) {
         const details = original.parts.filter(item => item.kind !== "text" && item.kind !== "details")
         if (!details.length) return <Code value={evidence.raw} />
         return <>
-          {original.outline?.agent && <span className="agent-label">{original.outline.agent}</span>}
           {details.map(item => <MessagePart key={item.position} message={original} part={item} />)}
         </>
       }} />
@@ -470,7 +567,7 @@ function MessagePart({ message, part }: { message: MessageView; part: Part }) {
   return (
     <PartDetail part={part}>
       <Evidence message={message} render={({ raw }) => {
-        const items = message.role === "user" ? raw.files : raw.content
+        const items = raw.content
         const value = part.kind === "error" ? raw.error : Array.isArray(items) ? items[part.position] : undefined
         if (value === undefined) return <Code value={raw} />
         if (part.kind === "tool") return <ToolDetails tool={value} />
@@ -488,18 +585,23 @@ function CitedPassage({ text }: { text: string }) {
 
 const Message = memo(function Message({ message, linked, excerpt }: { message: MessageView; linked: boolean; excerpt?: string }) {
   const { role, outline } = message
-  if (role === "user")
+  if (role === "user") {
+    const files = message.parts.filter(part => part.kind === "file")
+    const body = message.parts.filter(part => part.kind !== "file")
     return (
       <MessageFrame message={message} linked={linked} className="message user-message">
         {excerpt !== undefined && <CitedPassage text={excerpt} />}
-        <div className="user-prompt">
-          <div className="message-label" aria-hidden="true">Prompt</div>
-          {message.parts.map(part =>
+        {files.length > 0 && <div className="prompt-attachments">
+          {files.map(part => <Attachment key={part.position} message={message} part={part} />)}
+        </div>}
+        {body.length > 0 && <div className="user-prompt">
+          {body.map(part =>
             <MessagePart key={`${part.kind}:${part.position}`} message={message} part={part} />,
           )}
-        </div>
+        </div>}
       </MessageFrame>
     )
+  }
 
   const context = ["compaction", "synthetic", "system", "shell"].includes(role)
   const meta = role === "compaction" ? outline?.reason : role === "shell" ? outline?.status : undefined
@@ -526,26 +628,18 @@ function AssistantTurn({ entries, target, passage }: { entries: MessageView[]; t
   const blocks: ReactNode[] = []
   let activity: ReactNode[] = []
   let lastActivity = ""
-  let tools = 0
-  let thoughts = 0
-  let details = 0
-  let failures = 0
+  let calls: string[] = []
 
   function flush() {
     if (activity.length === 0) return
     if (activity.length === 1) {
       blocks.push(activity[0])
     } else {
-      const counts: string[] = []
-      if (tools) counts.push(`${tools} tool ${tools === 1 ? "call" : "calls"}`)
-      if (thoughts) counts.push(`${thoughts} ${thoughts === 1 ? "thought" : "thoughts"}`)
-      if (details) counts.push(`${details} ${details === 1 ? "detail" : "details"}`)
       blocks.push(
         <Disclosure
           key={`activity:${lastActivity}`}
-          label={counts.join(" · ")}
-          className={failures ? "activity failed" : "activity"}
-          meta={failures ? `${failures} failed` : undefined}
+          label={<ActivitySummary calls={calls} size={activity.length} />}
+          className="activity"
           keepMounted
         >
           {activity}
@@ -553,7 +647,7 @@ function AssistantTurn({ entries, target, passage }: { entries: MessageView[]; t
       )
     }
     activity = []
-    tools = thoughts = details = failures = 0
+    calls = []
   }
 
   for (const message of entries) {
@@ -582,32 +676,22 @@ function AssistantTurn({ entries, target, passage }: { entries: MessageView[]; t
         <div key={`part:${key}`} className={citedPart === part ? "linked" : undefined}
           data-part-message={message.index} data-part-index={part.position}>{child}</div>
       )
-      if (part.kind === "text" || part.kind === "event" || part.kind === "error" || part.kind === "file" || part.kind === "more_activity") {
+      if (part.kind === "text" || part.kind === "event" || part.kind === "error" || part.kind === "file" ||
+          part.kind === "more_activity" || (part.kind === "tool" && part.failed)) {
         flush()
         blocks.push(row)
         continue
       }
       activity.push(row)
       lastActivity = key
-      if (part.kind === "tool") {
-        tools++
-        if (part.failed) failures++
-      } else if (part.kind === "reasoning") thoughts++
-      else details++
+      if (part.kind === "tool") calls.push(part.name)
     }
   }
   flush()
 
   const agent = entries[0]?.agent ?? entries[0]?.outline?.agent
   return (
-    <div className="message assistant-turn">
-      <div className="message-label">
-        <span className="assistant-mark" aria-hidden="true">
-          ✳
-        </span>
-        Assistant
-        {typeof agent === "string" && <span className="agent-label">{agent}</span>}
-      </div>
+    <div className="message assistant-turn" role="group" aria-label={agent ? `Assistant · ${agent}` : "Assistant"}>
       {blocks}
     </div>
   )
@@ -650,12 +734,10 @@ export const TranscriptMessages = memo(function TranscriptMessages({
       },
     }
   }, [source_id, session_id, revision, signal, reload, onCitation])
-  const views = useMemo(() => messages.map(message =>
-    "timeline" in message ? timelineView(message) :
-      messageView(message, "raw" in message ? originalMessage(message.raw) : message),
-  ), [messages])
-  const rows: ReactNode[] = []
+  const views = useMemo(() => messages.map(message => "timeline" in message ? timelineView(message) :
+    messageView(message, "raw" in message ? originalMessage(message.raw) : message)), [messages])
   const passage = target === transcript.anchor_index ? transcript.anchor_passage : undefined
+  const rows: ReactNode[] = []
   let turn: MessageView[] = []
 
   function flush() {

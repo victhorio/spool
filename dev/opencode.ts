@@ -16,7 +16,7 @@ export async function packPlugin(root: string): Promise<string> {
   await command(["bun", "pm", "pack", "--quiet", "--destination", destination], path.join(repository, "plugin"))
   const [archive] = (await readdir(destination)).filter((name) => name.endsWith(".tgz"))
   if (!archive) throw new Error("bun pm pack produced no archive")
-  await command(["tar", "-xzf", archive], destination)
+  await new Bun.Archive(Bun.file(path.join(destination, archive))).extract(destination)
   const unpacked = path.join(destination, "package")
   await symlink(path.join(repository, "plugin", "node_modules"), path.join(unpacked, "node_modules"))
   return unpacked

@@ -3,6 +3,7 @@ import { sha256 } from "@noble/hashes/sha2.js"
 import { bytesToHex } from "@noble/hashes/utils.js"
 import { verifyTranscript } from "../../plugin/src/transcript-stream"
 import { ArchiveError, request, sessionKey, type Transcript } from "./api"
+import { Icon } from "./icons"
 
 export function TranscriptDownload({ transcript }: { transcript: Transcript }) {
   const active = useRef<AbortController | undefined>(undefined)
@@ -54,9 +55,11 @@ export function TranscriptDownload({ transcript }: { transcript: Transcript }) {
   }
 
   return <>
-    <button className="text-button transcript-download" type="button" disabled={busy} onClick={download}>
-      {busy ? "Verifying transcript…" : "Download transcript"}
+    <button className="icon-button" type="button" aria-label="Download transcript" data-tip="Download transcript"
+      disabled={busy} onClick={download}>
+      <Icon name="download" size={18} />
     </button>
-    {error && <span role="alert">{error}</span>}
+    {busy && <span className="download-status" role="status">Verifying transcript…</span>}
+    {error && <span className="download-status" role="alert">{error}</span>}
   </>
 }
