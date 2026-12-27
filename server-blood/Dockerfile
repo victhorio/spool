@@ -6,12 +6,13 @@ COPY web/package.json ./web/package.json
 RUN bun install --frozen-lockfile
 COPY plugin/src/transcript-stream.ts ./plugin/src/
 COPY transcript ./transcript
-COPY scripts/timeline-worker.ts scripts/share-rewrite.ts ./scripts/
+COPY scripts/spool-worker.ts scripts/timeline-worker.ts scripts/share-rewrite.ts ./scripts/
 COPY web ./web
 RUN bun run web:build \
-    && bun build --target=bun ./scripts/timeline-worker.ts ./scripts/share-rewrite.ts --outdir /build/workers \
+    && mkdir /build/workers \
+    && bun build --compile --aot ./scripts/spool-worker.ts --outfile=/build/workers/spool-worker \
     && for worker in timeline-worker share-rewrite; do \
-         printf '#!/bin/sh\nexec /usr/local/bin/bun --no-env-file /opt/spool/workers/%s.js\n' "$worker" >"/build/workers/$worker"; \
+         printf '#!/bin/sh\nexec /opt/spool/workers/spool-worker %s\n' "$worker" >"/build/workers/$worker"; \
          chmod 755 "/build/workers/$worker"; \
        done
 
@@ -43,7 +44,6 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /spool-archive /usr/local/bin/spool-archive
 COPY --from=web /build/web/dist /opt/spool/web
-COPY --from=web /usr/local/bin/bun /usr/local/bin/bun
 COPY --from=web /build/workers /opt/spool/workers
 COPY server-blood/migrations /opt/spool/migrations
 COPY server-blood/ingress.conf server-blood/nginx.conf /opt/spool/
