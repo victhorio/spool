@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { closeSync, openSync } from "node:fs"
 import { mkdir } from "node:fs/promises"
 import path from "node:path"
+import { buildArchiveServer } from "../archive-server"
 import { command, waitFor } from "../command"
 
 export class RetrievalRuntime {
@@ -13,9 +14,11 @@ export class RetrievalRuntime {
   url = ""
   stopServer: () => Promise<void> = async () => {}
   private database = ""
+  private readonly binary: string
 
   constructor(readonly root: string, readonly repository: string) {
     this.container = `spool-${path.basename(root)}`.toLowerCase()
+    this.binary = path.join(root, "spool-archive")
     this.env = {
       PATH: process.env.PATH, HOME: path.join(root, "home"),
       XDG_CONFIG_HOME: path.join(root, "config"), XDG_DATA_HOME: path.join(root, "data"),
@@ -41,8 +44,9 @@ export class RetrievalRuntime {
   async up() {
     await Promise.all(["home", "config", "data", "state", "cache", "tmp"].map((name) => mkdir(path.join(this.root, name), { recursive: true })))
     const results = await Promise.allSettled([
-      command(["cargo", "build", "--locked", "-p", "spool-server"], this.repository),
+      buildArchiveServer(this.repository, this.binary),
       command([process.execPath, "build", "--compile", "scripts/timeline-worker.ts", "--outfile", path.join(this.root, "spool-timeline")], this.repository),
+      command([process.execPath, "build", "--compile", "scripts/share-rewrite.ts", "--outfile", path.join(this.root, "spool-share-rewrite")], this.repository),
       command(["docker", "run", "--detach", "--name", this.container,
         "--publish", "127.0.0.1::5432", "--tmpfs", "/var/lib/postgresql/data:rw,nosuid",
         "--memory", "512m", "-e", "POSTGRES_USER=spool", "-e", "POSTGRES_DB=spool",
@@ -56,19 +60,20 @@ export class RetrievalRuntime {
     const address = await command(["docker", "port", this.container, "5432/tcp"], this.repository)
     assert.match(address, /^127\.0\.0\.1:\d+$/)
     this.database = `postgres://spool:retrieval-validation-only@${address}/spool`
-    this.url = await this.start("serve", ["serve"], /Spool listening on (127\.0\.0\.1:\d+)/)
-    await waitFor("Rust ingestion migrations/readiness", async () => {
+    await this.admin("migrate")
+    this.url = await this.start()
+    await waitFor("Blood ingestion readiness", async () => {
       const response = await fetch(`${this.url}/healthz`, { signal: AbortSignal.any([this.signal, AbortSignal.timeout(2_000)]) }).catch(() => undefined)
       return response?.ok ? true : undefined
     }, 30_000, this.signal)
   }
 
-  private async start(label: string, args: string[], pattern: RegExp) {
-    const filename = path.join(this.root, `${label}.log`)
+  private async start() {
+    const filename = path.join(this.root, "serve.log")
     const log = openSync(filename, "a", 0o600)
-    const child = Bun.spawn([path.join(this.repository, "target", "debug", "spool-server"), ...args], {
+    const child = Bun.spawn([this.binary, "serve", "0"], {
       cwd: this.root, env: {
-        ...this.env, DATABASE_URL: this.database, BIND_ADDR: "127.0.0.1", PORT: "0", SPOOL_COMPRESS_DETAILS: "1",
+        ...this.archiveEnv(), SPOOL_COMPRESS_DETAILS: "1",
         SPOOL_TIMELINE_WORKER: path.join(this.root, "spool-timeline"),
       },
       stdin: "ignore", stdout: log, stderr: log,
@@ -82,18 +87,23 @@ export class RetrievalRuntime {
       try { await child.exited } finally { clearTimeout(timeout) }
     })()
     this.stops.push(stop)
-    if (label === "serve") this.stopServer = stop
-    return waitFor(`Rust ${label} listener`, async () => {
+    this.stopServer = stop
+    return waitFor("Blood listener", async () => {
       const output = await Bun.file(filename).text()
-      assert.equal(child.exitCode, null, `${label} exited: ${output}`)
-      const address = pattern.exec(output)?.[1]
+      assert.equal(child.exitCode, null, `Server exited: ${output}`)
+      const address = output.match(/spool-archive listening on (127\.0\.0\.1:\d+)/)?.[1]
       return address ? `http://${address}` : undefined
     }, 30_000, this.signal)
   }
 
   admin(...args: string[]) {
     this.signal.throwIfAborted()
-    return command([path.join(this.repository, "target", "debug", "spool-server"), ...args], this.root, { ...this.env, DATABASE_URL: this.database })
+    return command([this.binary, ...args], this.root, this.archiveEnv())
+  }
+
+  private archiveEnv() {
+    return { ...this.env, DATABASE_URL: this.database, SPOOL_MIGRATIONS_DIR: path.join(this.repository, "server/migrations"),
+      SPOOL_SHARE_REWRITER: path.join(this.root, "spool-share-rewrite") }
   }
 
   sql(query: string) {

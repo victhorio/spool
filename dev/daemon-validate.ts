@@ -1,11 +1,12 @@
 import assert from "node:assert/strict"
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises"
 import { connect } from "node:net"
+import { tmpdir } from "node:os"
 import path from "node:path"
 import { OpenCode } from "@opencode/client"
 import { Service } from "@opencode/client/service"
 import { waitFor, command } from "./command"
-import { LocalStack } from "./stack"
+import { validationStack } from "./stack"
 import { providerID, remoteModelRef } from "./retrieval-fixture/models"
 import { buildDaemon } from "./spool-client"
 import { packPlugin } from "./opencode"
@@ -16,8 +17,9 @@ import { archiveUrl } from "../scripts/client-config"
 
 const repository = path.resolve(import.meta.dir, "..")
 const executable = await buildDaemon()
-const root = await mkdtemp(path.join(repository, ".local/d-"))
-const stack = new LocalStack(root)
+// The daemon's Unix socket must fit even when the checkout is a deep worktree.
+const root = await mkdtemp(path.join(await realpath(tmpdir()), "spool-daemon-"))
+const stack = validationStack(root)
 const config = path.join(root, "config")
 const state = path.join(root, "state")
 const home = path.join(root, "home")

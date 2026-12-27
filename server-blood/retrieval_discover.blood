@@ -1,0 +1,274 @@
+namespace spool_archive
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DiscoverInput {
+    query: Option<str> = .None,
+    repository: Option<str> = .None,
+    limit: Option<u64> = .None,
+}
+
+priv struct DiscoverKey {
+    score: i64,
+    activity: i64,
+    source: str,
+    id: str,
+}
+
+priv struct DiscoverRequest {
+    input: DiscoverInput,
+    after: Option<DiscoverKey> = .None,
+}
+
+priv fn discover_request(body: str) -> DiscoverRequest fails { ArchiveError, std.Malformed } {
+    let input: Option<DiscoverInput> = try std.json.decode<DiscoverInput>(body)
+    if move input is .Some(query) { return DiscoverRequest { input: move query } }
+    let continuation = std.json.decode<Continuation>(body) catch { _ => fail ArchiveError.Malformed }
+    if !continuation.cursor.starts_with("d.") { fail ArchiveError.Malformed }
+    let bytes = cursor_bytes(continuation.cursor[2..continuation.cursor.len()])?
+    let at: u64 = 1
+    if take_varint(bytes, mut at)? != 4 { fail ArchiveError.Malformed }
+    let search: Option<str> = if take_flag(bytes, mut at)? { .Some(take_string(bytes, mut at)?) } else { .None }
+    let repo: Option<str> = if take_flag(bytes, mut at)? { .Some(take_string(bytes, mut at)?) } else { .None }
+    let limit: Option<u64> = if take_flag(bytes, mut at)? { .Some(take_varint(bytes, mut at)?) } else { .None }
+    let score = bind.unzigzag(take_varint(bytes, mut at)?)
+    let activity = bind.unzigzag(take_varint(bytes, mut at)?)
+    let source = take_source(bytes, mut at)?
+    let id = take_string(bytes, mut at)?
+    if score < 0 || score > 2 || !valid_id(id) || at != bytes.len() { fail ArchiveError.Malformed }
+    DiscoverRequest { input: DiscoverInput { query: move search, repository: move repo, limit },
+        after: .Some(DiscoverKey { score, activity, source: move source, id: move id }) }
+}
+
+priv fn discover_cursor(input: DiscoverInput, key: DiscoverKey) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(2)
+    out.push_byte(4)
+    put_optional_string(mut out, input.query)
+    put_optional_string(mut out, input.repository)
+    if input.limit is .Some(size) {
+        out.push_byte(1)
+        put_varint(mut out, size)
+    } else { out.push_byte(0) }
+    put_varint(mut out, bind.zigzag(key.score))
+    put_varint(mut out, bind.zigzag(key.activity))
+    put_source(mut out, key.source)?
+    put_string(mut out, key.id)
+    "d.${std.enc.base64_str(out.view_of(), .UrlNoPad)}"
+}
+
+priv fn put_optional_string(mut out: std.bytes.Bytes, text: Option<str>) {
+    if text is .Some(value) {
+        out.push_byte(1)
+        put_string(mut out, value)
+    } else { out.push_byte(0) }
+}
+
+priv fn discover(request: DiscoverRequest, reader: Option<str>) -> str
+    needs { Native, Database } fails { ArchiveError, std.Malformed, std.Overflow } {
+    let limit = request.input.limit ?? 10
+    if limit == 0 || limit > 50 { fail ArchiveError.Malformed }
+    let terms: Vec<str> = if request.input.query is .Some(text) {
+        let words = search_terms(text)
+        if words.is_empty() { fail ArchiveError.Malformed }
+        move words
+    } else { [] }
+    if request.input.repository is .Some(repository) &&
+        (repository.is_empty() || repository.len() > 1024 || repository.contains("\0")) { fail ArchiveError.Malformed }
+    let connection = Database.acquire()?
+    defer Database.release(connection)
+    begin_search(connection)?
+    let prefix = discover_header(connection)?
+    let result = discover_rows(connection, request, terms, limit)?
+    defer Native.clear(result)
+    execute_on(connection, "COMMIT")?
+
+    let rows: Vec<str> = []
+    let size: u64 = 0
+    let last: Option<str> = .None
+    let next: Option<str> = .None
+    for i in 0..Native.rows(result).to_u64() {
+        if i == limit { next = move last; break }
+        let (fragment, key) = discovered_session(result, i.to_i32(), reader)?
+        let cursor = discover_cursor(request.input, key)?
+        if page_cost(prefix, size + fragment.len(), i + 1, .Some(cursor.clone())) > AGENT_PAGE_BYTES {
+            next = move last
+            break
+        }
+        size += fragment.len()
+        rows.push(move fragment)
+        last = .Some(move cursor)
+    }
+    finish_agent_page(prefix, rows, next)
+}
+
+priv fn discover_header(connection: u64) -> str needs { Native } fails { ArchiveError, std.Malformed } {
+    let result = query_on(connection, """
+        SELECT count(*)::text, (count(*) FILTER (WHERE archive_title IS NOT NULL AND NOT EXISTS (
+          SELECT 1 FROM timeline_entries t WHERE t.source_id=s.source_id AND t.session_id=s.session_id AND t.items IS NULL)))::text,
+          (count(*) FILTER (WHERE repository IS NULL))::text FROM sessions s WHERE deleted_at IS NULL
+        """, [])?
+    defer Native.clear(result)
+    let total = required_text(result, 0, 0)?
+    let indexed = required_text(result, 0, 1)?
+    let unknown = required_text(result, 0, 2)?
+    "{\"coverage\":{\"total_sessions\":$total,\"indexed_sessions\":$indexed,\"unassigned_repository_sessions\":$unknown},\"sessions\":["
+}
+
+priv fn discover_rows(connection: u64, request: DiscoverRequest, terms: Vec<str>, limit: u64) -> u64
+    needs { Native } fails { ArchiveError, std.Malformed } {
+    if only_short_terms(terms) {
+        let size = std.num.min(3 * (limit + 1), 200)
+        let result = discover_query(connection, request, terms, limit, size)?
+        if Native.rows(result).to_u64() > limit { return result }
+        Native.clear(result)
+    }
+    discover_query(connection, request, terms, limit, 0)?
+}
+
+priv fn only_short_terms(terms: [str]) -> bool {
+    for term in terms {
+        let count: u64 = 0
+        for _ in term.chars() {
+            count += 1
+            if count >= 3 { return false }
+        }
+    }
+    !terms.is_empty()
+}
+
+priv const DISCOVERY_ORDER: str = "score DESC,activity DESC,source_id DESC,session_id DESC"
+
+priv fn discover_query(connection: u64, request: DiscoverRequest, terms: Vec<str>, limit: u64, probe: u64)
+    -> u64 needs { Native } fails { ArchiveError, std.Malformed } {
+    let repo = if request.input.repository is .Some(value) { value.clone() } else { "" }
+    let params: Vec<str> = ["${limit + 1}", move repo]
+    if request.after is .Some(key) {
+        params.push("${key.score}")
+        params.push("${key.activity}")
+        params.push(key.source.clone())
+        params.push(key.id.clone())
+    } else {
+        params.push("0")
+        params.push("0")
+        params.push("")
+        params.push("")
+    }
+    let base = """
+        SELECT s.source_id,coalesce(src.alias,s.source_id::text) AS qualifier,s.session_id,s.parent_id,s.fork_id,
+          s.revision,s.repository,${timestamp_sql("s.captured_at")} AS captured,
+          coalesce(s.archive_title,s.session_id) AS title,
+          coalesce(s.archive_activity,(extract(epoch FROM s.received_at)*1000)::bigint) AS activity,
+          $SESSION_STATUS AS status
+        """
+    let source = "FROM sessions s JOIN sources src ON src.id=s.source_id"
+    let live = "s.deleted_at IS NULL AND (nullif($2,'') IS NULL OR s.repository=$2)"
+    let after = "(nullif($5,'') IS NULL OR (score,activity,source_id,session_id)<($3::int,$4::bigint,nullif($5,'')::uuid,$6))"
+    let columns = """
+        SELECT p.source_id::text,p.session_id,p.qualifier,p.parent_id,p.fork_id,p.revision::text,p.repository,
+          p.captured,p.title,p.activity::text,p.status,p.score::text,
+          (SELECT count(*)::text FROM messages m WHERE m.source_id=p.source_id AND m.session_id=p.session_id)
+        """
+    if terms.is_empty() {
+        return query_on(connection, """
+            WITH ranked AS ($base,0 AS score $source WHERE $live),
+            page AS (SELECT * FROM ranked WHERE $after ORDER BY $DISCOVERY_ORDER LIMIT $1::int)
+            $columns,NULL::text FROM page p ORDER BY p.score DESC,p.activity DESC,p.source_id DESC,p.session_id DESC
+            """, params)?
+    }
+    params.push(std.json.encode(terms))
+    let title_match = "true"
+    let id_match = "true"
+    let text_match = "t.discovery_text <> ''"
+    let mark = "$"
+    for term in terms {
+        params.push(like_pattern(term))
+        let slot = "$mark${params.len()}::text"
+        title_match.push(" AND s.archive_title ILIKE $slot")
+        id_match.push(" AND s.session_id ILIKE $slot")
+        text_match.push(" AND t.discovery_text ILIKE $slot")
+    }
+    let metadata = "(($title_match) OR ($id_match))"
+    let score = "CASE WHEN $metadata THEN 2 ELSE 1 END AS score"
+    let candidates = ""
+    let joined = source.clone()
+    let where = live.clone()
+    let ids = ""
+    let bodies = "messages m"
+    let filter = "AND $text_match"
+    let probe_limit = ""
+    if probe == 0 {
+        candidates = """
+            content_candidates AS MATERIALIZED (
+              SELECT t.source_id,t.session_id,array_agg(t.message_id) AS message_ids
+              FROM timeline_entries t WHERE $text_match GROUP BY t.source_id,t.session_id
+            ),
+            """
+        joined.push(" LEFT JOIN content_candidates candidate USING (source_id,session_id)")
+        where.push(" AND ($metadata OR candidate.session_id IS NOT NULL)")
+        ids = ",candidate.message_ids"
+        bodies = "unnest(ranked.message_ids) AS names(message_id) JOIN messages m USING (message_id)"
+        filter = ""
+    } else {
+        params.push("$probe")
+        probe_limit = "LIMIT $mark${params.len()}::int"
+    }
+    query_on(connection, """
+        WITH $candidates ranked AS MATERIALIZED (
+          $base,$score $ids $joined WHERE $where ORDER BY score DESC,activity DESC,s.source_id DESC,s.session_id DESC
+        ), selected AS MATERIALIZED (
+          SELECT * FROM ranked WHERE $after ORDER BY $DISCOVERY_ORDER $probe_limit
+        ), page AS (
+          SELECT ranked.*,hit.position,hit.message_id,hit.kind,hit.part,hit.excerpt,hit.byte_offset,hit.fingerprint
+          FROM selected ranked LEFT JOIN LATERAL (
+            SELECT m.position,t.message_id,item.* FROM $bodies
+            JOIN timeline_entries t USING (source_id,session_id,message_id)
+            CROSS JOIN LATERAL timeline_hit(t.items,'[]'::jsonb,ARRAY(SELECT jsonb_array_elements_text($7::jsonb))) item
+            WHERE m.source_id=ranked.source_id AND m.session_id=ranked.session_id $filter
+            ORDER BY m.position DESC LIMIT 1
+          ) hit ON true WHERE ranked.score=2 OR hit.message_id IS NOT NULL
+          ORDER BY $DISCOVERY_ORDER LIMIT $1::int
+        )
+        $columns,p.excerpt,p.kind,(p.position+1)::text,p.part::text,p.byte_offset::text,p.fingerprint,p.message_id
+        FROM page p ORDER BY p.score DESC,p.activity DESC,p.source_id DESC,p.session_id DESC
+        """, params)?
+}
+
+priv fn discovered_session(result: u64, row: i32, reader: Option<str>) -> (str, DiscoverKey)
+    needs { Native } fails { ArchiveError, std.Malformed, std.Overflow } {
+    let source = required_text(result, row, 0)?
+    let id = required_text(result, row, 1)?
+    let qualifier = required_text(result, row, 2)?
+    let name = "$qualifier/$id"
+    let revision = required_text(result, row, 5)?
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("session", name)
+    out.field("url", reader_link(reader, name, .None))
+    let title = required_text(result, row, 8)?
+    let end: u64 = 0
+    for _ in 0..512 {
+        if end == title.len() { break }
+        end += std.text.decode_char(title, end).len
+    }
+    out.field_str("title", title[0..end])
+    out.field("repository", read_text(result, row, 6)?)
+    out.field_str("revision", revision)
+    out.field("parent_session", related_session(qualifier, read_text(result, row, 3)?))
+    out.field_opt("fork_session", related_session(qualifier, read_text(result, row, 4)?))
+    out.field_str("captured_at", required_text(result, row, 7)?)
+    out.field_i64("message_count", std.num.parse_i64(required_text(result, row, 12)?)?)
+    out.field_str("status", required_text(result, row, 10)?)
+    out.key("match")
+    if read_text(result, row, 13)? is .Some(excerpt) && read_cell(result, row, 18) is .Some(hash) {
+        let part: Option<i64> = if read_text(result, row, 16)? is .Some(value) { .Some(std.num.parse_i64(value)?) } else { .None }
+        let passage = Passage { source: source.clone(), session: id.clone(), revision: std.num.parse_i64(revision)?,
+            kind: required_text(result, row, 14)?, index: std.num.parse_i64(required_text(result, row, 15)?)?,
+            part, offset: std.num.parse_i64(required_text(result, row, 17)?)?, fingerprint: hash.clone() }
+        write_passage_hit(mut out, reader, passage, required_text(result, row, 19)?, excerpt)?
+    } else { out.null() }
+    out.end_object()
+    (std.json.Writer.finish(move out), DiscoverKey { source: move source, id: move id,
+        score: std.num.parse_i64(required_text(result, row, 11)?)?,
+        activity: std.num.parse_i64(required_text(result, row, 9)?)? })
+}

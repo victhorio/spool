@@ -1,0 +1,78 @@
+namespace spool_archive
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Native } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            usage()
+            return 2
+        }
+        if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+            usage()
+            return 0
+        }
+        let .Some(url) = std.sys.Env.var("DATABASE_URL") else {
+            std.sys.Stdio.eprintln("spool-archive: DATABASE_URL is required")
+            return 2
+        }
+        if args[0] == "serve" && (args.len() == 2 || (args.len() == 3 && args[2] == "--migrate")) {
+            let port = std.num.parse_u64(args[1]) ?? 65536
+            if port > 65535 {
+                usage()
+                return 2
+            }
+            provide { std.tasks.PoolTasks } {
+                return serve(url, port.to_u16(), args.len() == 3) catch {
+                    _ => { std.sys.Stdio.eprintln("spool-archive: could not serve HTTP"); 1 }
+                }
+            }
+        }
+        if args[0] == "migrate" && args.len() == 1 {
+            return if migrate_archive(url) { 0 } else { 1 }
+        }
+        if args[0] == "source" || args[0] == "session" || args[0] == "artifact" {
+            return operator_admin(url, args)
+        }
+        if args[0] != "export" || args.len() != 4 {
+            usage()
+            return 2
+        }
+        if !valid_source(args[1]) || !valid_id(args[2]) || !valid_revision(args[3]) {
+            std.sys.Stdio.eprintln("spool-archive: expected a source UUID, session ID, and positive revision")
+            return 2
+        }
+        let reference = Reference { source: args[1].clone(), id: args[2].clone() }
+        run_export(url, reference, args[3]) catch {
+            ArchiveError.Database => { std.sys.Stdio.eprintln("spool-archive: database unavailable"); 1 }
+            ArchiveError.Missing => { std.sys.Stdio.eprintln("spool-archive: session not found"); 1 }
+            ArchiveError.RevisionChanged(_) => { std.sys.Stdio.eprintln("spool-archive: session revision changed"); 1 }
+            ArchiveError.OutputClosed => { std.sys.Stdio.eprintln("spool-archive: could not write export"); 1 }
+            _ => { std.sys.Stdio.eprintln("spool-archive: invalid archive or export could not be verified"); 1 }
+        }
+    }
+}
+
+priv fn usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Usage: spool-archive export SOURCE_UUID SESSION_ID REVISION | serve PORT [--migrate] | migrate")
+    std.sys.Stdio.eprintln("       spool-archive source add --label LABEL | source rotate UUID | source revoke UUID")
+    std.sys.Stdio.eprintln("       spool-archive session purge UUID SESSION_ID | session rebuild-timeline UUID SESSION_ID | session unpack --limit N")
+    std.sys.Stdio.eprintln("       spool-archive artifact purge ID | artifact sweep --dry-run")
+}
+
+priv layer StdoutExport: ExportOutput needs { std.sys.Stdio } {
+    fn send(move bytes: std.bytes.Bytes) fails { ArchiveError } {
+        std.sys.Stdio.write_out(bytes.view_of()) catch {
+            _ => fail ArchiveError.OutputClosed,
+        }
+    }
+}
+
+priv fn run_export(url: str, reference: Reference, revision: str) -> u8 needs { Native, std.sys.Stdio }
+    fails { ArchiveError, std.Malformed, std.Overflow, std.json.Bad } {
+    let idle = std.sync.Channel.new<u64>(1)
+    defer std.sync.Channel.close_drain(move idle) { move connection => Native.disconnect(connection) }
+    provide { ConnectedDatabase(url, idle, true), StdoutExport } {
+        export_session(load_session(reference, .Some(revision.clone()))?)?
+    }
+    0
+}

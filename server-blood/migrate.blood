@@ -1,0 +1,127 @@
+namespace spool_archive
+
+priv struct Migration {
+    version: i64,
+    description: str,
+    sql: str,
+    digest: str,
+}
+
+priv fn revision_epoch() -> u32 needs { std.sys.Env } fails { ArchiveError } {
+    let epoch = std.num.parse_u64(std.sys.Env.var("SPOOL_REVISION_EPOCH") ?? "0") catch { _ => fail ArchiveError.Malformed }
+    if epoch > 2147483647 { fail ArchiveError.Malformed }
+    epoch.to_u32()
+}
+
+priv fn migrate_archive(url: str) -> bool needs { Native, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let directory = std.sys.Env.var("SPOOL_MIGRATIONS_DIR") ?? "server/migrations"
+    try {
+        migrate(url, directory, revision_epoch()?)?
+        true
+    } catch {
+        ArchiveError.MigrationHistory => { std.sys.Stdio.eprintln("spool-archive: migration files disagree with database history"); false },
+        ArchiveError.StaleEpoch => { std.sys.Stdio.eprintln("spool-archive: SPOOL_REVISION_EPOCH is older than this archive"); false },
+        ArchiveError.Database => { std.sys.Stdio.eprintln("spool-archive: migration database operation failed"); false },
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("spool-archive: could not read migration directory"); false },
+        std.Malformed { .. } | std.Overflow => { std.sys.Stdio.eprintln("spool-archive: malformed migration input"); false },
+        _ => { std.sys.Stdio.eprintln("spool-archive: migration failed"); false },
+    }
+}
+
+priv fn migrate(url: str, directory: str, epoch: u32)
+    needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { ArchiveError, std.Malformed, std.Overflow, std.sys.IoError } {
+    let migrations = load_migrations(directory)?
+    let connection = connect(url, false)?
+    // Use the SQLx lock key so the two migration commands serialize while
+    // qualifying the handoff. Closing this dedicated connection releases it.
+    defer Native.disconnect(connection)
+    // Unqualified CREATE statements in the historical files target public.
+    execute_on(connection, "SET search_path = public")?
+    let current = query_on(connection, "SELECT current_database()", [])?
+    defer Native.clear(current)
+    let database = required_text(current, 0, 0)?
+    let lock = 0x3d32ad9e * std.hash.crc32(database).to_i64()
+    Native.clear(query_on(connection, "SELECT pg_advisory_lock($1::bigint)", ["$lock"])?)
+    execute_on(connection, """
+        CREATE TABLE IF NOT EXISTS _sqlx_migrations (
+          version bigint PRIMARY KEY, description text NOT NULL, installed_on timestamptz NOT NULL DEFAULT now(),
+          success boolean NOT NULL, checksum bytea NOT NULL, execution_time bigint NOT NULL
+        )
+        """)?
+    let applied = query_on(connection, """
+        SELECT version::text,encode(checksum,'hex'),success::text FROM _sqlx_migrations ORDER BY version
+        """, [])?
+    defer Native.clear(applied)
+    let versions = Map.new<i64, str>()
+    for i in 0..Native.rows(applied).to_u64() {
+        let row = i.to_i32()
+        let version = std.num.parse_i64(required_text(applied, row, 0)?)?
+        if required_text(applied, row, 2)? != "true" { fail ArchiveError.MigrationHistory }
+        versions.insert(version, required_text(applied, row, 1)?)
+    }
+    let missing = 0u64
+    for migration in migrations {
+        if versions.lookup(migration.version) is .Some(digest) {
+            if digest != migration.digest { fail ArchiveError.MigrationHistory }
+            missing += 1
+        }
+    }
+    if missing != versions.len() { fail ArchiveError.MigrationHistory }
+    for migration in migrations {
+        if !versions.contains(migration.version) { apply_migration(connection, migration)? }
+    }
+    let supported = query_on(connection, "SELECT epoch FROM archive_revision_state WHERE epoch<=$1::bigint", ["$epoch"])?
+    defer Native.clear(supported)
+    if Native.rows(supported) != 1 { fail ArchiveError.StaleEpoch }
+    // Repair historical parent links before readiness, even with message projection disabled.
+    while prepare_session_metadata(connection, true)? {}
+    let active = query_on(connection, """
+        UPDATE archive_revision_state SET epoch=$1::bigint WHERE epoch<=$1::bigint RETURNING epoch
+        """, ["$epoch"])?
+    defer Native.clear(active)
+    if Native.rows(active) != 1 { fail ArchiveError.StaleEpoch }
+    if epoch > 0 { std.sys.Stdio.eprintln("Spool archive revision epoch: $epoch") }
+}
+
+priv fn load_migrations(directory: str) -> Vec<Migration> needs { Native, std.sys.Fs }
+    fails { ArchiveError, std.Malformed, std.Overflow, std.sys.IoError } {
+    let migrations: Vec<Migration> = []
+    for entry in std.sys.Fs.list(directory)? {
+        if !entry.name.ends_with(".sql") { continue }
+        let split = entry.name.find("_") ?? fail ArchiveError.MigrationHistory
+        let version = std.num.parse_i64(entry.name[0..split])?
+        if version <= 0 || split + 1 >= entry.name.len() - 4 { fail ArchiveError.MigrationHistory }
+        let description = entry.name[split + 1..entry.name.len() - 4].clone().replace("_", " ")
+        let sql = std.sys.Fs.read_text(std.path.join(directory, entry.name))?
+        if sql.starts_with("-- no-transaction") { fail ArchiveError.MigrationHistory }
+        let digest = Vec.filled<u8>(48, 0)
+        if Native.sha384(sql, mut digest) != 1 { fail ArchiveError.DigestFailed }
+        migrations.push(Migration { version, description: move description, sql: move sql, digest: hex(digest) })
+    }
+    if migrations.is_empty() { fail ArchiveError.MigrationHistory }
+    migrations.sort_by_key { migration => migration.version }
+    for i in 1..migrations.len() {
+        if migrations[i - 1].version == migrations[i].version { fail ArchiveError.MigrationHistory }
+    }
+    move migrations
+}
+
+priv fn apply_migration(connection: u64, migration: Migration)
+    needs { Native, std.sys.Clock, std.sys.Stdio } fails { ArchiveError, std.Malformed } {
+    let start = std.sys.Clock.now()
+    execute_on(connection, "BEGIN")?
+    let accepted = provide { std.mem.Arena } {
+        Native.script(connection, std.ffi.CStr.from_str(migration.sql)?)
+    }
+    if accepted != 1 {
+        std.sys.Stdio.eprintln("spool-archive: migration ${migration.version} failed")
+        fail ArchiveError.Database
+    }
+    let elapsed = std.sys.Clock.now() - start
+    Native.clear(query_on(connection, """
+        INSERT INTO _sqlx_migrations (version,description,success,checksum,execution_time)
+        VALUES ($1::bigint,$2,true,decode($3,'hex'),$4::bigint)
+        """, ["${migration.version}", migration.description.clone(), migration.digest.clone(), "$elapsed"])?)
+    execute_on(connection, "COMMIT")?
+}

@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { mkdir, mkdtemp, rm } from "node:fs/promises"
 import path from "node:path"
 import { startAccess } from "./access"
+import { buildArchiveServer } from "./archive-server"
 import { command, waitFor } from "./command"
 import { startShareRelay } from "./share-relay"
 import { LocalStack, type Source } from "./stack"
@@ -11,7 +12,7 @@ const repository = path.resolve(import.meta.dir, "..")
 const local = path.join(repository, ".local")
 await mkdir(local, { recursive: true })
 const root = await mkdtemp(path.join(local, "web-validate-"))
-const stack = new LocalStack(root)
+const stack = new LocalStack(root, "compose.blood.yaml")
 const releaseSignals = stack.handleSignals()
 const shareRelay = startShareRelay()
 let browser: Bun.Subprocess | undefined
@@ -30,11 +31,12 @@ try {
       SPOOL_COMPRESS_DETAILS: "1"
 `)
   console.log(`Building and starting isolated containers (${stack.project})`)
+  const binary = path.join(root, "spool-archive")
   const startup = await Promise.allSettled([
     stack.compose("--file", composeOverride, "up", "--build", "--detach", "--wait", "db", "server")
       .then(() => stack.ready()),
     command(["bun", "run", "web:build"], repository),
-    command(["cargo", "build", "--locked", "--package", "spool-server"], repository),
+    buildArchiveServer(repository, binary),
   ])
   for (const result of startup) if (result.status === "rejected") throw result.reason
   stack.signal.throwIfAborted()
@@ -75,14 +77,12 @@ try {
   const log = path.join(root, "serve.log")
   access = await startAccess()
   const readerOrigin = "https://reader.spool.example.test"
-  browser = Bun.spawn([path.join(repository, "target/debug/spool-server"), "serve"], {
+  browser = Bun.spawn([binary, "serve", "0"], {
     cwd: repository,
     env: {
       ...process.env,
       ...access.env,
       DATABASE_URL: `postgres://spool:local-spool-only@${address}/spool`,
-      BIND_ADDR: "127.0.0.1",
-      PORT: "0",
       ASSETS_DIR: path.join(repository, "web/dist"),
       PUBLIC_SHARE_ORIGIN: shareRelay.origin,
       PUBLIC_SHARE_READER_ORIGIN: readerOrigin,
@@ -96,7 +96,7 @@ try {
       if (browser?.exitCode !== null)
         throw new Error(`Server exited: ${await Bun.file(log).text()}`)
       const output = await Bun.file(log).text()
-      const address = output.match(/Spool listening on (127\.0\.0\.1:\d+) \(web reader enabled\)/)?.[1]
+      const address = output.match(/spool-archive listening on (127\.0\.0\.1:\d+)/)?.[1]
       return address ? `http://${address}` : undefined
     },
     30_000,
@@ -105,7 +105,7 @@ try {
   shareRelay.forwardTo(url)
   const unauthenticated = await fetch(`${url}/api/sessions`, { signal: stack.signal })
   assert.equal(unauthenticated.status, 403, "the reader must require an Access assertion")
-  console.log(`Testing the built frontend against real Rust HTTP, synthetic Access and isolated PostgreSQL: ${url}`)
+  console.log(`Testing the built frontend against Blood HTTP, synthetic Access and isolated PostgreSQL: ${url}`)
   stack.signal.throwIfAborted()
   tests = Bun.spawn([path.join(repository, "web/node_modules/.bin/playwright"), "test"], {
     cwd: path.join(repository, "web"),

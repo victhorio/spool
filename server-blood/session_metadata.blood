@@ -1,0 +1,88 @@
+namespace spool_archive
+
+priv fn session_fork(info: str, session: str) -> Option<str> {
+    let fork: Option<str> = try {
+        std.json.Cursor.new(info).field("fork")?.field("sessionID")?.as_str()?
+    }
+    related_id(move fork, session)
+}
+
+priv fn session_parent(info: str, session: str) -> Option<str> {
+    let parent: Option<str> = try {
+        std.json.Cursor.new(info).field("parentID")?.as_str()?
+    }
+    related_id(move parent, session)
+}
+
+priv fn related_id(move id: Option<str>, session: str) -> Option<str> {
+    let .Some(value) = move id else { return .None }
+    if !valid_id(value) || value == session || value.contains("/") || value == "." || value == ".." { return .None }
+    .Some(move value)
+}
+
+priv fn session_title(info: str, id: str) -> str {
+    let title: Option<str> = try { std.json.Cursor.new(info).field("title")?.as_str()? }
+    let name = if title is .Some(text) && !text.trim().is_empty() { text.clone() } else { id.clone() }
+    let prefix = name[0..name.floor_char_boundary(std.num.min(name.len(), 4096))].clone()
+    let truncated = prefix.replace("\0", "\\u0000")
+    truncated[0..truncated.floor_char_boundary(std.num.min(truncated.len(), 4096))].clone()
+}
+
+priv fn session_activity(info: str) -> Option<i64> {
+    let updated: Option<f64> = try { std.json.Cursor.new(info).field("time")?.field("updated")?.as_f64()? }
+    let .Some(value) = updated else { return .None }
+    if value < -8.64e15 || value > 8.64e15 { return .None }
+    .Some(value.to_i64())
+}
+
+priv fn prepare_session_metadata(connection: u64, lineage_only: bool) -> bool
+    needs { Native } fails { ArchiveError, std.Malformed } {
+    let predicate = if lineage_only { "s.parent_id=''" } else { "s.archive_title IS NULL" }
+    let result = query_on(connection, """
+        SELECT source_id::text,session_id,revision::text,info::text
+        FROM sessions s WHERE deleted_at IS NULL AND $predicate ORDER BY source_id,session_id LIMIT 256
+        """, [])?
+    defer Native.clear(result)
+    let count = Native.rows(result).to_u64()
+    if count == 0 { return false }
+    let out = std.json.Writer.new()
+    out.begin_array()
+    for i in 0..count {
+        let row = i.to_i32()
+        let id = required_text(result, row, 1)?
+        let info = read_text(result, row, 3)? ?? "{}"
+        out.begin_object()
+        out.field_str("source", required_text(result, row, 0)?)
+        out.field_str("id", id)
+        out.field_str("revision", required_text(result, row, 2)?)
+        out.field_str("title", session_title(info, id))
+        out.field("activity", session_activity(info))
+        out.field("fork_id", session_fork(info, id))
+        out.field("parent_id", session_parent(info, id))
+        out.end_object()
+    }
+    out.end_array()
+    Native.clear(query_on(connection, """
+        UPDATE sessions s SET archive_title=p.title,archive_activity=p.activity,fork_id=p.fork_id,
+          parent_id=CASE WHEN s.parent_id='' THEN p.parent_id ELSE s.parent_id END
+        FROM json_to_recordset($1::json) AS p(source uuid,id text,revision bigint,title text,activity bigint,fork_id text,parent_id text)
+        WHERE (s.source_id,s.session_id,s.revision)=(p.source,p.id,p.revision)
+          AND s.deleted_at IS NULL AND ($predicate)
+        """, [std.json.Writer.finish(move out)])?)
+    true
+}
+
+priv fn maintain_session_metadata() needs { Native, Database, std.sys.Clock, std.sys.Stdio } {
+    while !std.tasks.scope_cancelled() {
+        let more: Option<bool> = try {
+            let connection = Database.acquire()?
+            defer Database.release(connection)
+            prepare_session_metadata(connection, false)?
+        }
+        if more == .Some(false) { return }
+        if more.is_none() {
+            std.sys.Stdio.eprintln("{\"event\":\"session_metadata_backfill_retry\"}")
+            std.sys.Clock.sleep(std.time.seconds(2))
+        }
+    }
+}

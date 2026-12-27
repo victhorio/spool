@@ -1,0 +1,59 @@
+namespace spool_archive
+
+priv fn sync_inventory(source: str, pairs: [(str, str)]) -> str
+    needs { Native, Database } fails { ArchiveError, std.Malformed } {
+    let limit = query_limit(pairs, 200, 500)?
+    let after = if optional_param(pairs, "cursor")? is .Some(token) {
+        let bytes = cursor_bytes(token)?
+        let at: u64 = 1
+        let issued = take_source(bytes, mut at)?
+        let id = take_string(bytes, mut at)?
+        if issued != source || at != bytes.len() || !valid_id(id) { fail ArchiveError.Malformed }
+        move id
+    } else { "" }
+    let result = query("""
+        SELECT session_id,revision::text,(deleted_at IS NOT NULL)::text
+        FROM sessions WHERE source_id=$1::uuid AND session_id>$2 ORDER BY session_id LIMIT $3::int
+        """, [source.clone(), move after, "${limit + 1}"])?
+    defer Native.clear(result)
+    let count = Native.rows(result).to_u64()
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.key("sessions")
+    out.begin_array()
+    let cursor: Option<str> = .None
+    for i in 0..std.num.min(count, limit) {
+        let row = i.to_i32()
+        let id = required_text(result, row, 0)?
+        out.begin_object()
+        out.field_str("session_id", id)
+        out.field_str("revision", required_text(result, row, 1)?)
+        out.field_bool("deleted", required_text(result, row, 2)? == "true")
+        out.end_object()
+        if count > limit && i + 1 == limit {
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_byte(2)
+            put_source(mut bytes, source)?
+            put_string(mut bytes, id)
+            cursor = .Some(std.enc.base64_str(bytes.view_of(), .UrlNoPad))
+        }
+    }
+    out.end_array()
+    out.field("next_cursor", cursor)
+    out.end_object()
+    std.json.Writer.finish(move out)
+}
+
+priv fn sync_manifest(source: str, session: str) -> str
+    needs { Native, Database } fails { ArchiveError, std.Malformed } {
+    if !valid_id(session) { fail ArchiveError.Malformed }
+    let result = query("""
+        SELECT json_build_object('revision',s.revision::text,'hashes',coalesce(
+          (SELECT json_object_agg(m.message_id,encode(m.payload_hash,'hex')) FROM messages m
+           WHERE m.source_id=s.source_id AND m.session_id=s.session_id),'{}'::json))::text
+        FROM sessions s WHERE s.source_id=$1::uuid AND s.session_id=$2 AND s.deleted_at IS NULL
+        """, [source.clone(), session.clone()])?
+    defer Native.clear(result)
+    if Native.rows(result) == 0 { fail ArchiveError.Missing }
+    required_text(result, 0, 0)?
+}

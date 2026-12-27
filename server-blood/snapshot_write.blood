@@ -1,0 +1,318 @@
+namespace spool_archive
+
+priv struct SnapshotResult {
+    revision: i64,
+    created: bool,
+    changed: bool,
+}
+
+priv struct PreviousMessage {
+    position: u64,
+    hash: str,
+}
+
+priv struct MessageWrite {
+    position: u64,
+    update: u64,
+}
+
+priv struct MessageMove {
+    id: str,
+    position: u64,
+}
+
+priv fn accept_snapshot(source: str, id: str, snapshot: Snapshot, epoch: u32) -> SnapshotResult
+    needs { Native, Database, std.sys.Random } fails { ArchiveError, std.Malformed, std.Overflow, std.json.Bad, std.sys.IoError } {
+    let connection = Database.acquire()?
+    defer Database.release(connection)
+    begin_archive_write(connection, epoch)?
+    let created = if snapshot.base.is_none() {
+        let result = query_on(connection, """
+            INSERT INTO sessions (source_id,session_id,revision,format,info,info_sha256,upstream_version,collector_version,captured_at)
+            VALUES ($1::uuid,$2,next_archive_revision(0),$3,$4::json,decode($5,'hex'),$6,$7,$8::timestamptz)
+            ON CONFLICT (source_id,session_id) DO NOTHING RETURNING 1
+            """, [source.clone(), id.clone(), snapshot.format.clone(), snapshot.info.clone(),
+                snapshot.info_hash.clone(), snapshot.upstream.clone(), snapshot.collector.clone(), snapshot.captured.clone()])?
+        defer Native.clear(result)
+        Native.rows(result) == 1
+    } else { false }
+    let result = query_on(connection, """
+        SELECT revision::text,format,(deleted_at IS NOT NULL)::text,encode(info_sha256,'hex')
+        FROM sessions WHERE source_id=$1::uuid AND session_id=$2 FOR UPDATE
+        """, [source.clone(), id.clone()])?
+    defer Native.clear(result)
+    if Native.rows(result) == 0 { fail ArchiveError.NoRevision }
+    if required_text(result, 0, 2)? == "true" { fail ArchiveError.SessionDeleted }
+    if required_text(result, 0, 1)? != snapshot.format { fail ArchiveError.InvalidManifest }
+    let current = std.num.parse_i64(required_text(result, 0, 0)?)?
+    if !created && snapshot.base != .Some(current) { fail ArchiveError.RevisionConflict("$current") }
+    let same_info = read_text(result, 0, 3)? == .Some(snapshot.info_hash.clone())
+    let changed = apply_manifest(connection, source, id, snapshot, created || !same_info)?
+    let revision = update_snapshot(connection, source, id, snapshot, created)?
+    execute_on(connection, "COMMIT")?
+    SnapshotResult { revision, created, changed }
+}
+
+priv fn begin_archive_write(connection: u64, epoch: u32) needs { Native } fails { ArchiveError, std.Malformed } {
+    execute_on(connection, "BEGIN")?
+    Native.clear(query_on(connection, """
+        SELECT set_config('spool.archive_writer','1',true),set_config('spool.revision_epoch',$1,true)
+        """, ["$epoch"])?)
+}
+
+priv fn apply_manifest(connection: u64, source: str, id: str, snapshot: Snapshot, metadata_changed: bool) -> bool
+    needs { Native, std.sys.Random } fails { ArchiveError, std.Malformed, std.Overflow, std.json.Bad, std.sys.IoError } {
+    let rows = query_on(connection, """
+        SELECT message_id,position::text,encode(payload_hash,'hex') FROM messages
+        WHERE source_id=$1::uuid AND session_id=$2
+        """, [source.clone(), id.clone()])?
+    defer Native.clear(rows)
+    let count = Native.rows(rows).to_u64()
+    let existing = std.SecureMap.with_capacity<str, PreviousMessage>(count)?
+    for i in 0..count {
+        let row = i.to_i32()
+        existing.insert(required_text(rows, row, 0)?, PreviousMessage {
+            position: std.num.parse_u64(required_text(rows, row, 1)?)?, hash: required_text(rows, row, 2)?,
+        })
+    }
+    let supplied = std.SecureMap.with_capacity<str, u64>(snapshot.messages.len())?
+    for i in 0..snapshot.messages.len() { supplied.insert(snapshot.messages[i].id.clone(), i) }
+    let rewinds = std.SecureMap.with_capacity<str, bool>(snapshot.rewinds.len())?
+    for key in snapshot.rewinds { rewinds.insert(key.clone(), true) }
+    let writes: Vec<MessageWrite> = []
+    let moves: Vec<MessageMove> = []
+    let changed = metadata_changed || count != snapshot.order.len()
+    let prefix = snapshot.format == "antigravity.v1"
+    let checked: u64 = 0
+    let equivalent: Vec<u64> = []
+    for position in 0..snapshot.order.len() {
+        let key = snapshot.order[position]
+        let old = existing.remove(key)
+        let update = supplied.get_cloned_str(key)
+        if old.is_none() && update.is_none() { fail ArchiveError.InvalidManifest }
+        let in_prefix = prefix && position < count
+        let moved = old is .Some(previous) && previous.position != position
+        let reencoded = false
+        let replace = false
+        if update is .Some(index) {
+            let message = snapshot.messages[index]
+            replace = old.is_none() || (old is .Some(previous) && previous.hash != message.hash)
+            if in_prefix && replace && !moved && old.is_some() {
+                if position >= checked {
+                    let (end, matching) = compare_prefix_batch(connection, source, id, snapshot, position, count,
+                        existing, supplied)?
+                    checked = end
+                    equivalent = move matching
+                }
+                reencoded = equivalent.contains(position)
+                replace = !reencoded
+            }
+        }
+        if in_prefix && (replace || moved || old.is_none()) {
+            if !replace || !rewinds.contains_str(key) || !(update is .Some(index) && snapshot.messages[index].user) {
+                fail ArchiveError.InvalidManifest
+            }
+            prefix = false
+        }
+        changed = changed || replace || moved
+        if update is .Some(index) && !reencoded && (replace || snapshot.messages[index].projection.is_some()) {
+            writes.push(MessageWrite { position, update: index })
+        } else if moved {
+            moves.push(MessageMove { id: key.clone(), position })
+        }
+    }
+    if existing.len() != 0 {
+        if prefix { fail ArchiveError.InvalidManifest }
+        Native.clear(query_on(connection, """
+            DELETE FROM messages m WHERE m.source_id=$1::uuid AND m.session_id=$2
+              AND NOT EXISTS (SELECT 1 FROM json_array_elements_text($3::json) AS keep(id) WHERE keep.id=m.message_id)
+            """, [source.clone(), id.clone(), std.json.encode(snapshot.order)])?)
+    }
+    if !writes.is_empty() { write_messages(connection, source, id, snapshot.messages, writes)? }
+    if !moves.is_empty() { move_messages(connection, source, id, moves)? }
+    changed
+}
+
+priv fn move_messages(connection: u64, source: str, id: str, moves: [MessageMove])
+    needs { Native } fails { ArchiveError, std.Malformed } {
+    let batch = std.json.Writer.new()
+    batch.begin_array()
+    for entry in moves {
+        batch.begin_object()
+        batch.field_str("id", entry.id)
+        batch.field_u64("position", entry.position)
+        batch.end_object()
+    }
+    batch.end_array()
+    Native.clear(query_on(connection, """
+        UPDATE messages m SET position=batch.position
+        FROM json_to_recordset($3::json) AS batch(id text,position int)
+        WHERE m.source_id=$1::uuid AND m.session_id=$2 AND m.message_id=batch.id
+        """, [source.clone(), id.clone(), std.json.Writer.finish(move batch)])?)
+}
+
+priv fn write_messages(connection: u64, source: str, id: str, messages: [SnapshotMessage], writes: [MessageWrite])
+    needs { Native } fails { ArchiveError, std.Malformed, std.json.Bad } {
+    let i: u64 = 0
+    while i < writes.len {
+        let batch = std.json.Writer.new()
+        batch.begin_array()
+        while i < writes.len && batch.len() < 8 * 1024 * 1024 {
+            let write = writes[i]
+            let message = messages[write.update]
+            batch.begin_object()
+            batch.field_str("id", message.id)
+            batch.field_u64("position", write.position)
+            batch.field_str("hash", message.hash)
+            if message.detail is .Some(detail) { batch.field_str("detail", detail) }
+            else { batch.field_str("payload", message.payload) }
+            if message.projection is .Some(p) {
+                if message.detail.is_none() { batch.field_str("text", p.text) }
+                batch.field_str("role", p.role)
+                batch.field_str("conversation", p.speech)
+                batch.field_str("tools", p.tools)
+                batch.field_raw("conversation_spans", p.speech_spans)?
+                batch.field_raw("tool_spans", p.tool_spans)?
+                if p.outline is .Some(value) { batch.field_raw("outline", value)? }
+                batch.field_str("rendering_digest", p.digest)
+            }
+            batch.end_object()
+            i += 1
+        }
+        batch.end_array()
+        Native.clear(query_on(connection, """
+            INSERT INTO messages (source_id,session_id,message_id,position,payload,payload_hash,retrieval_role,
+              retrieval_text,conversation_text,tool_text,conversation_spans,tool_spans,outline,detail,rendering_digest)
+            SELECT $1::uuid,$2,b.id,b.position,b.payload::json,decode(b.hash,'hex'),b.role,b.text,b.conversation,b.tools,
+              b.conversation_spans,b.tool_spans,b.outline,decode(b.detail,'hex'),decode(b.rendering_digest,'hex')
+            FROM json_to_recordset($3::json) AS b(id text,position int,payload text,hash text,role text,text text,
+              conversation text,tools text,conversation_spans jsonb,tool_spans jsonb,outline jsonb,detail text,rendering_digest text)
+            ON CONFLICT (source_id,session_id,message_id) DO UPDATE
+            SET position=EXCLUDED.position,payload=EXCLUDED.payload,payload_hash=EXCLUDED.payload_hash,
+              retrieval_role=EXCLUDED.retrieval_role,retrieval_text=EXCLUDED.retrieval_text,
+              conversation_text=EXCLUDED.conversation_text,tool_text=EXCLUDED.tool_text,
+              conversation_spans=EXCLUDED.conversation_spans,tool_spans=EXCLUDED.tool_spans,
+              rendering_digest=EXCLUDED.rendering_digest,detail=EXCLUDED.detail,
+              outline=CASE WHEN EXCLUDED.outline IS NULL AND messages.outline IS NOT NULL AND
+                (messages.payload_hash,messages.retrieval_role,messages.conversation_text,messages.tool_text,
+                 messages.conversation_spans,messages.tool_spans)=
+                (EXCLUDED.payload_hash,EXCLUDED.retrieval_role,EXCLUDED.conversation_text,EXCLUDED.tool_text,
+                 EXCLUDED.conversation_spans,EXCLUDED.tool_spans)
+                THEN messages.outline ELSE EXCLUDED.outline END
+            WHERE (messages.position,messages.payload_hash,messages.retrieval_role,messages.retrieval_text,
+                   messages.conversation_text,messages.tool_text,messages.conversation_spans,messages.tool_spans,
+                   messages.outline,messages.rendering_digest,messages.detail)
+              IS DISTINCT FROM (EXCLUDED.position,EXCLUDED.payload_hash,EXCLUDED.retrieval_role,EXCLUDED.retrieval_text,
+                   EXCLUDED.conversation_text,EXCLUDED.tool_text,EXCLUDED.conversation_spans,EXCLUDED.tool_spans,
+                   COALESCE(EXCLUDED.outline,messages.outline),EXCLUDED.rendering_digest,EXCLUDED.detail)
+            """, [source.clone(), id.clone(), std.json.Writer.finish(move batch)])?)
+    }
+}
+
+priv fn update_snapshot(connection: u64, source: str, id: str, snapshot: Snapshot, created: bool) -> i64
+    needs { Native } fails { ArchiveError, std.Malformed, std.Overflow } {
+    let meta = std.json.Writer.new()
+    meta.begin_object()
+    meta.field("retrieval_title", snapshot.retrieval_title)
+    meta.field("activity", snapshot.retrieval_activity)
+    meta.field("repository", snapshot.repository)
+    meta.field("parent_id", session_parent(snapshot.info, id))
+    meta.field_str("archive_title", session_title(snapshot.info, id))
+    meta.field("archive_activity", session_activity(snapshot.info))
+    meta.field("fork_id", session_fork(snapshot.info, id))
+    meta.end_object()
+    let result = query_on(connection, """
+        UPDATE sessions s SET revision=CASE WHEN $8::bool THEN s.revision ELSE next_archive_revision(s.revision) END,
+          info=CASE WHEN s.info_sha256 IS DISTINCT FROM decode($4,'hex') THEN $3::json ELSE s.info END,
+          info_sha256=decode($4,'hex'),upstream_version=$5,collector_version=$6,captured_at=$7::timestamptz,received_at=now(),
+          retrieval_title=CASE WHEN NOT EXISTS (SELECT 1 FROM messages m WHERE m.source_id=$1::uuid AND m.session_id=$2
+             AND (m.retrieval_role IS NULL OR (m.retrieval_text IS NULL AND m.detail IS NULL) OR m.conversation_text IS NULL
+               OR m.tool_text IS NULL OR m.conversation_spans IS NULL OR m.tool_spans IS NULL)) THEN meta.retrieval_title END,
+          repository=COALESCE(NULLIF(meta.repository,''),s.repository),activity=meta.activity,parent_id=meta.parent_id,
+          archive_title=meta.archive_title,archive_activity=meta.archive_activity,fork_id=meta.fork_id
+        FROM json_to_record($9::json) AS meta(retrieval_title text,repository text,activity bigint,parent_id text,
+          archive_title text,archive_activity bigint,fork_id text)
+        WHERE s.source_id=$1::uuid AND s.session_id=$2 RETURNING s.revision::text
+        """, [source.clone(), id.clone(), snapshot.info.clone(), snapshot.info_hash.clone(), snapshot.upstream.clone(),
+            snapshot.collector.clone(), snapshot.captured.clone(), "$created", std.json.Writer.finish(move meta)])?
+    defer Native.clear(result)
+    std.num.parse_i64(required_text(result, 0, 0)?)?
+}
+
+priv fn compare_prefix_batch(connection: u64, source: str, session: str, snapshot: Snapshot, from: u64, count: u64,
+    existing: std.SecureMap<str, PreviousMessage>, supplied: std.SecureMap<str, u64>) -> (u64, Vec<u64>)
+    needs { Native } fails { ArchiveError, std.Malformed, std.json.Bad } {
+    let ids: Vec<str> = [snapshot.order[from].clone()]
+    for position in (from + 1)..std.num.min(count, snapshot.order.len()) {
+        let id = snapshot.order[position]
+        let .Some(old) = existing.get_cloned_str(id) else { break }
+        if old.position != position { break }
+        if supplied.get_cloned_str(id) is .Some(index) && old.hash != snapshot.messages[index].hash {
+            ids.push(id.clone())
+            if ids.len() == 16 { break }
+        }
+    }
+    // Load only mismatched originals, with a byte budget as well as a row budget.
+    let result = query_on(connection, """
+        WITH candidates AS MATERIALIZED (
+          SELECT m.position,sum(coalesce(octet_length(m.payload::text),octet_length(m.detail),0))
+            OVER (ORDER BY m.position) AS bytes
+          FROM messages m JOIN json_array_elements_text($3::json) AS wanted(id) ON m.message_id=wanted.id
+          WHERE m.source_id=$1::uuid AND m.session_id=$2
+        )
+        SELECT m.position::text,m.message_id,m.payload::text,NULL::text,m.detail,m.payload_hash
+        FROM candidates c JOIN messages m USING (position)
+        WHERE m.source_id=$1::uuid AND m.session_id=$2 AND (c.position=$4::int OR c.bytes<=8388608)
+        ORDER BY m.position
+        """, [source.clone(), session.clone(), std.json.encode(ids), "$from"])?
+    defer Native.clear(result)
+    let n = Native.rows(result).to_u64()
+    if n == 0 { fail ArchiveError.InvalidEvidence }
+    let equivalent: Vec<u64> = []
+    let checked = from
+    for i in 0..n {
+        let row = i.to_i32()
+        checked = std.num.parse_u64(required_text(result, row, 0)?) catch { _ => fail ArchiveError.InvalidEvidence }
+        let id = required_text(result, row, 1)?
+        let .Some(index) = supplied.get_cloned_str(id) else { fail ArchiveError.InvalidEvidence }
+        let prior = verified_original(result, row)?
+        let old: Option<std.json.Value> = try std.json.decode<std.json.Value>(prior)
+        let fresh: Option<std.json.Value> = try std.json.decode<std.json.Value>(snapshot.messages[index].payload)
+        if !(old is .Some(a) && fresh is .Some(b) && equivalent_json(a, b)) { break }
+        equivalent.push(checked)
+    }
+    (checked + 1, move equivalent)
+}
+
+priv fn equivalent_json(a: std.json.Value, b: std.json.Value) -> bool {
+    if a == b { return true }
+    if a is .List(left) && b is .List(right) {
+        let x = left.view_of()
+        let y = right.view_of()
+        if x.len != y.len { return false }
+        for i in 0..x.len { if !equivalent_json(x[i], y[i]) { return false } }
+        return true
+    }
+    if a is .Object { keys, .. } && b is .Object { keys: right_keys, .. } {
+        // Serde's object map keeps the last member of a repeated name.
+        for key in keys.view_of() {
+            let left: Option<std.json.Value> = try a.get(key)
+            let right: Option<std.json.Value> = try b.get(key)
+            if !(left is .Some(x) && right is .Some(y) && equivalent_json(x, y)) { return false }
+        }
+        for key in right_keys.view_of() {
+            let left: Option<std.json.Value> = try a.get(key)
+            if left.is_none() { return false }
+        }
+        return true
+    }
+    if a is .Number(x) && b is .Number(y) {
+        if !float_number(x.text) && !float_number(y.text) { return false }
+        let left: Option<f64> = try std.num.parse_f64(x.text)
+        let right: Option<f64> = try std.num.parse_f64(y.text)
+        if left is .Some(l) && right is .Some(r) { return l == r && l > -9007199254740992.0 && l < 9007199254740992.0 }
+    }
+    false
+}
+
+priv fn float_number(text: str) -> bool { text.contains(".") || text.contains("e") || text.contains("E") }

@@ -1,0 +1,139 @@
+namespace spool_archive
+
+@derive(std.Json)
+priv struct OutlinePart {
+    kind: str,
+    name: Option<str> = .None,
+    mime: Option<str> = .None,
+    failed: bool = false,
+}
+
+@derive(std.Json)
+priv struct ReadOutline { parts: Option<Vec<OutlinePart>> = .None }
+
+priv struct ActivityHint { priority: u64, text: str }
+
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case", deny_unknown_fields)
+priv enum OutlineMarker {
+    Text,
+    Tool { name: str, failed: bool = false, preview: Option<str> = .None },
+    File { name: Option<str> = .None, mime: Option<str> = .None },
+    Reasoning,
+    Error,
+    Other,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SnapshotOutline {
+    parts: Option<Vec<OutlineMarker>> = .None,
+    agent: Option<str> = .None,
+    model: Option<str> = .None,
+    description: Option<str> = .None,
+    status: Option<str> = .None,
+    reason: Option<str> = .None,
+    preview: Option<str> = .None,
+}
+
+priv fn outline_label(value: Option<str>, limit: u64, allowed: bool) -> bool {
+    if value is .Some(text) { return allowed && text.len() <= limit && !text.contains("\0") }
+    true
+}
+
+priv fn validate_outline(text: str, role: str, prose: u64, tools: u64) fails { ArchiveError } {
+    if text.len() > 4096 || !text.starts_with("{") { fail ArchiveError.InvalidManifest }
+    let outline = std.json.decode<SnapshotOutline>(text) catch { _ => fail ArchiveError.InvalidManifest }
+    if !outline_label(outline.agent, 128, role == "assistant" || role == "agent-switched") ||
+        !outline_label(outline.model, 128, role == "model-switched") ||
+        !outline_label(outline.description, 256, role == "system" || role == "synthetic") ||
+        !outline_label(outline.status, 128, role == "compaction" || role == "shell") ||
+        !outline_label(outline.reason, 128, role == "compaction") ||
+        !outline_label(outline.preview, 163, role == "shell") { fail ArchiveError.InvalidManifest }
+    let .Some(parts) = outline.parts else {
+        if role == "user" || role == "assistant" { fail ArchiveError.InvalidManifest }
+        return
+    }
+    let texts: u64 = 0
+    let calls: u64 = 0
+    for i in 0..parts.len() {
+        match parts[i] {
+            .Text if role == "assistant" => { texts += 1 },
+            .Tool { name, preview, .. } if role == "assistant" && name.len() <= 128 && !name.contains("\0")
+                && outline_label(preview, 163, true) => { calls += 1 },
+            .File { name, mime } if (role == "user" || role == "assistant") &&
+                outline_label(name, 256, true) && outline_label(mime, 128, true) => (),
+            .Reasoning | .Other if role == "assistant" => (),
+            .Error if role == "assistant" && i + 1 == parts.len() => (),
+            _ => fail ArchiveError.InvalidManifest,
+        }
+    }
+    if calls != tools || !((role == "user" && prose <= 1) || (role == "assistant" && texts == prose)) {
+        fail ArchiveError.InvalidManifest
+    }
+}
+
+priv fn read_activity(timeline: Option<str>, outline: Option<str>, tools: bool, empty: bool) -> Vec<str>
+    fails { std.json.Bad } {
+    let entries: Vec<str> = []
+    if timeline is .Some(json) {
+        let cursor = std.json.Cursor.new(json)
+        let remaining: u64 = 4096
+        while cursor.next_elem()? is .Some(item) {
+            let value = std.json.decode_value_bytes(item.raw()?, std.json.MAX_DEPTH)?
+            let text = std.json.encode(value)
+            if text.len() < remaining {
+                remaining -= text.len() + 1
+                entries.push(move text)
+            }
+        }
+        return move entries
+    }
+    let hints: Vec<ActivityHint> = []
+    if outline is .Some(json) {
+        let data = std.json.decode<ReadOutline>(json)?
+        if data.parts is .Some(parts) {
+            for part in parts { track_activity(mut hints, part) }
+        }
+    }
+    let remaining: u64 = 4096
+    for hint in hints {
+        if hint.text.len() < remaining {
+            remaining -= hint.text.len() + 1
+            entries.push(hint.text.clone())
+        }
+    }
+    if hints.is_empty() {
+        if tools { entries.push("{\"kind\":\"tool\"}") }
+        else if empty { entries.push("{\"kind\":\"details\"}") }
+    }
+    move entries
+}
+
+priv fn track_activity(mut hints: Vec<ActivityHint>, part: OutlinePart) {
+    if part.kind == "text" { return }
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("kind", part.kind)
+    if part.kind == "tool" {
+        out.field_opt("name", part.name)
+        if part.failed { out.field_bool("failed", true) }
+    } else if part.kind == "file" {
+        out.field_opt("name", part.name)
+        out.field_opt("mime", part.mime)
+    }
+    out.end_object()
+    let text = std.json.Writer.finish(move out)
+    for hint in hints { if hint.text == text { return } }
+    let priority: u64 = if part.kind == "error" { 2 } else if part.kind == "tool" && part.failed { 1 } else { 0 }
+    if hints.len() == 6 {
+        let remove: Option<u64> = .None
+        for level in 0..priority {
+            for i in 0..hints.len() { if hints[i].priority == level { remove = .Some(i) } }
+            if remove.is_some() { break }
+        }
+        let .Some(index) = remove else { return }
+        let _ = try hints.remove(index)
+    }
+    hints.push(ActivityHint { priority, text: move text })
+}

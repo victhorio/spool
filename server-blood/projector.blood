@@ -1,0 +1,213 @@
+namespace spool_archive
+
+priv struct Timeline {
+    role: str,
+    agent: Option<str>,
+    items: str,
+    tools: Option<str>,
+    discovery: str,
+}
+
+priv enum Projected {
+    Published(Timeline),
+    Invalid,
+    Unsupported,
+    Retry,
+}
+
+priv fn projector_command() -> Option<std.sys.Command> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("SPOOL_TIMELINE_WORKER") is .Some(executable) {
+        if executable.is_empty() { return .None }
+        let child = std.sys.command(executable)
+        child.env = .Some([])
+        return .Some(move child)
+    }
+    if !(std.sys.Fs.exists("scripts/timeline-worker.ts") ?? false) { return .None }
+    let child = std.sys.command("bun")
+    std.sys.arg(mut child, "--no-env-file")
+    std.sys.arg(mut child, "scripts/timeline-worker.ts")
+    .Some(move child)
+}
+
+priv fn maintain_timeline(command: Option<std.sys.Command>)
+    needs { Native, Database, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let .Some(program) = command else { return }
+    while !std.tasks.scope_cancelled() {
+        run_projector(program) catch {
+            _ => {
+                if !std.tasks.scope_cancelled() {
+                    std.sys.Stdio.eprintln("{\"event\":\"timeline_projection_retry\"}")
+                    std.sys.Clock.sleep(std.time.seconds(2))
+                }
+            },
+        }
+    }
+}
+
+priv fn run_projector(command: std.sys.Command)
+    needs { Native, Database, std.sys.Process, std.sys.Clock }
+    fails { ArchiveError, std.Malformed, std.json.Bad, std.sys.IoError } {
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+    defer std.sys.IoChild.abort(move child)
+    while !std.tasks.scope_cancelled() {
+        let count = project_pending(mut child)?
+        if count == 0 { std.sys.Clock.sleep(std.time.millis(250)) }
+    }
+}
+
+priv fn project_pending(mut child: std.sys.IoChild) -> u64
+    needs { Native, Database, std.sys.Clock } fails { ArchiveError, std.Malformed, std.json.Bad, std.sys.IoError } {
+    let result = query("""
+        WITH queued AS MATERIALIZED (
+          SELECT t.source_id,t.session_id,t.message_id,t.payload_hash,t.xmin::text AS queued_version
+          FROM timeline_entries t WHERE t.items IS NULL AND NOT t.invalid_evidence AND NOT t.unsupported
+            AND (t.retry_at IS NULL OR t.retry_at<=now())
+          ORDER BY t.source_id,t.session_id,t.message_id LIMIT 48
+        ), candidates AS (
+          SELECT q.*,CASE WHEN m.detail IS NOT NULL THEN 524288 ELSE coalesce(octet_length(m.payload::text),0) END AS cost
+          FROM queued q JOIN messages m USING (source_id,session_id,message_id)
+        ), sized AS (
+          SELECT *,sum(cost) OVER w AS bytes,row_number() OVER w AS row FROM candidates
+          WINDOW w AS (ORDER BY source_id,session_id,message_id)
+        )
+        SELECT t.source_id::text,t.message_id,m.payload::text,NULL::text,m.detail,m.payload_hash,
+               t.session_id,t.queued_version,s.format,encode(t.payload_hash,'hex')
+        FROM sized t JOIN messages m USING (source_id,session_id,message_id) JOIN sessions s USING (source_id,session_id)
+        WHERE (t.row=1 OR t.bytes<=8388608) AND m.payload_hash=t.payload_hash ORDER BY t.row
+        """, [])?
+    defer Native.clear(result)
+    let count = Native.rows(result).to_u64()
+    if count == 0 { return 0 }
+    let out = std.json.Writer.new()
+    out.begin_array()
+    let retry = false
+    for i in 0..count {
+        if std.tasks.scope_cancelled() { return 0 }
+        let row = i.to_i32()
+        let original: Option<str> = try verified_original(result, row)
+        let status = if original is .Some(payload) {
+            let format = required_text(result, row, 8)?
+            let reply: Option<str> = try projector_reply(mut child, format, payload)
+            if reply is .Some(text) {
+                let parsed: Option<Timeline> = try parse_timeline(text)
+                if parsed is .Some(data) { Projected.Published(data.clone()) } else { Projected.Unsupported }
+            } else { Projected.Retry }
+        } else { Projected.Invalid }
+        out.begin_object()
+        out.field_str("source", required_text(result, row, 0)?)
+        out.field_str("id", required_text(result, row, 1)?)
+        out.field_str("session", required_text(result, row, 6)?)
+        out.field_str("queued_version", required_text(result, row, 7)?)
+        out.field_str("hash", required_text(result, row, 9)?)
+        out.field_bool("invalid", status is .Invalid)
+        out.field_bool("unsupported", status is .Unsupported)
+        retry = status is .Retry
+        out.field_bool("retry", retry)
+        if status is .Published(timeline) {
+            out.field_str("role", timeline.role)
+            out.field("agent", timeline.agent)
+            out.field_raw("items", timeline.items)?
+            if timeline.tools is .Some(tools) { out.field_raw("tools", tools)? }
+            out.field_str("discovery", timeline.discovery)
+        }
+        out.end_object()
+        if retry || out.len() >= 8 * 1024 * 1024 { break }
+    }
+    out.end_array()
+    Native.clear(query("""
+        UPDATE timeline_entries t SET role=p.role,agent=p.agent,items=p.items,tools=p.tools,
+          discovery_text=p.discovery,invalid_evidence=p.invalid,unsupported=p.unsupported,
+          retry_at=CASE WHEN p.retry THEN now()+interval '1 minute' END
+        FROM json_to_recordset($1::json) AS p(source uuid,session text,id text,hash text,queued_version text,
+          role text,agent text,items jsonb,tools jsonb,discovery text,invalid bool,unsupported bool,retry bool)
+        WHERE (t.source_id,t.session_id,t.message_id,t.payload_hash)=(p.source,p.session,p.id,decode(p.hash,'hex'))
+          AND t.items IS NULL AND t.xmin=p.queued_version::xid AND NOT t.invalid_evidence AND NOT t.unsupported
+        """, [std.json.Writer.finish(move out)])?)
+    if retry { fail ArchiveError.OutputClosed }
+    count
+}
+
+priv fn projector_reply(mut child: std.sys.IoChild, format: str, payload: str) -> str
+    needs { std.sys.Clock } fails { ArchiveError, std.Malformed, std.sys.IoError } {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.field_str("format", format)
+    writer.field_str("payload", payload)
+    writer.end_object()
+    let request = std.json.Writer.finish(move writer)
+    request.push("\n")
+    let input: [u8] = request
+    let deadline = std.sys.Clock.now() + 20 * 1000 * 1000 * 1000
+    let at: u64 = 0
+    while at < request.len() {
+        if std.tasks.scope_cancelled() || std.sys.Clock.now() >= deadline { fail ArchiveError.OutputClosed }
+        at += child.write_some(input[at..input.len]) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { std.sys.Clock.sleep(std.time.millis(1)); 0 },
+            _ => fail ArchiveError.OutputClosed,
+        }
+    }
+    let response = std.bytes.Bytes.new()
+    while !std.tasks.scope_cancelled() {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail ArchiveError.OutputClosed }
+        let start = response.len()
+        let read = child.read_stdout_within(mut response, deadline - now)?
+        if read == 0 || response.len() > SNAPSHOT_LIMIT { fail ArchiveError.OutputClosed }
+        let newline = std.bytes.find_byte(response.view_of(), start, response.len(), '\n')
+        if newline < response.len() {
+            if newline + 1 != response.len() { fail ArchiveError.OutputClosed }
+            return std.bytes.to_str(response.view_of()[0..newline])?
+        }
+    }
+    fail ArchiveError.OutputClosed
+}
+
+priv fn parse_timeline(text: str) -> Timeline fails { ArchiveError, std.Malformed, std.json.Bad } {
+    let root = std.json.Cursor.new(text)
+    let checked = root
+    checked.skip_value()?
+    if !checked.at_end() || (root.get_field("unsupported")? is .Some(value) && value.as_bool()?) {
+        fail ArchiveError.InvalidEvidence
+    }
+    let role = root.field("role")?.as_str()?
+    let agent: Option<str> = if root.get_field("agent")? is .Some(value) { nullable_string(value)? } else { .None }
+    if role.len() > 256 || role.contains("\0") || (agent is .Some(value) && value.contains("\0")) { fail ArchiveError.InvalidEvidence }
+    let items = root.field("items")?
+    let discovery = project_items(items)?
+    let tools: Option<str> = .None
+    if root.get_field("tools")? is .Some(value) {
+        let valid: Option<str> = try project_items(value)
+        if valid.is_some() { tools = .Some(std.bytes.to_str(value.raw()?)?) }
+    }
+    Timeline { role: move role, agent: move agent, items: std.bytes.to_str(items.raw()?)?,
+        tools: move tools, discovery: move discovery }
+}
+
+priv fn project_items(value: std.json.Cursor) -> str fails { ArchiveError, std.json.Bad } {
+    let items = value
+    let discovery = ""
+    while items.next_elem()? is .Some(item) {
+        let kind = item.field("kind")?.as_str()?
+        if kind.contains("\0") { fail ArchiveError.InvalidEvidence }
+        let fields = item
+        while fields.next_field()? is .Some(field) {
+            if field.key_str()?.contains("\0") { fail ArchiveError.InvalidEvidence }
+            let data = field.value
+            if field.key_eq("text") {
+                let text = data.as_str()?
+                if text.contains("\0") { fail ArchiveError.InvalidEvidence }
+                if !discovery.is_empty() { discovery.push("\n") }
+                discovery.push(text)
+            } else if field.key_eq("part") {
+                if data.as_u64()? > 2147483647 { fail ArchiveError.InvalidEvidence }
+            } else {
+                match data.kind()? {
+                    .Str => { if data.as_str()?.contains("\0") { fail ArchiveError.InvalidEvidence } },
+                    .Object | .Array => fail ArchiveError.InvalidEvidence,
+                    _ => (),
+                }
+            }
+        }
+    }
+    move discovery
+}

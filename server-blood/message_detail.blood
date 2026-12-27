@@ -1,0 +1,60 @@
+namespace spool_archive
+
+priv fn message_detail(pairs: [(str, str)]) -> str
+    needs { Native, Database } fails { ArchiveError, std.Malformed, std.json.Bad } {
+    let source = required_param(pairs, "source")?
+    let session = required_param(pairs, "session")?
+    let .Some(pin) = request_revision(.Some(required_param(pairs, "revision")?))? else { fail ArchiveError.Malformed }
+    let revision = "$pin"
+    let index = std.num.parse_i64(required_param(pairs, "index")?) ?? 0
+    if !valid_source(source) || !valid_id(session) || index <= 0 || index > 2147483647 {
+        fail ArchiveError.Malformed
+    }
+    let result = query("""
+        SELECT s.revision::text, m.position::text, m.payload::text, NULL::text, m.detail, m.payload_hash
+        FROM sessions s LEFT JOIN messages m
+          ON m.source_id=s.source_id AND m.session_id=s.session_id AND m.position=$4::int AND s.revision=$3::bigint
+        WHERE s.source_id=$1::uuid AND s.session_id=$2 AND s.deleted_at IS NULL
+        """, [move source, move session, revision.clone(), "${index - 1}"])?
+    defer Native.clear(result)
+    if Native.rows(result) == 0 { fail ArchiveError.Missing }
+    let current = required_text(result, 0, 0)?
+    if current != revision { fail ArchiveError.RevisionConflict(move current) }
+    if Native.cell_size(result, 0, 1) < 0 { fail ArchiveError.Missing }
+    verified_original(result, 0)?
+}
+
+priv fn verified_original(result: u64, row: i32) -> str
+    needs { Native } fails { ArchiveError, std.Malformed, std.json.Bad } {
+    let evidence = read_evidence(result, row)?
+    let .Some(hash) = read_cell(result, row, 5) else { fail ArchiveError.InvalidEvidence }
+    verify_sha256(evidence.original, hash)?
+    let cursor = std.json.Cursor.new(evidence.original)
+    cursor.skip_value()?
+    if !cursor.at_end() { fail ArchiveError.InvalidEvidence }
+    let Evidence { original, .. } = move evidence
+    move original
+}
+
+priv fn required_param(query: [(str, str)], name: str) -> str fails { ArchiveError } {
+    let .Some(found) = optional_param(query, name)? else { fail ArchiveError.Malformed }
+    move found
+}
+
+priv fn optional_param(query: [(str, str)], name: str) -> Option<str> fails { ArchiveError } {
+    let value: Option<str> = .None
+    for (key, item) in query {
+        if key == name {
+            if value.is_some() { fail ArchiveError.Malformed }
+            value = .Some(item.clone())
+        }
+    }
+    move value
+}
+
+priv fn query_limit(query: [(str, str)], default_limit: u64, max: u64) -> u64 fails { ArchiveError } {
+    let .Some(text) = optional_param(query, "limit")? else { return default_limit }
+    let limit = std.num.parse_u64(text) ?? 0
+    if limit == 0 || limit > max { fail ArchiveError.Malformed }
+    limit
+}

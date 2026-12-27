@@ -1,0 +1,220 @@
+namespace spool_archive
+
+priv const MAX_ASSERTION: u64 = 16 * 1024
+priv const MAX_KEY_SET: u64 = 64 * 1024
+priv const REFRESH_INTERVAL: u64 = 30 * 1000 * 1000 * 1000
+priv const KEY_AGE: u64 = 60 * 60 * 1000 * 1000 * 1000
+priv const CLOCK_LEEWAY: i64 = 30
+
+priv struct AccessConfig {
+    issuer: str,
+    audience: str,
+}
+
+priv fn access_config(issuer: str, audience: str) -> AccessConfig fails { std.Malformed, ArchiveError } {
+    let url = std.url.parse(issuer)?
+    let loopback = url.host == "127.0.0.1" || url.host == "[::1]"
+    if !(url.scheme == "https" || (url.scheme == "http" && loopback)) || url.host.is_empty() ||
+        url.path != "/" || !url.userinfo.is_empty() || url.query.is_some() || url.fragment.is_some() ||
+        audience.is_empty() || audience.len() > 256 {
+        fail ArchiveError.Malformed
+    }
+    for i in 0..audience.len() {
+        let byte = audience.byte(i)
+        if !(byte >= '0' && byte <= '9') && !(byte >= 'a' && byte <= 'z') && !(byte >= 'A' && byte <= 'Z') {
+            fail ArchiveError.Malformed
+        }
+    }
+    AccessConfig { issuer: url.origin(), audience: audience.clone() }
+}
+
+@derive(std.Json)
+priv struct AccessHeader {
+    alg: str,
+    kid: str,
+}
+
+@derive(std.Json)
+priv struct AccessClaims {
+    iss: str,
+    aud: std.json.Value,
+    exp: i64,
+    nbf: Option<i64> = .None,
+}
+
+@derive(std.Json)
+priv struct PublicKey {
+    kid: str,
+    kty: str,
+    n: Option<str> = .None,
+    e: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct KeyDocument {
+    keys: Vec<PublicKey>,
+}
+
+priv struct SigningKey {
+    id: str,
+    modulus: Vec<u8>,
+    exponent: Vec<u8>,
+}
+
+priv struct KeyCache {
+    keys: Vec<SigningKey> = [],
+    fetched_at: Option<u64> = .None,
+    attempted_at: Option<u64> = .None,
+    unavailable: bool = true,
+}
+
+priv enum KeyLookup {
+    Cached(SigningKey),
+    Refresh(Option<SigningKey>),
+    Unknown,
+    Unavailable,
+}
+
+priv shareable service ReaderAccess {
+    fn enabled() -> bool
+    fn require(req: http.Request) fails { ArchiveError }
+}
+
+priv layer CloudflareAccess(config: Option<AccessConfig>, cache: std.sync.Shared<std.sync.Mutex<KeyCache>>): ReaderAccess
+    needs { Native, std.sys.Clock } {
+    fn enabled() -> bool { config.is_some() }
+
+    fn require(req: http.Request) fails { ArchiveError } {
+        let .Some(settings) = config else { fail ArchiveError.Missing }
+        if !trusted_reader_origin(req) { fail ArchiveError.ForbiddenOrigin }
+        if header_count(req, "cf-access-jwt-assertion") != 1 { fail ArchiveError.Forbidden }
+        let .Some(assertion) = req.header("cf-access-jwt-assertion") else { fail ArchiveError.Forbidden }
+        verify_assertion(settings, cache, assertion)?
+    }
+}
+
+priv fn trusted_reader_origin(req: http.Request) -> bool {
+    let path = std.bytes.to_str(req.path()) ?? return false
+    if path != "/api" && !path.starts_with("/api/") { return true }
+    if header_count(req, "sec-fetch-site") > 1 || header_count(req, "origin") > 1 { return false }
+    if req.header("sec-fetch-site") is .Some(site) && site != "same-origin" && site != "none" { return false }
+    if header_count(req, "origin") == 0 { return true }
+    let .Some(origin) = req.header("origin") else { return false }
+    let .Some(host) = req.header("host") else { return false }
+    header_count(req, "host") == 1 && (origin == "https://$host" || origin == "http://$host")
+}
+
+priv fn verify_assertion(config: AccessConfig, cache: std.sync.Shared<std.sync.Mutex<KeyCache>>, assertion: str)
+    needs { Native, std.sys.Clock } fails { ArchiveError } {
+    if assertion.len() > MAX_ASSERTION { fail ArchiveError.Forbidden }
+    let parts = assertion.split(".")
+    if parts.len() != 3 { fail ArchiveError.Forbidden }
+    let head = decode_claims<AccessHeader>(parts[0])?
+    if head.alg != "RS256" || head.kid.is_empty() { fail ArchiveError.Forbidden }
+    let key = lookup_key(config, cache, head.kid)?
+    let signature = std.enc.base64_decode_vec(parts[2], .UrlNoPad) catch {
+        _ => fail ArchiveError.Forbidden,
+    }
+    let signed = assertion[0..assertion.len() - parts[2].len() - 1]
+    if Native.verify_rs256(key.modulus, key.exponent, signed, signature) != 1 { fail ArchiveError.Forbidden }
+    let claims = decode_claims<AccessClaims>(parts[1])?
+    let now = std.time.wall_ns() / 1_000_000_000
+    if claims.iss != config.issuer || !contains_audience(claims.aud, config.audience) ||
+        claims.exp <= now - CLOCK_LEEWAY || (claims.nbf is .Some(start) && start > now + CLOCK_LEEWAY) {
+        fail ArchiveError.Forbidden
+    }
+}
+
+priv fn decode_claims<T: std.Json>(segment: str) -> T fails { ArchiveError } {
+    let bytes = std.enc.base64_decode_vec(segment, .UrlNoPad) catch { _ => fail ArchiveError.Forbidden }
+    let text = std.Vec.into_str(move bytes) catch { _ => fail ArchiveError.Forbidden }
+    std.json.decode<T>(text) catch { _ => fail ArchiveError.Forbidden }
+}
+
+priv fn contains_audience(value: std.json.Value, audience: str) -> bool {
+    if value is .Str(text) { return text == audience }
+    let .List(values) = value else { return false }
+    let found = false
+    for item in values.view_of() {
+        let .Str(text) = item else { return false }
+        if text == audience { found = true }
+    }
+    found
+}
+
+priv fn lookup_key(config: AccessConfig, cache: std.sync.Shared<std.sync.Mutex<KeyCache>>, id: str) -> SigningKey
+    needs { Native, std.sys.Clock } fails { ArchiveError } {
+    let now = std.sys.Clock.now()
+    let decision = cache.with_mutex { mut current =>
+        let key = find_key(current.keys, id)
+        if key.is_some() && (current.fetched_at is .Some(time) && (time > now || now - time < KEY_AGE)) {
+            let .Some(cached) = move key else { return KeyLookup.Unknown }
+            return KeyLookup.Cached(move cached)
+        }
+        if current.attempted_at is .Some(time) {
+            if time > now || now - time < REFRESH_INTERVAL {
+                if move key is .Some(cached) { return KeyLookup.Cached(move cached) }
+                return if current.unavailable { KeyLookup.Unavailable } else { KeyLookup.Unknown }
+            }
+        }
+        current.attempted_at = .Some(now)
+        KeyLookup.Refresh(move key)
+    }
+    match move decision {
+        .Cached(key) => move key,
+        .Unknown => fail ArchiveError.Forbidden,
+        .Unavailable => fail ArchiveError.AccessUnavailable,
+        .Refresh(previous) => refresh_keys(config, cache, id, previous)?,
+    }
+}
+
+priv fn refresh_keys(config: AccessConfig, cache: std.sync.Shared<std.sync.Mutex<KeyCache>>, id: str, previous: Option<SigningKey>)
+    -> SigningKey needs { Native, std.sys.Clock } fails { ArchiveError } {
+    let updated: Option<Vec<SigningKey>> = try fetch_keys(config.issuer)
+    let .Some(keys) = move updated else {
+        cache.with_mutex { mut current => current.unavailable = true }
+        let .Some(cached) = previous else { fail ArchiveError.AccessUnavailable }
+        return cached.clone()
+    }
+    let selected = find_key(keys, id)
+    let fetched = std.sys.Clock.now()
+    cache.with_mutex { mut current =>
+        current.keys = move keys
+        current.fetched_at = .Some(fetched)
+        current.unavailable = false
+    }
+    let .Some(key) = move selected else { fail ArchiveError.Forbidden }
+    move key
+}
+
+priv fn find_key(keys: [SigningKey], id: str) -> Option<SigningKey> {
+    for key in keys {
+        if key.id == id { return .Some(key.clone()) }
+    }
+    .None
+}
+
+priv fn fetch_keys(issuer: str) -> Vec<SigningKey> needs { Native } fails { ArchiveError, std.Malformed, std.json.Bad } {
+    let response = Vec.filled<u8>(MAX_KEY_SET, 0)
+    let length = provide { std.mem.Arena } {
+        Native.fetch_keys(std.ffi.CStr.from_str("$issuer/cdn-cgi/access/certs")?, mut response)
+    }
+    if length <= 0 { fail ArchiveError.AccessUnavailable }
+    response.truncate(length.to_u64())
+    let doc = std.json.decode<KeyDocument>(std.Vec.into_str(move response)?)?
+    let keys: Vec<SigningKey> = []
+    for key in doc.keys {
+        if key.kty != "RSA" || key.kid.is_empty() { continue }
+        let .Some(n) = key.n else { continue }
+        let .Some(e) = key.e else { continue }
+        let modulus: Option<Vec<u8>> = try std.enc.base64_decode_vec(n, .UrlNoPad)
+        let exponent: Option<Vec<u8>> = try std.enc.base64_decode_vec(e, .UrlNoPad)
+        if move modulus is .Some(n_bytes) && move exponent is .Some(e_bytes) {
+            if n_bytes.len() >= 256 && n_bytes.len() <= 1024 && !e_bytes.is_empty() && e_bytes.len() <= 8 {
+                keys.push(SigningKey { id: key.kid.clone(), modulus: move n_bytes, exponent: move e_bytes })
+            }
+        }
+    }
+    if keys.is_empty() { fail ArchiveError.AccessUnavailable }
+    move keys
+}

@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+
+# Blood 0.0.22 scrubs CPATH and confines manifest paths. Homebrew's
+# client libraries can live in keg-only directories.
+pg_include=$(pg_config --includedir)
+pg_lib=$(pg_config --libdir)
+openssl=$(brew --prefix openssl@3)
+exec clang "-I$pg_include" "-I$openssl/include" "-L$pg_lib" "-L$openssl/lib" "$@"

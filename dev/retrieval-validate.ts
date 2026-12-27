@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
-import { chmod, mkdir, mkdtemp, realpath, rm } from "node:fs/promises"
+import { chmod, mkdtemp, realpath, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
 import path from "node:path"
 import { isDeepStrictEqual } from "node:util"
 import type { JsonValue, SessionTransferData } from "@opencode/client"
@@ -18,9 +19,7 @@ interface Searched { session: string; parent_session: string | null; revision: s
 interface Read { session: string; parent_session: string | null; url: string; revision: string; messages: { index: number; id: string; role: string; text: string; offset_bytes: number; total_bytes: number; url: string; activity?: Record<string, JsonValue>[] }[]; next_cursor: string | null }
 
 const repository = path.resolve(import.meta.dir, "..")
-const local = path.join(repository, ".local")
-await mkdir(local, { recursive: true })
-const root = await realpath(await mkdtemp(path.join(local, "r-")))
+const root = await realpath(await mkdtemp(path.join(tmpdir(), "sr-")))
 await chmod(root, 0o700)
 const runtime = new RetrievalRuntime(root, repository)
 const releaseSignals = runtime.handleSignals()
@@ -157,7 +156,7 @@ try {
   const aliases = JSON.parse(await runtime.sql("SELECT json_object_agg(id, alias) FROM sources"))
   assert.equal(aliases[primary.source_id], primary.alias)
   assert.equal(aliases[secondary.source_id], secondary.alias)
-  pass("actual OpenCode capture → Rust ingestion → PostgreSQL; source aliases registered and repository identity shared across checkout/worktree/clone")
+  pass("actual OpenCode capture → Blood ingestion → PostgreSQL; source aliases registered and repository identity shared across checkout/worktree/clone")
 
   const listed = await first.client.rpc.call({ rpcID: "spool-retrieval-fixture", method: "tools", input: {}, location: location(first) })
   for (const name of Object.values(names)) assert.ok(listed.output.some((tool: { id: string }) => tool.id === name), `${name} is not registered`)
@@ -250,7 +249,10 @@ try {
 
   let page = await tool<Read>(first, "read", { session: reference, revision: found.revision, start: 3, end: 4, include_details: true })
   const staleCursor = page.next_cursor
-  assert.ok(staleCursor, "Long synthetic message must require continuation")
+  assert.ok(staleCursor, `Long synthetic message must require continuation: ${JSON.stringify({
+    error: (page as Read & { error?: object }).error,
+    messages: page.messages?.map(({ index, offset_bytes, total_bytes }) => ({ index, offset_bytes, total_bytes })),
+  })}`)
   const reconstructed = new Map<number, { text: string; total: number }>()
   for (let pages = 0; ; pages++) {
     assert.ok(pages < 100, "Read cursor did not terminate")
@@ -406,7 +408,7 @@ try {
   delivery.stop()
   await runtime.stopServer()
   await error("read", { session: reference }, "reader_unavailable")
-  pass("a stopped real Rust server returns reader_unavailable rather than fabricated evidence")
+  pass("a stopped Blood server returns reader_unavailable rather than fabricated evidence")
   passed = true
 } catch (error) {
   console.error(`Retrieval validation ${runtime.signal.aborted ? "interrupted" : "failed"}; synthetic logs retained in ${root}`)

@@ -1,0 +1,217 @@
+namespace spool_archive
+
+priv enum DeliveryWait {
+    Poll { source: str, model_selection: bool },
+    Start { source: str, id: str },
+}
+
+priv struct WaitingDelivery {
+    request: u64,
+    job: DeliveryWait,
+    until: u64,
+    next: u64,
+    generation: u64,
+    body: Option<str> = .None,
+    offset: u64 = 0,
+    failed: bool = false,
+}
+
+priv struct DeliveryQueue {
+    generation: u64 = 0,
+    pending: Vec<WaitingDelivery> = [],
+}
+
+priv shareable service DeliveryWaits {
+    fn add(request: u64, move job: DeliveryWait, until: u64, next: u64, generation: u64) -> bool
+    fn close(request: u64)
+    fn pull(request: u64, mut out: std.bytes.Bytes) -> http.PullStep
+    fn queued(source: str)
+    fn acknowledged(ids: [str])
+    fn generation() -> u64
+}
+
+priv layer WaitForDeliveries(queue: std.sync.Shared<std.sync.Mutex<DeliveryQueue>>): DeliveryWaits {
+    fn add(request: u64, move job: DeliveryWait, until: u64, next: u64, generation: u64) -> bool {
+        queue.with_mutex { mut state =>
+            if state.pending.len() >= 64 { return false }
+            let due = if state.generation == generation { next } else { 0 }
+            state.pending.push(WaitingDelivery { request, job: job.clone(), until, next: due, generation: state.generation })
+            true
+        }
+    }
+
+    fn close(request: u64) {
+        queue.with_mutex { mut state =>
+            for i in 0..state.pending.len() {
+                if state.pending[i].request == request {
+                    let _removed: Option<WaitingDelivery> = try state.pending.swap_remove(i)
+                    return
+                }
+            }
+        }
+    }
+
+    fn pull(request: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+        queue.with_mutex { mut state =>
+            for i in 0..state.pending.len() {
+                if state.pending[i].request != request { continue }
+                if state.pending[i].failed { return .Abort }
+                if state.pending[i].body is .Some(text) {
+                    let bytes: [u8] = text
+                    let offset = state.pending[i].offset
+                    if offset == bytes.len { return .Done }
+                    let end = std.num.min(offset + 64 * 1024, bytes.len)
+                    out.push_bytes(bytes[offset..end])
+                    state.pending[i].offset = end
+                    return .More
+                }
+                return .Wait
+            }
+            .Abort
+        }
+    }
+
+    fn queued(source: str) {
+        queue.with_mutex { mut state =>
+            state.generation += 1
+            for i in 0..state.pending.len() {
+                if state.pending[i].job is .Poll { source: target, .. } && target == source {
+                    state.pending[i].generation = state.generation
+                    state.pending[i].next = 0
+                }
+            }
+        }
+    }
+    fn acknowledged(ids: [str]) {
+        queue.with_mutex { mut state =>
+            state.generation += 1
+            for i in 0..state.pending.len() {
+                if state.pending[i].job is .Start { id, .. } {
+                    for acknowledged in ids {
+                        if acknowledged != id { continue }
+                        state.pending[i].generation = state.generation
+                        state.pending[i].next = 0
+                        break
+                    }
+                }
+            }
+        }
+    }
+    fn generation() -> u64 { queue.with_mutex { mut state => state.generation } }
+}
+
+priv fn delivery_wait(meta: http.RequestMeta, move job: DeliveryWait, until: u64, next: u64, generation: u64)
+    -> http.Outcome needs { DeliveryWaits } fails { ArchiveError } {
+    let head = json_head()?
+    if !DeliveryWaits.add(meta.request_id, move job, until, next, generation) {
+        fail ArchiveError.Http { status: 503, code: "busy" }
+    }
+    .Pull { head: move head, flight: http.FlightId.new(meta.request_id) }
+}
+
+priv fn delivery_worker(queue: std.sync.Shared<std.sync.Mutex<DeliveryQueue>>, wake: http.ServerHandle)
+    needs { Native, Database, std.sys.Clock, std.sys.Stdio } {
+    let cleanup_at: u64 = 0
+    while !std.tasks.scope_cancelled() {
+        let now = std.sys.Clock.now()
+        if now >= cleanup_at {
+            cleanup_deliveries() catch { _ => std.sys.Stdio.eprintln("{\"event\":\"delivery_cleanup_failed\"}") }
+            cleanup_at = now + 60 * 1000000000
+        }
+        let jobs: Vec<WaitingDelivery> = queue.with_mutex { mut state =>
+            // A client can disconnect just before a worker registers its wait.
+            // Reap that entry even if there is no response left to close.
+            let i = 0u64
+            while i < state.pending.len() {
+                if now > state.pending[i].until + 60 * 1000000000 {
+                    let _removed: Option<WaitingDelivery> = try state.pending.swap_remove(i)
+                } else { i += 1 }
+            }
+            let ready: Vec<WaitingDelivery> = []
+            for item in state.pending {
+                if !item.failed && item.body.is_none() && item.next <= now {
+                    ready.push(WaitingDelivery { request: item.request, job: item.job.clone(),
+                        until: item.until, next: item.next, generation: item.generation })
+                }
+            }
+            move ready
+        }
+        for item in jobs {
+            let checked = std.sys.Clock.now()
+            let answer: Option<PollResult> = try recheck_delivery(item.job, checked >= item.until)
+            let ready = queue.with_mutex { mut state =>
+                for i in 0..state.pending.len() {
+                    if state.pending[i].request != item.request { continue }
+                    if answer is .Some(result) {
+                        state.pending[i].body = result.json.clone()
+                        if state.pending[i].generation == item.generation {
+                            state.pending[i].next = std.num.min(item.until, checked + result.retry_ns)
+                        }
+                        return result.json.is_some()
+                    }
+                    state.pending[i].failed = true
+                    return true
+                }
+                false
+            }
+            if ready { wake.wake() }
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+priv fn recheck_delivery(job: DeliveryWait, expired: bool) -> PollResult
+    needs { Native, Database } fails { ArchiveError, std.Malformed, std.Overflow } {
+    match job {
+        .Poll { source, model_selection } => {
+            let result = collect_delivery(source, model_selection)?
+            if expired && result.json.is_none() { result.json = .Some("{\"commands\":[]}") }
+            move result
+        },
+        .Start { source, id } => {
+            let receipt = delivery_receipt(source, id)?
+            let body: Option<str> = if expired || receipt.state != "queued" { .Some(receipt.json.clone()) } else { .None }
+            PollResult { json: move body, retry_ns: 12 * 1000000000 }
+        },
+    }
+}
+
+priv fn delivery_request(req: http.Request, meta: http.RequestMeta, source: str) -> http.Outcome
+    needs { Native, Database, DeliveryWaits, std.sys.Clock } fails { ArchiveError, std.Malformed, std.Overflow } {
+    if meta.route_id == DELIVERY_STATUS {
+        let receipt = delivery_receipt(source, delivery_uuid(route_param(req, 0)?)?)?
+        return .Reply(json_response(200, receipt.json.clone()))
+    }
+    let body = json_body(req, request_body_limit(meta))?
+    if meta.route_id == DELIVERY_MACHINES {
+        let input = std.json.decode<MachineLookup>(body) catch { _ => fail ArchiveError.Malformed }
+        return .Reply(json_response(200, machine_lookup(source, input)?))
+    }
+    if meta.route_id == OWNER_MESSAGE {
+        let input = std.json.decode<OwnerMessage>(body) catch { _ => fail ArchiveError.Malformed }
+        return .Reply(json_response(200, owner_message(input)?))
+    }
+    if meta.route_id == DELIVERY_MESSAGE {
+        let input = std.json.decode<MachineMessage>(body) catch { _ => fail ArchiveError.Malformed }
+        let receipt = machine_message(source, input)?
+        return .Reply(json_response(200, receipt.json.clone()))
+    }
+    if meta.route_id == DELIVERY_START {
+        let input = std.json.decode<MachineStart>(body) catch { _ => fail ArchiveError.Malformed }
+        let id = delivery_uuid(input.id)?
+        let before = DeliveryWaits.generation()
+        let receipt = machine_start(source, input, id)?
+        if receipt.state != "queued" { return .Reply(json_response(200, receipt.json.clone())) }
+        let now = std.sys.Clock.now()
+        let until = now + 12 * 1000000000
+        return delivery_wait(meta, .Start { source: source.clone(), id: move id }, until, until, before)?
+    }
+    let poll = std.json.decode<MachinePoll>(body) catch { _ => fail ArchiveError.Malformed }
+    delivery_heartbeat(source, poll)?
+    let before = DeliveryWaits.generation()
+    let commands = collect_delivery(source, poll.model_selection)?
+    if commands.json is .Some(value) { return .Reply(json_response(200, value.clone())) }
+    let now = std.sys.Clock.now()
+    return delivery_wait(meta, .Poll { source: source.clone(), model_selection: poll.model_selection },
+        now + 25 * 1000000000, now + commands.retry_ns, before)?
+}

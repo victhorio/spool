@@ -1,0 +1,139 @@
+namespace spool_archive
+
+priv const CODE_ALPHABET: str = "BCDFGHJKLMNPQRSTVWXZ"
+priv const DEVICE_BODY: u64 = 1024
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DeviceToken { device_code: str }
+
+priv fn request_device_code(body: str) -> str
+    needs { Native, Database, std.sys.Random } fails { ArchiveError, std.Malformed, std.Overflow } {
+    let input = std.json.decode<SourceAlias>(body) catch { _ => fail ArchiveError.Malformed }
+    if !valid_alias(input.alias) { fail ArchiveError.Malformed }
+    let secret = source_secret()?
+    let connection = Database.acquire()?
+    defer Database.release(connection)
+    execute_on(connection, "BEGIN")?
+    execute_on(connection, "SELECT pg_advisory_xact_lock(hashtext('spool.device_logins'))")?
+    execute_on(connection, "DELETE FROM device_logins WHERE created_at<now()-interval '1 day'")?
+    let counts = query_on(connection, """
+        SELECT EXISTS (SELECT 1 FROM sources WHERE alias=$1)::text,
+          EXISTS (SELECT 1 FROM device_logins WHERE alias=$1 AND source_id IS NULL
+            AND expires_at>now() AND approved IS NOT false)::text,
+          (SELECT count(*)::text FROM device_logins WHERE decided_at IS NULL AND expires_at>now())
+        """, [input.alias.clone()])?
+    defer Native.clear(counts)
+    if required_text(counts, 0, 0)? == "true" { fail ArchiveError.Http { status: 409, code: "source_alias_conflict" } }
+    if required_text(counts, 0, 1)? == "true" { fail ArchiveError.Http { status: 409, code: "login_pending" } }
+    if std.num.parse_u64(required_text(counts, 0, 2)?)? >= 5 {
+        fail ArchiveError.Http { status: 429, code: "too_many_pending" }
+    }
+    for _ in 0..3 {
+        let code = ""
+        for _ in 0..8 {
+            let index = std.rand.below(20) catch { _ => fail ArchiveError.DigestFailed }
+            code.push(CODE_ALPHABET[index..index + 1])
+        }
+        let saved = query_on(connection, """
+            INSERT INTO device_logins (device_code_hash,user_code,alias,expires_at)
+            VALUES (decode($1,'hex'),$2,$3,now()+interval '600 seconds')
+            ON CONFLICT (user_code) DO NOTHING RETURNING user_code
+            """, [secret.hash.clone(), code.clone(), input.alias.clone()])?
+        defer Native.clear(saved)
+        if Native.rows(saved) == 1 {
+            execute_on(connection, "COMMIT")?
+            return "{\"device_code\":\"${secret.encoded}\",\"user_code\":\"${display_code(code)}\",\"expires_in\":600,\"interval\":5}"
+        }
+    }
+    fail ArchiveError.Http { status: 503, code: "try_again" }
+}
+
+priv fn collect_device_token(body: str) -> str
+    needs { Native, Database, std.sys.Random } fails { ArchiveError, std.Malformed } {
+    let input = std.json.decode<DeviceToken>(body) catch { _ => fail ArchiveError.Malformed }
+    let secret = std.enc.base64_decode_vec(input.device_code, .UrlNoPad)?
+    defer std.crypto.Wipe.wipe_in_place(mut secret)
+    if secret.len() != 32 { fail ArchiveError.Malformed }
+    let hash = snapshot_hash(secret)?
+    let connection = Database.acquire()?
+    defer Database.release(connection)
+    execute_on(connection, "BEGIN")?
+    let result = query_on(connection, """
+        SELECT alias,(expires_at<=now())::text,approved::text,source_id::text
+        FROM device_logins WHERE device_code_hash=decode($1,'hex') FOR UPDATE
+        """, [hash.clone()])?
+    defer Native.clear(result)
+    if Native.rows(result) != 1 || Native.cell_size(result, 0, 3) >= 0 {
+        fail ArchiveError.Http { status: 400, code: "invalid_device_code" }
+    }
+    let approved = read_text(result, 0, 2)?
+    if approved is .Some("false") { fail ArchiveError.Http { status: 400, code: "access_denied" } }
+    if required_text(result, 0, 1)? == "true" { fail ArchiveError.Http { status: 400, code: "expired_token" } }
+    if approved.is_none() { fail ArchiveError.Http { status: 400, code: "authorization_pending" } }
+    let alias = required_text(result, 0, 0)?
+    let token = source_secret()?
+    let created = query_on(connection, """
+        INSERT INTO sources (id,label,token_hash,alias) VALUES (gen_random_uuid(),$1,decode($2,'hex'),$1)
+        ON CONFLICT (alias) DO NOTHING RETURNING id::text
+        """, [alias.clone(), token.hash.clone()])?
+    defer Native.clear(created)
+    if Native.rows(created) == 0 { fail ArchiveError.Http { status: 409, code: "source_alias_conflict" } }
+    let id = required_text(created, 0, 0)?
+    Native.clear(query_on(connection, """
+        UPDATE device_logins SET source_id=$2::uuid WHERE device_code_hash=decode($1,'hex')
+        """, [move hash, id.clone()])?)
+    execute_on(connection, "COMMIT")?
+    credential_json(id, token, .Some(move alias))
+}
+
+priv fn display_code(code: str) -> str { "${code[0..4]}-${code[4..8]}" }
+
+priv fn normalize_code(value: str) -> str fails { ArchiveError } {
+    let code = value.replace("-", "").replace(" ", "")
+    if code.len() != 8 { fail ArchiveError.Malformed }
+    let normalized = code.upper()
+    let allowed: [u8] = CODE_ALPHABET
+    for i in 0..normalized.len() {
+        if std.bytes.find_byte(allowed, 0, allowed.len, normalized.byte(i)) == allowed.len { fail ArchiveError.Malformed }
+    }
+    move normalized
+}
+
+priv fn device_status(code: str, decision: Option<bool>) -> str
+    needs { Native, Database } fails { ArchiveError, std.Malformed } {
+    let normalized = normalize_code(code)?
+    let fields = """
+        user_code,alias,${timestamp_sql("created_at")},${timestamp_sql("expires_at")},
+        CASE WHEN source_id IS NOT NULL THEN 'completed' WHEN approved IS false THEN 'denied'
+             WHEN expires_at<=now() THEN 'expired' WHEN approved IS true THEN 'approved' ELSE 'pending' END
+        """
+    let result = if decision is .Some(approval) {
+        query("""
+            WITH decided AS (
+              UPDATE device_logins SET decided_at=now(),approved=$2::bool,
+                expires_at=CASE WHEN $2::bool THEN now()+interval '600 seconds' ELSE expires_at END
+              WHERE user_code=$1 AND source_id IS NULL AND expires_at>now()
+                AND (decided_at IS NULL OR (approved AND NOT $2::bool)) RETURNING *
+            )
+            SELECT $fields FROM decided
+            """, [normalized.clone(), "$approval"])?
+    } else { query("SELECT $fields FROM device_logins WHERE user_code=$1", [normalized.clone()])? }
+    defer Native.clear(result)
+    if Native.rows(result) == 0 {
+        if decision.is_some() {
+            let _ = device_status(normalized, .None)?
+            fail ArchiveError.Http { status: 409, code: "device_not_pending" }
+        }
+        fail ArchiveError.Missing
+    }
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("user_code", display_code(required_text(result, 0, 0)?))
+    out.field_str("alias", required_text(result, 0, 1)?)
+    out.field_str("created_at", required_text(result, 0, 2)?)
+    out.field_str("expires_at", required_text(result, 0, 3)?)
+    out.field_str("status", required_text(result, 0, 4)?)
+    out.end_object()
+    std.json.Writer.finish(move out)
+}

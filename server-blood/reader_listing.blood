@@ -1,0 +1,325 @@
+namespace spool_archive
+
+@derive(std.Eq, std.Ord)
+priv struct SessionOrder {
+    activity: i64,
+    source: str,
+    id: str,
+}
+
+priv struct RankedSession {
+    key: SessionOrder,
+    metadata: bool,
+}
+
+priv fn reader_listing(pairs: [(str, str)]) -> Vec<str>
+    needs { Native, Database } fails { ArchiveError, std.Malformed, std.Overflow, std.json.Bad } {
+    let limit = query_limit(pairs, 50, 500)?
+    let source = if optional_param(pairs, "source")? is .Some(id) {
+        if !valid_source(id) { fail ArchiveError.Malformed }
+        id.clone()
+    } else { "" }
+    let search = (optional_param(pairs, "q")? ?? "").trim()
+    let terms = search_terms(search)
+    let after: Option<SessionOrder> = if optional_param(pairs, "cursor")? is .Some(token) {
+        .Some(decode_session_cursor(token)?)
+    } else { .None }
+
+    let connection = Database.acquire()?
+    defer Database.release(connection)
+    execute_on(connection, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")?
+    let inventory = rank_inventory(connection, source, after, search.lower(), terms, limit + 1)?
+    let fragments = listing_page(connection, source, inventory, terms, limit)?
+    execute_on(connection, "COMMIT")?
+    move fragments
+}
+
+priv fn search_terms(search: str) -> Vec<str> {
+    if search.len() > 512 || search.contains("\0") { return [] }
+    let terms = std.text.split_whitespace(search)
+    if terms.len() > 16 { return [] }
+    move terms
+}
+
+priv fn decode_session_cursor(token: str) -> SessionOrder fails { ArchiveError, std.Malformed } {
+    let bytes = cursor_bytes(token)?
+    let at: u64 = 1
+    if take_varint(bytes, mut at)? != 0 { fail ArchiveError.Malformed }
+    let activity = bind.unzigzag(take_varint(bytes, mut at)?)
+    let source = take_source(bytes, mut at)?
+    let id = take_string(bytes, mut at)?
+    if at != bytes.len() || !valid_id(id) { fail ArchiveError.Malformed }
+    SessionOrder { activity, source: move source, id: move id }
+}
+
+priv fn encode_session_cursor(key: SessionOrder) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(2)
+    out.push_byte(0)
+    put_varint(mut out, bind.zigzag(key.activity))
+    put_source(mut out, key.source)?
+    put_string(mut out, key.id)
+    std.enc.base64_str(out.view_of(), .UrlNoPad)
+}
+
+priv fn rank_inventory(connection: u64, source: str, after: Option<SessionOrder>, search: str, terms: [str],
+    count: u64) -> Vec<RankedSession> needs { Native } fails { ArchiveError, std.Malformed, std.Overflow } {
+    if search.is_empty() {
+        let activity = if after is .Some(cursor) { "${cursor.activity}" } else { "" }
+        let cursor_source = if after is .Some(cursor) { cursor.source.clone() } else { "" }
+        let cursor_id = if after is .Some(cursor) { cursor.id.clone() } else { "" }
+        Native.clear(query_on(connection, """
+            DECLARE reader_inventory NO SCROLL CURSOR FOR
+            WITH live AS NOT MATERIALIZED (
+              SELECT source_id,session_id,archive_title,info,
+                coalesce(archive_activity,floor(extract(epoch FROM received_at)*1000)::bigint) AS activity
+              FROM sessions WHERE deleted_at IS NULL AND (nullif($1,'') IS NULL OR source_id=nullif($1,'')::uuid)
+            ), recent AS (
+              SELECT source_id,session_id,activity FROM live WHERE archive_title IS NOT NULL
+                AND (nullif($2,'') IS NULL OR (activity,source_id,session_id COLLATE "C")
+                  < (nullif($2,'')::bigint,nullif($3,'')::uuid,$4 COLLATE "C"))
+              ORDER BY activity DESC,source_id DESC,session_id COLLATE "C" DESC LIMIT $5::bigint
+            )
+            SELECT source_id::text,session_id,''::text,NULL::text,activity::text FROM recent
+            UNION ALL
+            SELECT source_id::text,session_id,''::text,info::text,activity::text FROM live WHERE archive_title IS NULL
+            """, [source.clone(), move activity, move cursor_source, move cursor_id, "$count"])?)
+    } else {
+        // PostgreSQL JSON extraction can reject an escaped NUL outside the field requested.
+        Native.clear(query_on(connection, """
+        DECLARE reader_inventory NO SCROLL CURSOR FOR
+        SELECT s.source_id::text,s.session_id,src.label,s.info::text,
+          coalesce(s.archive_activity,floor(extract(epoch FROM s.received_at)*1000)::bigint)::text
+        FROM sessions s JOIN sources src ON src.id=s.source_id
+        WHERE s.deleted_at IS NULL AND (nullif($1,'') IS NULL OR s.source_id=nullif($1,'')::uuid)
+        """, [source.clone()])?)
+    }
+    let ranked: Vec<RankedSession> = []
+    let recent = std.BinaryHeap.with_capacity<std.Reverse<SessionOrder>>(count)
+    let folded = Vec.with_capacity<str>(terms.len)
+    for term in terms { folded.push(term.lower()) }
+    while true {
+        let rows = query_on(connection, "FETCH FORWARD 16 FROM reader_inventory", [])?
+        defer Native.clear(rows)
+        let n = Native.rows(rows).to_u64()
+        for i in 0..n {
+            let row = i.to_i32()
+            let id = required_text(rows, row, 1)?
+            let info = read_text(rows, row, 3)?
+            let activity = std.num.parse_i64(required_text(rows, row, 4)?)?
+            let key = SessionOrder {
+                activity: if info is .Some(text) { session_activity(text) ?? activity } else { activity },
+                source: required_text(rows, row, 0)?,
+                id: move id,
+            }
+            if after is .Some(cursor) && key.cmp(cursor) != .Less { continue }
+            let matched = search.is_empty() || metadata_matches(info ?? "", key.id, required_text(rows, row, 2)?, search, folded)
+            if !terms.is_empty() {
+                ranked.push(RankedSession { key: move key, metadata: matched })
+            } else if matched {
+                if recent.len() < count {
+                    recent.push(std.Reverse { value: move key })
+                } else if recent.peek_view() is .Some(last) && key.cmp(last.value) == .Greater {
+                    let _ = recent.replace_top(std.Reverse { value: move key })
+                }
+            }
+        }
+        if n < 16 { break }
+    }
+    execute_on(connection, "CLOSE reader_inventory")?
+    if !terms.is_empty() { ranked.sort_by { left, right => right.key.cmp(left.key) } }
+    else {
+        for item in move std.BinaryHeap.into_sorted_vec(move recent) {
+            ranked.push(RankedSession { key: move item.value, metadata: true })
+        }
+    }
+    move ranked
+}
+
+priv fn metadata_matches(info: str, id: str, label: str, search: str, terms: [str]) -> bool {
+    let root = std.json.Cursor.new(info)
+    let title_text = session_title(info, id).lower()
+    let directory: Option<str> = try { root.field("location")?.field("directory")?.as_str()? }
+    let place = directory ?? ""
+    if "$title_text $place $label".lower().contains(search) { return true }
+    if terms.is_empty() { return false }
+    let id_text = id.lower()
+    let title_matches = true
+    let id_matches = true
+    for term in terms {
+        title_matches = title_matches && title_text.contains(term)
+        id_matches = id_matches && id_text.contains(term)
+    }
+    title_matches || id_matches
+}
+
+priv fn listing_page(connection: u64, source: str, inventory: [RankedSession], terms: [str], limit: u64) -> Vec<str>
+    needs { Native } fails { ArchiveError, std.Malformed, std.Overflow, std.json.Bad } {
+    let result = listing_rows(connection, source, inventory, terms, limit)?
+    defer Native.clear(result)
+    let fragments: Vec<str> = ["{\"sessions\":["]
+    let n = Native.rows(result).to_u64()
+    let cursor: Option<str> = .None
+    for i in 0..std.num.min(n, limit) {
+        let row = i.to_i32()
+        let session = read_reader_session(result, row)?
+        let excerpt = read_text(result, row, 11)?
+        let out = std.json.Writer.new()
+        out.begin_object()
+        write_reader_session(mut out, session, excerpt.is_some())?
+        if excerpt is .Some(text) { write_list_hit(mut out, result, row, session, text)? }
+        out.end_object()
+        if i != 0 { fragments.push(",") }
+        fragments.push(std.json.Writer.finish(move out))
+        if n > limit && i + 1 == limit {
+            cursor = .Some(encode_session_cursor(SessionOrder {
+                activity: std.num.parse_i64(required_text(result, row, 10)?)?,
+                source: session.source.clone(), id: session.id.clone(),
+            })?)
+        }
+    }
+    let sources = query_on(connection, """
+        SELECT src.id::text,src.label FROM sources src WHERE EXISTS (
+          SELECT 1 FROM sessions s WHERE s.source_id=src.id AND s.deleted_at IS NULL)
+        ORDER BY src.label,src.id
+        """, [])?
+    defer Native.clear(sources)
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field("next_cursor", cursor)
+    out.key("sources")
+    out.begin_array()
+    for i in 0..Native.rows(sources).to_u64() {
+        out.begin_object()
+        out.field_str("source_id", required_text(sources, i.to_i32(), 0)?)
+        out.field_str("source_label", required_text(sources, i.to_i32(), 1)?)
+        out.end_object()
+    }
+    out.end_array()
+    out.end_object()
+    let tail = std.json.Writer.finish(move out)
+    fragments.push("],${tail[1..tail.len()]}")
+    move fragments
+}
+
+priv fn write_list_hit(mut out: std.json.Writer, result: u64, row: i32, session: ReaderSession, excerpt: str)
+    needs { Native } fails { ArchiveError, std.Malformed, std.Overflow } {
+    let .Some(fingerprint) = read_cell(result, row, 16) else { fail ArchiveError.InvalidEvidence }
+    if fingerprint.len() != 32 { fail ArchiveError.InvalidEvidence }
+    let part: Option<i64> = if read_text(result, row, 14)? is .Some(value) { .Some(std.num.parse_i64(value)?) } else { .None }
+    let passage = Passage {
+        source: session.source.clone(), session: session.id.clone(), revision: session.revision,
+        kind: required_text(result, row, 12)?, index: std.num.parse_i64(required_text(result, row, 13)?)?,
+        part, offset: std.num.parse_i64(required_text(result, row, 15)?)?, fingerprint: move fingerprint,
+    }
+    out.key("hit")
+    out.begin_object()
+    out.field_str("excerpt", excerpt)
+    out.field_str("passage", encode_passage(passage)?)
+    out.end_object()
+}
+
+priv fn listing_rows(connection: u64, source: str, inventory: [RankedSession], terms: [str], limit: u64) -> u64
+    needs { Native } fails { ArchiveError, std.Malformed } {
+    if terms.is_empty() || inventory.is_empty() {
+        return listing_query(connection, source, inventory, [], limit, false)?
+    }
+    let probe = std.num.min(3 * (limit + 1), 200)
+    let only_short = true
+    for term in terms {
+        let count: u64 = 0
+        for _ in term.chars() { count += 1 }
+        if count >= 3 { only_short = false; break }
+    }
+    if only_short && probe > limit {
+        let size = std.num.min(probe, inventory.len)
+        let result = listing_query(connection, source, inventory[0..size], terms, limit, true)?
+        if Native.rows(result).to_u64() > limit || size == inventory.len { return result }
+        Native.clear(result)
+    }
+    listing_query(connection, source, inventory, terms, limit, false)?
+}
+
+priv fn listing_query(connection: u64, source: str, inventory: [RankedSession], terms: [str], limit: u64,
+    rank_first: bool) -> u64 needs { Native } fails { ArchiveError, std.Malformed } {
+    let out = std.json.Writer.new()
+    out.begin_array()
+    for i in 0..inventory.len {
+        let item = inventory[i]
+        out.begin_object()
+        out.field_str("source_id", item.key.source)
+        out.field_str("session_id", item.key.id)
+        out.field_i64("activity", item.key.activity)
+        out.field_bool("metadata", item.metadata)
+        out.field_u64("ordinal", i)
+        out.end_object()
+    }
+    out.end_array()
+    let params: Vec<str> = [std.json.Writer.finish(move out), "${limit + 1}"]
+    let ranked = """
+        SELECT * FROM jsonb_to_recordset($1::jsonb)
+          AS ranked(source_id uuid,session_id text,activity bigint,metadata bool,ordinal bigint)
+        """
+    let columns = """
+        SELECT s.source_id::text,s.session_id,coalesce(src.alias,s.source_id::text),${reader_columns()},
+          page.activity::text
+        """
+    let relation = """
+        FROM page JOIN sessions s USING (source_id,session_id)
+        JOIN sources src ON src.id=s.source_id ORDER BY page.ordinal
+        """
+    if terms.is_empty() {
+        return query_on(connection, """
+            WITH page AS MATERIALIZED ($ranked ORDER BY ordinal LIMIT $2::int)
+            $columns,NULL::text $relation
+            """, params)?
+    }
+
+    let words = std.json.Writer.new()
+    words.begin_array()
+    for term in terms { words.str(term) }
+    words.end_array()
+    params.push(std.json.Writer.finish(move words))
+    let prefilter = "t.discovery_text <> ''"
+    append_patterns(mut prefilter, mut params, "t.discovery_text", terms)
+    let candidates = ""
+    let shortlisted = "($ranked) ranked"
+    let message_relation = "messages m"
+    let extra = " AND $prefilter"
+    if !rank_first {
+        if !source.is_empty() {
+            params.push(source.clone())
+            let mark = "$"
+            prefilter.push(" AND t.source_id=$mark${params.len()}::uuid")
+        }
+        candidates = """
+            content_candidates AS MATERIALIZED (
+              SELECT t.source_id,t.session_id,array_agg(t.message_id) AS message_ids
+              FROM timeline_entries t WHERE $prefilter GROUP BY t.source_id,t.session_id
+            ),
+            """
+        shortlisted.push("""
+             LEFT JOIN content_candidates candidate USING (source_id,session_id)
+            """)
+        message_relation = "unnest(ranked.message_ids) AS matching(message_id) JOIN messages m USING (message_id)"
+        extra = ""
+    }
+    let filter = if rank_first { "" } else { "WHERE ranked.metadata OR candidate.message_ids IS NOT NULL" }
+    query_on(connection, """
+        WITH $candidates page AS MATERIALIZED (
+          SELECT ranked.source_id,ranked.session_id,ranked.ordinal,ranked.activity,latest.*
+          FROM (SELECT * FROM $shortlisted $filter ORDER BY ranked.ordinal) ranked
+          LEFT JOIN LATERAL (
+            SELECT m.position,t.message_id,item.*
+            FROM $message_relation
+            JOIN timeline_entries t USING (source_id,session_id,message_id)
+            CROSS JOIN LATERAL timeline_hit(t.items,'[]'::jsonb, ARRAY(SELECT jsonb_array_elements_text($3::jsonb))) item
+            WHERE m.source_id=ranked.source_id AND m.session_id=ranked.session_id $extra
+            ORDER BY m.position DESC LIMIT 1
+          ) latest ON true
+          WHERE ranked.metadata OR latest.message_id IS NOT NULL ORDER BY ranked.ordinal LIMIT $2::int
+        )
+        $columns,page.excerpt,page.kind,(page.position+1)::text,page.part::text,page.byte_offset::text,page.fingerprint
+        $relation
+        """, params)?
+}

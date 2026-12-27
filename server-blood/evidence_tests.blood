@@ -1,0 +1,22 @@
+namespace spool_archive
+
+test "archive spans must use ordered UTF-8 byte boundaries" {
+    let spans = parse_spans("[[0,1],[1,5],[5,6]]", "a📎b")?
+    assert spans.len() == 3
+    assert spans[1].start == 1
+    assert spans[1].end == 5
+    for invalid in ["[[1,4]]", "[[0,5],[1,6]]", "[[0,1,5]]"] {
+        let result: Option<Vec<Span>> = try parse_spans(invalid, "a📎b")
+        assert result.is_none()
+    }
+}
+
+test "read page ends before an incomplete UTF-8 character" {
+    let unit = "longchunk café 東京 🧵\n"
+    let sample = ""
+    for _ in 0..900 { sample.push(unit) }
+    let bytes: [u8] = sample
+    let page = utf8_page(bytes[0..24576])?
+    assert page.len() == 24575
+    assert page.ends_with("café 東")
+}

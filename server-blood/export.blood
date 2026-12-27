@@ -1,0 +1,241 @@
+namespace spool_archive
+
+priv const TEXT_CHUNK: u64 = 16 * 1024
+priv const SPAN_CHUNK: u64 = 1024
+priv const MAX_LINE: u64 = 256 * 1024
+
+priv struct Session {
+    source: str,
+    id: str,
+    revision: str,
+    capture_format: str,
+    info: str,
+    count: u64,
+}
+
+priv service ExportOutput {
+    fn send(move bytes: std.bytes.Bytes) fails { ArchiveError }
+}
+
+priv fn export_session(session: Session)
+    needs { Native, Database, ExportOutput } fails { ArchiveError, std.Malformed, std.Overflow, std.json.Bad } {
+    let stream = open_digest()?
+    defer Native.digest_close(stream)
+    write_manifest(stream, session)?
+
+    let position: u64 = 0
+    while position < session.count {
+        position += export_batch(session, position, stream)?
+    }
+    // A change during the last batch must invalidate the stream before we attest to it.
+    check_revision(session)?
+    let footer = std.json.Writer.new()
+    footer.begin_object()
+    footer.field_u64("end", position)
+    footer.field_str("sha256", hex(finish_digest(stream)?))
+    footer.end_object()
+    write_line(0, move footer)?
+}
+
+priv fn load_session(reference: Reference, expected: Option<str>) -> Session
+    needs { Native, Database } fails { ArchiveError, std.Malformed, std.Overflow } {
+    let columns = """
+        SELECT m.source_id::text, m.session_id, coalesce(m.alias,m.source_id::text),
+               s.revision::text, s.format, s.info::text, s.info_sha256,
+               (SELECT count(*)::text FROM messages WHERE source_id=s.source_id AND session_id=s.session_id)
+        """
+    let result = query("$SESSION_MATCHES $columns $MATCHED_SESSION ORDER BY m.source_id", reference_parameters(reference))?
+    defer Native.clear(result)
+    require_session_match(result)?
+    let revision = required_text(result, 0, 3)?
+    if expected is .Some(pin) && pin != revision { fail ArchiveError.RevisionChanged(move revision) }
+    let info = required_text(result, 0, 5)?
+    let .Some(hash) = read_cell(result, 0, 6) else { fail ArchiveError.InvalidEvidence }
+    verify_sha256(info, hash)?
+    Session {
+        source: required_text(result, 0, 0)?,
+        id: required_text(result, 0, 1)?,
+        revision: move revision,
+        capture_format: required_text(result, 0, 4)?,
+        info: move info,
+        count: std.num.parse_u64(required_text(result, 0, 7)?)?,
+    }
+}
+
+priv fn check_revision(session: Session) needs { Native, Database } fails { ArchiveError, std.Malformed } {
+    let result = query(
+        "SELECT revision::text FROM sessions WHERE source_id=$1::uuid AND session_id=$2 AND deleted_at IS NULL",
+        [session.source.clone(), session.id.clone()])?
+    defer Native.clear(result)
+    if Native.rows(result) == 0 { fail ArchiveError.Missing }
+    let revision = required_text(result, 0, 0)?
+    if revision != session.revision { fail ArchiveError.RevisionChanged(move revision) }
+}
+
+// One statement pins the live revision and its records to the same database snapshot.
+// Limit by row count and payload bytes, with room for one large record to make progress.
+priv fn export_batch(session: Session, position: u64, stream: u64) -> u64
+    needs { Native, Database, ExportOutput } fails { ArchiveError, std.Malformed, std.Overflow, std.json.Bad } {
+    let result = query("""
+            WITH candidates AS MATERIALIZED (
+              SELECT m.position,
+                CASE WHEN m.detail IS NULL THEN octet_length(m.payload::text)::bigint
+                  + coalesce(octet_length(m.retrieval_text), 0) ELSE 524288 END AS cost
+              FROM sessions s JOIN messages m USING (source_id, session_id)
+              WHERE s.source_id = $1::uuid AND s.session_id = $2 AND s.revision = $3::bigint
+                AND s.deleted_at IS NULL AND m.position >= $4::int
+              ORDER BY m.position LIMIT 32
+            ), sized AS (
+              SELECT position, sum(cost) OVER (ORDER BY position) AS bytes FROM candidates
+            )
+            SELECT m.position::text, m.message_id, m.payload::text, m.retrieval_text,
+                   m.detail, m.payload_hash, m.rendering_digest, m.conversation_spans::text, m.tool_spans::text
+            FROM sized JOIN messages m USING (position)
+            WHERE m.source_id = $1::uuid AND m.session_id = $2
+              AND (sized.position = $4::int OR sized.bytes <= 4194304)
+            ORDER BY m.position
+            """, [session.source.clone(), session.id.clone(), session.revision.clone(), "$position"])?
+    defer Native.clear(result)
+    let count = Native.rows(result)
+    if count == 0 {
+        check_revision(session)?
+        fail ArchiveError.InvalidEvidence
+    }
+    if count.to_u64() > session.count - position { fail ArchiveError.InvalidEvidence }
+    for row in 0..count.to_u64() {
+        let expected = position + row
+        let actual = std.num.parse_u64(required_text(result, row.to_i32(), 0)?)?
+        if actual != expected { fail ArchiveError.InvalidEvidence }
+        write_record(stream, result, row.to_i32(), expected + 1)?
+    }
+    count.to_u64()
+}
+
+priv fn write_manifest(stream: u64, session: Session) needs { Native, ExportOutput } fails { ArchiveError } {
+    let manifest = std.json.Writer.new()
+    manifest.begin_object()
+    manifest.field_str("format", "spool.transcript.v2")
+    manifest.field_str("session", "${session.source}/${session.id}")
+    manifest.field_str("capture_format", session.capture_format)
+    manifest.field_str("revision", session.revision)
+    manifest.field_u64("count", session.count)
+    manifest.key("info")
+    text_field(mut manifest, session.info)
+    manifest.end_object()
+    write_line(stream, move manifest)?
+    write_text_chunks(stream, session.info)?
+}
+
+priv fn write_record(stream: u64, result: u64, row: i32, index: u64) needs { Native, ExportOutput }
+    fails { ArchiveError, std.Malformed, std.json.Bad } {
+    let id = required_text(result, row, 1)?
+    let evidence = read_evidence(result, row)?
+    let .Some(hash) = read_cell(result, row, 5) else { fail ArchiveError.InvalidEvidence }
+    verify_sha256(evidence.original, hash)?
+    let conversation = read_spans(result, row, 7, evidence.rendering)?
+    let tools = read_spans(result, row, 8, evidence.rendering)?
+    let digest = read_cell(result, row, 6)
+    if digest is .Some(expected) {
+        verify_rendering(expected, evidence.rendering, conversation, tools)?
+    }
+
+    let record = std.json.Writer.new()
+    record.begin_object()
+    record.field_u64("index", index)
+    record.field_str("id", id)
+    record.key("original")
+    text_field(mut record, evidence.original)
+    record.key("rendering")
+    if evidence.rendering is .Some(rendering) {
+        text_field(mut record, rendering)
+        record.field_bool("rendering_verified", digest.is_some())
+    } else {
+        record.null()
+        record.field_null("rendering_verified")
+    }
+    record.key("conversation_spans")
+    spans_field(mut record, conversation)
+    record.key("tool_spans")
+    spans_field(mut record, tools)
+    record.end_object()
+    write_line(stream, move record)?
+    write_text_chunks(stream, evidence.original)?
+    if evidence.rendering is .Some(rendering) { write_text_chunks(stream, rendering)? }
+    if conversation is .Some(spans) { write_span_chunks(stream, spans)? }
+    if tools is .Some(spans) { write_span_chunks(stream, spans)? }
+}
+
+priv fn text_field(mut writer: std.json.Writer, text: str) {
+    let chunks = (text.len() + TEXT_CHUNK - 1) / TEXT_CHUNK
+    if chunks > 1 { chunk_descriptor(mut writer, chunks) }
+    else { writer.str(text) }
+}
+
+priv fn spans_field(mut writer: std.json.Writer, spans: Option<Vec<Span>>) {
+    let .Some(items) = spans else {
+        writer.null()
+        return
+    }
+    let chunks = (items.len() + SPAN_CHUNK - 1) / SPAN_CHUNK
+    if chunks > 1 { chunk_descriptor(mut writer, chunks) }
+    else { span_array(mut writer, items) }
+}
+
+priv fn chunk_descriptor(mut writer: std.json.Writer, count: u64) {
+    writer.begin_object()
+    writer.field_u64("chunks", count)
+    writer.end_object()
+}
+
+priv fn write_text_chunks(stream: u64, text: str) needs { Native, ExportOutput } fails { ArchiveError } {
+    if text.len() <= TEXT_CHUNK { return }
+    let offset: u64 = 0
+    while offset < text.len() {
+        let end = std.num.min(offset + TEXT_CHUNK, text.len())
+        let chunk = std.json.Writer.new()
+        chunk.str(text[text.floor_char_boundary(offset)..text.floor_char_boundary(end)])
+        write_line(stream, move chunk)?
+        offset = end
+    }
+}
+
+priv fn write_span_chunks(stream: u64, spans: [Span]) needs { Native, ExportOutput } fails { ArchiveError } {
+    if spans.len <= SPAN_CHUNK { return }
+    let offset: u64 = 0
+    while offset < spans.len {
+        let end = std.num.min(offset + SPAN_CHUNK, spans.len)
+        let chunk = std.json.Writer.new()
+        span_array(mut chunk, spans[offset..end])
+        write_line(stream, move chunk)?
+        offset = end
+    }
+}
+
+priv fn span_array(mut writer: std.json.Writer, spans: [Span]) {
+    writer.begin_array()
+    for span in spans {
+        writer.begin_array()
+        writer.u64(span.start)
+        writer.u64(span.end)
+        writer.end_array()
+    }
+    writer.end_array()
+}
+
+priv fn write_line(stream: u64, move writer: std.json.Writer) needs { Native, ExportOutput } fails { ArchiveError } {
+    let out = std.json.Writer.finish_bytes(move writer)
+    out.push_byte('\n')
+    if out.len() > MAX_LINE { fail ArchiveError.InvalidEvidence }
+    if stream != 0 { update_digest(stream, out.view_of())? }
+    ExportOutput.send(move out)?
+}
+
+priv fn hex(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len * 2)
+    for byte in bytes {
+        out.push_byte(digits.byte((byte / 16).to_u64()))
+        out.push_byte(digits.byte((byte % 16).to_u64()))
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}

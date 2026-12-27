@@ -1,0 +1,267 @@
+namespace spool_archive
+
+priv const SNAPSHOT_LIMIT: u64 = 64 * 1024 * 1024
+priv const SNAPSHOT_ITEMS: u64 = 100_000
+priv const PACK_LIMIT: u64 = 512 * 1024
+
+priv struct Projection {
+    role: str,
+    text: str,
+    speech: str,
+    tools: str,
+    speech_spans: str,
+    tool_spans: str,
+    outline: Option<str>,
+    digest: str,
+}
+
+priv struct SnapshotMessage {
+    id: str,
+    payload: str,
+    hash: str,
+    user: bool,
+    projection: Option<Projection> = .None,
+    detail: Option<str> = .None,
+}
+
+priv struct Snapshot {
+    base: Option<i64>,
+    format: str,
+    upstream: str,
+    collector: str,
+    captured: str,
+    repository: Option<str>,
+    info: str,
+    info_hash: str,
+    order: Vec<str>,
+    rewinds: Vec<str>,
+    messages: Vec<SnapshotMessage>,
+    retrieval_title: Option<str>,
+    retrieval_activity: Option<i64>,
+}
+
+priv fn parse_snapshot(bytes: [u8], id: str, compress: bool) -> Snapshot
+    needs { Native, std.sys.Random } fails { ArchiveError, std.Malformed, std.json.Bad, std.sys.IoError } {
+    if bytes.len > SNAPSHOT_LIMIT { fail ArchiveError.TooLarge }
+    if !valid_id(id) { fail ArchiveError.Malformed }
+    let cursor = std.json.Cursor.new(bytes)
+    let known: Vec<str> = ["base_revision","format","upstream_version","collector_version","captured_at","repository","info",
+        "message_order","rewinds","upsert_messages","retrieval"]
+    let seen = std.Set.new<str>()
+    let base: Option<i64> = .None
+    let format = ""
+    let upstream = ""
+    let collector = ""
+    let captured = ""
+    let repository: Option<str> = .None
+    let info = ""
+    let order: Vec<str> = []
+    let rewinds: Vec<str> = []
+    let messages: Vec<SnapshotMessage> = []
+    let retrieval: Option<(u64, u64)> = .None
+    let retrieval_bytes: u64 = 0
+    let end: u64 = 0
+    while cursor.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        let value = field.value
+        if known.contains(key) && !seen.insert(key.clone()) { fail ArchiveError.Malformed }
+        match key {
+            "base_revision" => { base = request_revision(nullable_string(value)?)? },
+            "format" => { format = value.as_str()? },
+            "upstream_version" => { upstream = value.as_str()? },
+            "collector_version" => { collector = value.as_str()? },
+            "captured_at" => { captured = value.as_str()? },
+            "repository" => { repository = nullable_string(value)? },
+            "info" => { info = std.bytes.to_str(value.raw()?)? },
+            "message_order" => { order = snapshot_id_list(value)? },
+            "rewinds" => { rewinds = snapshot_id_list(value)? },
+            "upsert_messages" => { messages = read_snapshot_messages(value)? },
+            "retrieval" => {
+                let length = value.raw()?.len
+                let current = cursor.offset()
+                retrieval = .Some((current - length, current))
+                if end == 0 {
+                    let start = std.bytes.find_byte(bytes, 0, current, '{') + 1
+                    let comma = std.json.skip_ws(bytes, current)
+                    retrieval_bytes = current - start
+                    if comma < bytes.len && bytes[comma] == ',' { retrieval_bytes += comma + 1 - current }
+                } else { retrieval_bytes = current - end }
+            },
+            _ => (),
+        }
+        end = cursor.offset()
+    }
+    if bytes.len - retrieval_bytes > ORIGINAL_LIMIT { fail ArchiveError.TooLarge }
+    if !cursor.at_end() || !seen.contains("base_revision") || !seen.contains("info") ||
+        !seen.contains("message_order") || !seen.contains("upsert_messages") || !(format == "opencode.v2" || format == "antigravity.v1") ||
+        !valid_version(upstream) || !valid_version(collector) || !(try std.time.parse_rfc3339(captured)).is_ok() {
+        fail ArchiveError.Malformed
+    }
+    if object_id(std.json.Cursor.new(info))? != id || !valid_repository(repository) { fail ArchiveError.InvalidManifest }
+    let ordered = std.SecureMap.with_capacity<str, u64>(order.len())?
+    for i in 0..order.len() {
+        let key = order[i]
+        if !valid_id(key) || ordered.contains_str(key) { fail ArchiveError.InvalidManifest }
+        ordered.insert(key.clone(), i)
+    }
+    let updates = std.SecureMap.with_capacity<str, u64>(messages.len())?
+    for i in 0..messages.len() {
+        let key = messages[i].id
+        if !ordered.contains_str(key) || updates.contains_str(key) { fail ArchiveError.InvalidManifest }
+        updates.insert(key.clone(), i)
+    }
+    let retrieval_title: Option<str> = .None
+    let retrieval_activity: Option<i64> = .None
+    if retrieval is .Some((start, stop)) {
+        let projection = std.json.Cursor.new(bytes[start..stop])
+        if projection.field("version")?.as_u64()? != 1 { fail ArchiveError.InvalidManifest }
+        let title = projection.field("title")?.as_str()?
+        let repo = nullable_string(projection.field("repository")?)?
+        let activity = projection.field("activity")?.as_f64()?
+        if title.len() > 4096 || title.contains("\0") || !valid_repository(repo) ||
+            activity < -8.64e15 || activity > 8.64e15 || activity.to_i64().to_f64() != activity { fail ArchiveError.InvalidManifest }
+        let items = projection.field("messages")?
+        let count: u64 = 0
+        while items.next_elem()? is .Some(item) {
+            if count >= SNAPSHOT_ITEMS { fail ArchiveError.Malformed }
+            let key = item.field("id")?.as_str()?
+            let .Some(index) = updates.get_cloned_str(key) else { fail ArchiveError.InvalidManifest }
+            if messages[index].projection.is_some() { fail ArchiveError.InvalidManifest }
+            let fields = parse_projection(item)?
+            if compress && messages[index].payload.len() + fields.text.len() <= PACK_LIMIT {
+                messages[index].detail = .Some(pack_snapshot(messages[index].payload, fields.text)?)
+            }
+            messages[index].projection = .Some(move fields)
+            count += 1
+        }
+        if count != messages.len() { fail ArchiveError.InvalidManifest }
+        retrieval_title = .Some(move title)
+        retrieval_activity = .Some(activity.to_i64())
+        if repository.is_none() { repository = move repo }
+    }
+    let hash = snapshot_hash(info)?
+    Snapshot { base, format: move format, upstream: move upstream, collector: move collector, captured: move captured,
+        repository: move repository, info: move info, info_hash: move hash, order: move order, rewinds: move rewinds,
+        messages: move messages, retrieval_title: move retrieval_title, retrieval_activity }
+}
+
+priv fn valid_version(value: str) -> bool { !value.is_empty() && value.len() <= 256 && !value.contains("\0") }
+
+priv fn valid_repository(value: Option<str>) -> bool {
+    if value is .Some(text) { return text.len() <= 1024 && !text.contains("\0") }
+    true
+}
+
+priv fn nullable_string(value: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if value.kind()? == .Null { return .None }
+    .Some(value.as_str()?)
+}
+
+priv fn snapshot_id_list(input: std.json.Cursor) -> Vec<str> fails { ArchiveError, std.json.Bad } {
+    let items = input
+    let ids: Vec<str> = []
+    while items.next_elem()? is .Some(value) {
+        if ids.len() == SNAPSHOT_ITEMS { fail ArchiveError.Malformed }
+        ids.push(value.as_str()?)
+    }
+    move ids
+}
+
+priv fn object_id(record: std.json.Cursor) -> str fails { ArchiveError } {
+    let cursor = record
+    let id: Option<str> = .None
+    let kind = false
+    let valid: Option<()> = try {
+        while cursor.next_field()? is .Some(field) {
+            if field.key_eq("id") {
+                if id.is_some() { fail ArchiveError.InvalidManifest }
+                id = .Some(field.value.as_str()?)
+            } else if field.key_eq("type") {
+                if kind { fail ArchiveError.InvalidManifest }
+                kind = true
+            }
+        }
+    }
+    if valid.is_none() { fail ArchiveError.InvalidManifest }
+    let .Some(name) = move id else { fail ArchiveError.InvalidManifest }
+    move name
+}
+
+priv fn read_snapshot_messages(input: std.json.Cursor) -> Vec<SnapshotMessage>
+    needs { Native } fails { ArchiveError, std.Malformed, std.json.Bad } {
+    let items = input
+    let messages: Vec<SnapshotMessage> = []
+    while items.next_elem()? is .Some(value) {
+        if messages.len() == SNAPSHOT_ITEMS { fail ArchiveError.Malformed }
+        let id = object_id(value)?
+        let user = if value.get_field("type")? is .Some(kind) { kind.raw()? == b"\"user\"" } else { false }
+        let payload = std.bytes.to_str(value.raw()?)?
+        messages.push(SnapshotMessage { id: move id, hash: snapshot_hash(payload)?, payload: move payload, user })
+    }
+    move messages
+}
+
+priv fn snapshot_hash(text: [u8]) -> str needs { Native } fails { ArchiveError } {
+    let bytes = Vec.filled<u8>(32, 0)
+    if Native.sha256(text, mut bytes) != 1 { fail ArchiveError.DigestFailed }
+    hex(bytes)
+}
+
+priv fn parse_projection(item: std.json.Cursor) -> Projection
+    needs { Native } fails { ArchiveError, std.json.Bad, std.Malformed } {
+    let role = item.field("role")?.as_str()?
+    let text = item.field("text")?.as_str()?
+    let speech = item.field("conversation")?.as_str()?
+    let tools = item.field("tools")?.as_str()?
+    if role.len() > 256 || role.contains("\0") || text.contains("\0") || speech.contains("\0") || tools.contains("\0") {
+        fail ArchiveError.InvalidManifest
+    }
+    let speech_json = std.bytes.to_str(item.field("conversation_spans")?.raw()?)?
+    let tools_json = std.bytes.to_str(item.field("tool_spans")?.raw()?)?
+    let speech_spans = snapshot_spans(speech_json, text, speech)?
+    let tool_spans = snapshot_spans(tools_json, text, tools)?
+    let outline: Option<str> = if item.get_field("outline")? is .Some(value) && value.kind()? != .Null {
+        let raw = std.bytes.to_str(value.raw()?)?
+        validate_outline(raw, role, speech_spans.len(), tool_spans.len())?
+        .Some(move raw)
+    } else { .None }
+    let digest = hex(rendering_digest(text, speech_spans, tool_spans)?)
+    Projection { role: move role, text: move text, speech: move speech, tools: move tools,
+        speech_spans: move speech_json, tool_spans: move tools_json, outline: move outline, digest: move digest }
+}
+
+priv fn snapshot_spans(json: str, text: str, searchable: str) -> Vec<Span> fails { ArchiveError, std.json.Bad } {
+    let spans = parse_spans(json, text) catch {
+        ArchiveError.InvalidEvidence => fail ArchiveError.InvalidManifest,
+        std.json.Bad { at, field, expected, found } => fail std.json.Bad { at, field, expected, found },
+        _ => fail ArchiveError.InvalidManifest,
+    }
+    if spans.len() > SNAPSHOT_ITEMS { fail ArchiveError.Malformed }
+    let at: u64 = 0
+    for i in 0..spans.len() {
+        if i != 0 {
+            if at >= searchable.len() || searchable.byte(at) != '\n' { fail ArchiveError.InvalidManifest }
+            at += 1
+        }
+        let span = spans[i]
+        let length = span.end - span.start
+        if length > searchable.len() - at || !searchable.is_char_boundary(at + length) ||
+            searchable[at..at + length] != text[span.start..span.end] { fail ArchiveError.InvalidManifest }
+        at += length
+    }
+    if at != searchable.len() { fail ArchiveError.InvalidManifest }
+    move spans
+}
+
+priv fn pack_snapshot(payload: str, text: str) -> str fails { ArchiveError } {
+    let output: Vec<u8> = [1]
+    let size = payload.len() + text.len() + 4
+    let encoder = std.compress.zstd.Encoder.with_options(std.compress.zstd.EncodeOptions { content_size: .Some(size) })
+    encoder.push(payload, mut output)
+    encoder.push(text, mut output)
+    let end = std.bytes.Bytes.with_capacity(4)
+    end.push_u32_le(payload.len().to_u32())
+    encoder.push(end.view_of(), mut output)
+    std.compress.zstd.Encoder.finish(move encoder, mut output) catch { _ => fail ArchiveError.InvalidEvidence }
+    hex(output)
+}

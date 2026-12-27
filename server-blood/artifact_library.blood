@@ -1,0 +1,209 @@
+namespace spool_archive
+
+priv const ARTIFACT_FROM: str = "FROM artifacts a JOIN sources src ON src.id=a.source_id"
+
+priv fn artifact_columns() -> str {
+    """
+    a.id,a.title,a.media_type,a.revision::text,a.size::text,a.source_id::text,coalesce(src.alias,a.source_id::text),
+    src.label,a.session_id,EXISTS (SELECT 1 FROM sessions other WHERE other.session_id=a.session_id
+      AND other.source_id<>a.source_id AND other.deleted_at IS NULL)::text,
+    ${timestamp_sql("a.created_at")},${timestamp_sql("a.updated_at")}
+    """
+}
+
+priv fn write_artifact(mut out: std.json.Writer, result: u64, row: i32, reader: bool, expired: bool)
+    needs { Native } fails { ArchiveError, std.Malformed, std.Overflow } {
+    let qualifier = required_text(result, row, 6)?
+    let session = read_text(result, row, 8)?
+    out.begin_object()
+    out.field_str("id", required_text(result, row, 0)?)
+    out.field_str("title", required_text(result, row, 1)?)
+    out.field_str("type", required_text(result, row, 2)?)
+    out.field_str("revision", required_text(result, row, 3)?)
+    out.field_i64("size", std.num.parse_i64(required_text(result, row, 4)?)?)
+    out.field_str("source_id", required_text(result, row, 5)?)
+    out.field_str("source", qualifier)
+    out.field_str("source_label", required_text(result, row, 7)?)
+    out.field("session_id", session)
+    let name: Option<str> = if session is .Some(id) && required_text(result, row, 9)? == "true" {
+        .Some("$qualifier/$id")
+    } else { session.clone() }
+    out.field("session", name)
+    out.field_str("created_at", required_text(result, row, 10)?)
+    out.field_str("updated_at", required_text(result, row, 11)?)
+    out.field_bool("has_public_link", !expired && required_text(result, row, 12)? == "true")
+    if expired { out.field_str("expired_at", required_text(result, row, 12)?) }
+    else if reader { out.field_bool("favorite", required_text(result, row, 13)? == "true") }
+    out.end_object()
+}
+
+priv fn artifact_list(pairs: [(str, str)], reader: bool) -> str
+    needs { Native, Database } fails { ArchiveError, std.Malformed, std.Overflow } {
+    let size = optional_param(pairs, "limit")?
+    let cursor = optional_param(pairs, "cursor")?
+    let name = if reader { "q" } else { "query" }
+    let search = optional_param(pairs, name)?
+    let view: u64 = 0
+    let view_arg: Option<str> = if reader { optional_param(pairs, "view")? } else { .None }
+    if view_arg is .Some(value) {
+        view = match value { "recent" => 0, "favorites" => 1, "shared" => 2, _ => fail ArchiveError.Malformed }
+    }
+    for (key, _) in pairs {
+        if key != "limit" && key != "cursor" && key != name && !(reader && key == "view") { fail ArchiveError.Malformed }
+    }
+    let limit = if size is .Some(text) { std.num.parse_u64(text) ?? 0 } else { 20 }
+    let updated = ""
+    let after = ""
+    if reader && search is .Some(text) && trim_whitespace(text).is_empty() { search = .None }
+    if cursor is .Some(token) {
+        if size.is_some() || search.is_some() || view_arg.is_some() { fail ArchiveError.Malformed }
+        let bytes = cursor_bytes(token)?
+        let at: u64 = 1
+        if take_flag(bytes, mut at)? { search = .Some(take_string(bytes, mut at)?) }
+        limit = take_varint(bytes, mut at)?
+        updated = take_string(bytes, mut at)?
+        after = take_string(bytes, mut at)?
+        if reader { view = take_varint(bytes, mut at)? }
+        if at != bytes.len() || view > 2 || !valid_artifact_id(after) || !(try std.time.parse_rfc3339(updated)).is_ok() {
+            fail ArchiveError.Malformed
+        }
+    }
+    let max: u64 = if reader { 100 } else { 50 }
+    if limit == 0 || limit > max { fail ArchiveError.Malformed }
+    let terms: Vec<str> = if search is .Some(text) {
+        let words = search_terms(text)
+        if words.is_empty() { fail ArchiveError.Malformed }
+        move words
+    } else { [] }
+    let params: Vec<str> = ["$updated", "$after", "${limit + 1}"]
+    let filter = "(nullif($1,'') IS NULL OR (a.updated_at,a.id)<(nullif($1,'')::timestamptz,$2))"
+    append_patterns(mut filter, mut params, "(a.title || E'\\n' || coalesce(a.text_content,''))", terms)
+    let extra = ""
+    let favorite = "false::text"
+    if reader {
+        extra = "LEFT JOIN artifact_owner owner ON owner.artifact_id=a.id"
+        favorite = "coalesce(owner.favorite,false)::text"
+        if view == 1 { filter.push(" AND owner.favorite") }
+        else if view == 2 { filter.push(" AND a.share_token IS NOT NULL") }
+        else if terms.is_empty() {
+            filter.push("""
+                 AND (a.media_type NOT LIKE 'image/%' OR owner.favorite OR a.share_token IS NOT NULL OR NOT EXISTS
+                   (SELECT 1 FROM artifact_image_references ref WHERE ref.image_id=a.id AND ref.embedded))
+                """)
+        }
+    }
+    let result = query("""
+        SELECT ${artifact_columns()},(a.share_token IS NOT NULL)::text,$favorite $ARTIFACT_FROM $extra
+        WHERE $filter ORDER BY a.updated_at DESC,a.id DESC LIMIT $3::int
+        """, params)?
+    defer Native.clear(result)
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.key("artifacts")
+    out.begin_array()
+    let next: Option<str> = .None
+    let count = Native.rows(result).to_u64()
+    for i in 0..std.num.min(count, limit) {
+        let row = i.to_i32()
+        write_artifact(mut out, result, row, reader, false)?
+        if count > limit && i + 1 == limit {
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_byte(2)
+            put_optional_string(mut bytes, search)
+            put_varint(mut bytes, limit)
+            put_string(mut bytes, required_text(result, row, 11)?)
+            put_string(mut bytes, required_text(result, row, 0)?)
+            if reader { put_varint(mut bytes, view) }
+            next = .Some(std.enc.base64_str(bytes.view_of(), .UrlNoPad))
+        }
+    }
+    out.end_array()
+    out.field("next_cursor", next)
+    out.end_object()
+    std.json.Writer.finish(move out)
+}
+
+priv fn artifact_read(id: str, pairs: [(str, str)], reader: bool, sharing: bool) -> str
+    needs { Native, Database } fails { ArchiveError, std.Malformed, std.Overflow } {
+    if !valid_artifact_id(id) { fail ArchiveError.Missing }
+    for (key, _) in pairs { if !reader && key != "offset" { fail ArchiveError.Malformed } }
+    let offset = if optional_param(pairs, "offset")? is .Some(text) && !reader { std.num.parse_i64(text) ?? -1 } else { 0 }
+    if offset < 0 || offset > ARTIFACT_LIMIT.to_i64() { fail ArchiveError.Malformed }
+    let result = if reader {
+        query("""
+            SELECT ${artifact_columns()},(a.share_token IS NOT NULL)::text,coalesce(owner.favorite,false)::text
+            $ARTIFACT_FROM LEFT JOIN artifact_owner owner ON owner.artifact_id=a.id WHERE a.id=$1
+            """, [id.clone()])?
+    } else {
+        query("""
+            SELECT ${artifact_columns()},(a.share_token IS NOT NULL)::text,substr(a.text_content,$2::int,8193)
+            $ARTIFACT_FROM WHERE a.id=$1
+            """, [id.clone(), "${offset + 1}"])?
+    }
+    defer Native.clear(result)
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.key("artifact")
+    let live = Native.rows(result) != 0
+    if live { write_artifact(mut out, result, 0, reader, false)? }
+    else {
+        let expired = query("""
+            SELECT ${artifact_columns()},${timestamp_sql("a.expired_at")}
+            FROM expired_artifacts a JOIN sources src ON src.id=a.source_id WHERE a.id=$1
+            """, [id.clone()])?
+        defer Native.clear(expired)
+        if Native.rows(expired) == 0 { fail ArchiveError.Missing }
+        write_artifact(mut out, expired, 0, false, true)?
+    }
+    if reader { out.field_bool("sharing", live && sharing) }
+    else {
+        out.field_i64("offset", offset)
+        if live && read_text(result, 0, 13)? is .Some(text) {
+            let end = text.floor_char_boundary(std.num.min(8192, text.len()))
+            out.field_str("text", text[0..end])
+            if end < text.len() {
+                let used: i64 = 0
+                for _ in text[0..end].chars() { used += 1 }
+                out.field_i64("next_offset", offset + used)
+            } else { out.field_null("next_offset") }
+        } else {
+            out.field_null("text")
+            out.field_null("next_offset")
+        }
+    }
+    out.end_object()
+    std.json.Writer.finish(move out)
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Favorite { favorite: bool }
+
+priv fn record_artifact(id: str, favorite: Option<bool>) needs { Native, Database } fails { ArchiveError, std.Malformed } {
+    if !valid_artifact_id(id) { fail ArchiveError.Missing }
+    let result = if favorite is .Some(value) {
+        query("""
+            INSERT INTO artifact_owner (artifact_id,favorite)
+            SELECT id,$2::bool FROM artifacts WHERE id=$1 FOR KEY SHARE
+            ON CONFLICT (artifact_id) DO UPDATE SET favorite=excluded.favorite RETURNING artifact_id
+            """, [id.clone(), "$value"])?
+    } else {
+        query("""
+            INSERT INTO artifact_owner (artifact_id,last_opened_at)
+            SELECT id,statement_timestamp() FROM artifacts WHERE id=$1 FOR KEY SHARE
+            ON CONFLICT (artifact_id) DO UPDATE
+            SET last_opened_at=greatest(artifact_owner.last_opened_at,excluded.last_opened_at) RETURNING artifact_id
+            """, [id.clone()])?
+    }
+    defer Native.clear(result)
+    if Native.rows(result) == 0 { fail ArchiveError.Missing }
+}
+
+priv fn reader_artifact_content(id: str) -> (http.ResponseHead, DownloadBody)
+    needs { Native, Database } fails { ArchiveError, std.Malformed } {
+    if !valid_artifact_id(id) { fail ArchiveError.Missing }
+    let result = query("SELECT media_type,text_content,binary_content FROM artifacts WHERE id=$1", [id.clone()])?
+    defer Native.clear(result)
+    if Native.rows(result) == 0 { fail ArchiveError.Missing }
+    artifact_content(required_text(result, 0, 0)?, result, 0)?
+}

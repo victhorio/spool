@@ -1,0 +1,16 @@
+Package {
+    name: "spool_archive"
+    entry: "spool_archive.main"
+    toolchain: "0.0.22"
+    deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi {
+        symbols: ["spool_archive_*"]
+        common: Link { c_sources: ["native.c", "access_native.c"], libs: ["pq", "crypto", "curl"] }
+        linux: Link { c_flags: ["-I/usr/include/postgresql"] }
+    }
+}

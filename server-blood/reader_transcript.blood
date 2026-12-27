@@ -1,0 +1,374 @@
+namespace spool_archive
+
+priv const MESSAGE_PAGE_BYTES: u64 = 8 * 1024 * 1024
+priv const MAX_POSITION: i64 = 2147483647
+
+priv enum TranscriptView { Raw, Conversation, Timeline }
+
+priv struct TranscriptRequest {
+    limit: u64,
+    view: TranscriptView,
+    cursor: Option<MessageCursor>,
+    entry: Option<str>,
+    passage: Option<Passage>,
+    revision: Option<i64>,
+    legacy_focus: bool,
+}
+
+priv struct Anchor {
+    index: i64,
+    passage: Option<Passage> = .None,
+    excerpt: str = "",
+}
+
+priv struct MessagePage {
+    edge: Option<i64>,
+    more: bool,
+}
+
+priv fn transcript_request(pairs: [(str, str)]) -> TranscriptRequest fails { ArchiveError, std.Malformed } {
+    let limit = query_limit(pairs, 100, 200)?
+    let view = match optional_param(pairs, "view")? {
+        .None => TranscriptView.Raw,
+        .Some("conversation") => TranscriptView.Conversation,
+        .Some("timeline") => TranscriptView.Timeline,
+        _ => fail ArchiveError.Malformed,
+    }
+    let cursor: Option<MessageCursor> = if optional_param(pairs, "cursor")? is .Some(token) {
+        .Some(decode_message_cursor(token)?)
+    } else { .None }
+    let entry = optional_param(pairs, "entry")?
+    let passage: Option<Passage> = if optional_param(pairs, "passage")? is .Some(token) {
+        .Some(decode_passage(token)?)
+    } else { .None }
+    let revision: Option<i64> = if optional_param(pairs, "revision")? is .Some(text) {
+        let number = std.num.parse_i64(text) ?? 0
+        if number <= 0 { fail ArchiveError.Malformed }
+        .Some(number)
+    } else { .None }
+    let kind = optional_param(pairs, "kind")?
+    let part = optional_param(pairs, "part")?
+    let offset = optional_param(pairs, "offset")?
+    if part is .Some(value) {
+        let number = std.num.parse_i64(value) catch { _ => fail ArchiveError.Malformed }
+        if number < -2147483648 || number > MAX_POSITION { fail ArchiveError.Malformed }
+    }
+    if offset is .Some(value) { let _ = std.num.parse_i64(value) catch { _ => fail ArchiveError.Malformed } }
+    let legacy_focus = kind.is_some() || part.is_some() || offset.is_some()
+    if passage.is_some() {
+        if cursor.is_some() || entry.is_some() || legacy_focus { fail ArchiveError.Malformed }
+    } else if entry is .Some(id) {
+        if !valid_id(id) || revision.is_none() || cursor.is_some() { fail ArchiveError.Malformed }
+    } else if revision.is_some() || legacy_focus { fail ArchiveError.Malformed }
+    TranscriptRequest { limit, view, cursor: move cursor, entry: move entry, passage: move passage, revision, legacy_focus }
+}
+
+priv fn transcript(reference: Reference, request: TranscriptRequest) -> Vec<str>
+    needs { Native, Database } fails { ArchiveError, std.Malformed, std.Overflow, std.json.Bad } {
+    let connection = Database.acquire()?
+    defer Database.release(connection)
+    execute_on(connection, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")?
+    let session = reader_session(connection, reference)?
+    let anchor = transcript_anchor(connection, session, request)?
+    let boundary = if anchor is .Some(a) { a.index } else { MAX_POSITION }
+    let forward = request.cursor is .Some(cursor) && cursor.forward
+    if request.cursor is .Some(cursor) {
+        if cursor.source != session.source || cursor.session != session.id { fail ArchiveError.Malformed }
+        if cursor.revision != session.revision { fail ArchiveError.RevisionConflict("${session.revision}") }
+        boundary = cursor.position
+    }
+    let budget = if anchor.is_some() { MESSAGE_PAGE_BYTES / 2 } else { MESSAGE_PAGE_BYTES }
+    let page = message_page(connection, session, boundary, request.limit, request.view, forward, budget)?
+    let first = page.edge
+    let end = boundary
+    let later = false
+    if forward {
+        if page.edge is .Some(edge) {
+            first = .Some(boundary)
+            end = edge + 1
+        }
+        later = page.more
+    }
+    if anchor.is_some() {
+        let after = message_page(connection, session, boundary, std.num.min(request.limit, 20), request.view, true, budget)?
+        if after.edge is .Some(edge) { end = edge + 1 }
+        later = after.more
+    }
+    let header = std.json.Writer.new()
+    header.begin_object()
+    write_reader_session(mut header, session, false)?
+    header.field_i64("first_index", (first ?? 0) + 1)
+    if !forward && page.more && first is .Some(position) {
+        header.field_str("earlier_cursor", reader_page_cursor(session, position, false)?)
+    } else { header.field_null("earlier_cursor") }
+    if later { header.field_str("later_cursor", reader_page_cursor(session, end, true)?) }
+    if anchor is .Some(a) {
+        header.field_i64("anchor_index", a.index)
+        if a.passage is .Some(p) {
+            header.key("anchor_passage")
+            header.begin_object()
+            header.field("part", p.part)
+            header.field_str("kind", p.kind)
+            header.field_str("excerpt", a.excerpt)
+            header.end_object()
+        }
+    }
+    if !(request.view is .Raw) && request.cursor.is_none() {
+        write_children(mut header, connection, session)?
+    }
+    header.end_object()
+    let prefix = std.json.Writer.finish(move header)
+    let fragments: Vec<str> = ["${prefix[0..prefix.len() - 1]},\"messages\":["]
+    if first is .Some(position) {
+        append_messages(mut fragments, connection, session, request.view, position, end)?
+    }
+    execute_on(connection, "COMMIT")?
+    fragments.push("]}")
+    move fragments
+}
+
+priv fn reader_page_cursor(session: ReaderSession, position: i64, forward: bool) -> str fails { std.Malformed } {
+    encode_message_cursor(MessageCursor { source: session.source.clone(), session: session.id.clone(),
+        revision: session.revision, position, forward })?
+}
+
+priv fn transcript_anchor(connection: u64, session: ReaderSession, request: TranscriptRequest) -> Option<Anchor>
+    needs { Native } fails { ArchiveError, std.Malformed, std.Overflow } {
+    if request.passage is .Some(p) {
+        if p.source != session.source || p.session != session.id || request.revision != .Some(p.revision) {
+            fail ArchiveError.Malformed
+        }
+        if p.revision != session.revision { fail ArchiveError.RevisionChanged("${session.revision}") }
+        return .Some(Anchor { index: p.index, passage: .Some(p.clone()), excerpt: passage_excerpt(connection, p)? })
+    }
+    if request.entry is .Some(id) {
+        if request.revision != .Some(session.revision) { fail ArchiveError.RevisionChanged("${session.revision}") }
+        if request.legacy_focus { fail ArchiveError.PassageChanged }
+        return .Some(Anchor { index: entry_index(connection, session.source, session.id, id)? })
+    }
+    .None
+}
+
+priv fn passage_excerpt(connection: u64, passage: Passage) -> str
+    needs { Native } fails { ArchiveError, std.Malformed } {
+    let text = utf8_page(read_passage(connection, passage, 1200)?.bytes)?
+    let stop: u64 = 0
+    for _ in 0..300 {
+        if stop == text.len() { break }
+        stop += std.text.decode_char(text, stop).len
+    }
+    text[0..stop].clone()
+}
+
+priv struct PassageBody {
+    bytes: Vec<u8>,
+    entry: str,
+    role: Option<str>,
+    total: i64,
+}
+
+priv fn read_passage(connection: u64, passage: Passage, byte_limit: u64) -> PassageBody
+    needs { Native } fails { ArchiveError, std.Malformed } {
+    let part = if passage.part is .Some(value) { "$value" } else { "" }
+    let result = query_on(connection, """
+        WITH target AS MATERIALIZED (
+          SELECT m.message_id,t.role,(t.items IS NULL AND NOT coalesce(t.invalid_evidence OR t.unsupported,false))::text AS pending,
+                 convert_to(timeline_passage(t.items,t.tools,$4,nullif($5,'')::int),'UTF8') AS body
+          FROM messages m LEFT JOIN timeline_entries t USING (source_id,session_id,message_id)
+          WHERE m.source_id=$1::uuid AND m.session_id=$2 AND m.position=$3::int
+        )
+        SELECT pending,sha256(body),substring(body FROM $6::integer + 1 FOR $7::int),message_id,role,
+               octet_length(body)::text FROM target
+        """, [passage.source.clone(), passage.session.clone(), "${passage.index - 1}", passage.kind.clone(),
+            move part, "${passage.offset}", "$byte_limit"])?
+    defer Native.clear(result)
+    if Native.rows(result) == 0 { fail ArchiveError.Missing }
+    if required_text(result, 0, 0)? == "true" { fail ArchiveError.TimelinePending }
+    let .Some(fingerprint) = read_cell(result, 0, 1) else { fail ArchiveError.PassageChanged }
+    if fingerprint != passage.fingerprint { fail ArchiveError.PassageChanged }
+    let .Some(chunk) = read_cell(result, 0, 2) else { fail ArchiveError.PassageChanged }
+    let total = std.num.parse_i64(required_text(result, 0, 5)?) catch { _ => fail ArchiveError.InvalidEvidence }
+    PassageBody { bytes: move chunk, entry: required_text(result, 0, 3)?, role: read_text(result, 0, 4)?, total }
+}
+
+priv fn utf8_page(bytes: [u8]) -> str fails { ArchiveError } {
+    std.bytes.to_str(bytes) catch {
+        std.Malformed { .. } => {
+            // The SQL slice comes from valid UTF-8. Locate the final lead byte:
+            // the validator can report the incomplete sequence at its end.
+            if bytes.len == 0 { fail ArchiveError.Malformed }
+            let end = bytes.len - 1
+            while end > 0 && bytes.len - end <= 3 && bytes[end] & 0xc0 == 0x80 { end -= 1 }
+            let byte = bytes[end]
+            let width: u64 = if byte >= 0xc2 && byte <= 0xdf { 2 }
+                else if byte >= 0xe0 && byte <= 0xef { 3 }
+                else if byte >= 0xf0 && byte <= 0xf4 { 4 }
+                else { fail ArchiveError.Malformed }
+            if bytes.len - end >= width { fail ArchiveError.Malformed }
+            std.bytes.to_str(bytes[0..end]) catch { _ => fail ArchiveError.Malformed }
+        },
+    }
+}
+
+priv fn message_page(connection: u64, session: ReaderSession, boundary: i64, limit: u64,
+    view: TranscriptView, forward: bool, budget: u64) -> MessagePage
+    needs { Native } fails { ArchiveError, std.Malformed, std.Overflow } {
+    let (operator, direction) = if forward { (">=", "ASC") } else { ("<", "DESC") }
+    let conversation = !(view is .Raw)
+    let typed = view is .Timeline
+    let result = query_on(connection, """
+        SELECT position::text, (CASE WHEN timeline IS NOT NULL THEN octet_length(timeline::text)::bigint
+          WHEN projected THEN 6 * octet_length(conversation_text)::bigint
+            + 48 * jsonb_array_length(conversation_spans)::bigint + coalesce(octet_length(outline::text),0)
+          WHEN detail IS NULL THEN octet_length(payload::text)::bigint
+          ELSE octet_length(detail)::bigint END)::text,
+          CASE WHEN NOT projected AND timeline IS NULL THEN substring(detail FOR 19) END
+        FROM (SELECT position, conversation_text, conversation_spans, outline, payload, detail,
+            t.items AS timeline, $5::bool AND retrieval_role IS NOT NULL AND conversation_text IS NOT NULL
+              AND conversation_spans IS NOT NULL AS projected
+          FROM messages m LEFT JOIN timeline_entries t
+            ON $6::bool AND (m.source_id,m.session_id,m.message_id)=(t.source_id,t.session_id,t.message_id)
+          WHERE m.source_id=$1::uuid AND m.session_id=$2 AND position $operator $3::int
+          ORDER BY position $direction LIMIT $4::int) candidates
+        ORDER BY candidates.position $direction
+        """, [session.source.clone(), session.id.clone(), "$boundary", "${limit + 1}", "$conversation", "$typed"])?
+    defer Native.clear(result)
+    let remaining = budget
+    let edge: Option<i64> = .None
+    let rows = Native.rows(result).to_u64()
+    for i in 0..std.num.min(rows, limit) {
+        let row = i.to_i32()
+        let bytes = if read_text(result, row, 1)? is .Some(text) { std.num.parse_u64(text)? } else { MESSAGE_PAGE_BYTES }
+        let cost = bytes + detail_expansion(read_cell(result, row, 2)) + 4096
+        if i > 0 && cost > remaining { return MessagePage { edge, more: true } }
+        remaining -= std.num.min(cost, remaining)
+        edge = .Some(std.num.parse_i64(required_text(result, row, 0)?)?)
+    }
+    MessagePage { edge, more: rows > limit }
+}
+
+priv fn detail_expansion(header: Option<Vec<u8>>) -> u64 {
+    let .Some(bytes) = header else { return 0 }
+    if bytes.len() < 2 || bytes[0] != 1 { return MESSAGE_PAGE_BYTES }
+    let parsed = std.compress.zstd.inspect_frame_header(bytes.view_of()[1..bytes.len()]) ?? return MESSAGE_PAGE_BYTES
+    let .Some(size) = parsed.content_size else { return MESSAGE_PAGE_BYTES }
+    if size > DETAIL_LIMIT + 4 { return MESSAGE_PAGE_BYTES }
+    size
+}
+
+priv fn append_messages(mut fragments: Vec<str>, connection: u64, session: ReaderSession, view: TranscriptView,
+    first: i64, end: i64) needs { Native } fails { ArchiveError, std.Malformed, std.Overflow, std.json.Bad } {
+    let typed = view is .Timeline
+    let params: Vec<str> = [session.source.clone(), session.id.clone(), "$first", "$end"]
+    let result = if view is .Raw {
+        query_on(connection, """
+            SELECT position::text,message_id,payload::text,NULL::text,detail,payload_hash FROM messages
+            WHERE source_id=$1::uuid AND session_id=$2 AND position>=$3::int AND position<$4::int ORDER BY messages.position
+            """, params)?
+    } else {
+        params.push("$typed")
+        query_on(connection, """
+            SELECT m.position::text,m.message_id,
+              CASE WHEN t.items IS NULL AND (m.retrieval_role IS NULL OR m.conversation_text IS NULL OR
+                m.conversation_spans IS NULL) THEN m.payload::text END,
+              NULL::text,NULL::bytea,m.payload_hash,m.retrieval_role,
+              CASE WHEN t.items IS NULL THEN m.conversation_text END,
+              CASE WHEN t.items IS NULL THEN m.conversation_spans::text END,
+              CASE WHEN t.items IS NULL THEN m.outline::text END,
+              t.role,t.agent,t.items::text
+            FROM messages m LEFT JOIN timeline_entries t
+              ON $5::bool AND (m.source_id,m.session_id,m.message_id)=(t.source_id,t.session_id,t.message_id)
+            WHERE m.source_id=$1::uuid AND m.session_id=$2 AND position>=$3::int AND position<$4::int ORDER BY m.position
+            """, params)?
+    }
+    defer Native.clear(result)
+    for i in 0..Native.rows(result).to_u64() {
+        if i != 0 { fragments.push(",") }
+        let row = i.to_i32()
+        if view is .Raw { fragments.push(verified_original(result, row)?) }
+        else { fragments.push(conversation_message(result, row)?) }
+    }
+}
+
+priv fn conversation_message(result: u64, row: i32) -> str
+    needs { Native } fails { ArchiveError, std.Malformed, std.Overflow, std.json.Bad } {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_i64("index", std.num.parse_i64(required_text(result, row, 0)?)? + 1)
+    out.field_str("id", required_text(result, row, 1)?)
+    if read_text(result, row, 10)? is .Some(role) && read_text(result, row, 12)? is .Some(timeline) {
+        out.field_str("role", role)
+        out.field_opt("agent", read_text(result, row, 11)?)
+        out.field_raw("timeline", timeline)?
+    } else if read_text(result, row, 6)? is .Some(role) && read_text(result, row, 7)? is .Some(text) &&
+        read_text(result, row, 8)? is .Some(spans) {
+        out.field_str("role", role)
+        out.key("prose")
+        write_prose(mut out, text, spans)?
+        if read_text(result, row, 9)? is .Some(outline) { out.field_raw("outline", outline)? }
+        else { out.field_null("outline") }
+    } else {
+        out.field_raw("raw", verified_original(result, row)?)?
+    }
+    out.end_object()
+    std.json.Writer.finish(move out)
+}
+
+priv fn write_prose(mut out: std.json.Writer, text: str, spans: str) fails { ArchiveError, std.json.Bad } {
+    let cursor = std.json.Cursor.new(spans)
+    let at: u64 = 0
+    let first = true
+    out.begin_array()
+    while cursor.next_elem()? is .Some(item) {
+        if !first {
+            if at >= text.len() || text.byte(at) != '\n' { fail ArchiveError.InvalidEvidence }
+            at += 1
+        }
+        first = false
+        let pair = item
+        let .Some(start) = pair.next_elem()? else { fail ArchiveError.InvalidEvidence }
+        let lo = start.as_u64()?
+        let .Some(end) = pair.next_elem()? else { fail ArchiveError.InvalidEvidence }
+        let hi = end.as_u64()?
+        if pair.next_elem()?.is_some() || hi < lo || hi - lo > text.len() - at { fail ArchiveError.InvalidEvidence }
+        let next = at + (hi - lo)
+        if !text.is_char_boundary(next) { fail ArchiveError.InvalidEvidence }
+        out.str(text[at..next])
+        at = next
+    }
+    if at != text.len() { fail ArchiveError.InvalidEvidence }
+    out.end_array()
+}
+
+priv fn write_children(mut out: std.json.Writer, connection: u64, session: ReaderSession)
+    needs { Native } fails { ArchiveError, std.Malformed } {
+    let result = query_on(connection, """
+        SELECT session_id,retrieval_title, CASE WHEN nullif(btrim(retrieval_title),'') IS NULL THEN info::text END
+        FROM sessions WHERE source_id=$1::uuid AND parent_id=$2 AND deleted_at IS NULL AND session_id<>$2
+        ORDER BY received_at DESC,session_id LIMIT 9
+        """, [session.source.clone(), session.id.clone()])?
+    defer Native.clear(result)
+    let count = Native.rows(result).to_u64()
+    if count == 0 { return }
+    out.key("children")
+    out.begin_object()
+    out.field_bool("more", count > 8)
+    out.key("sessions")
+    out.begin_array()
+    for i in 0..std.num.min(count, 8) {
+        let row = i.to_i32()
+        let id = required_text(result, row, 0)?
+        let title = read_text(result, row, 1)?
+        if title is .Some(value) && value.trim().is_empty() { title = .None }
+        if title.is_none() && read_text(result, row, 2)? is .Some(info) {
+            title = try { std.json.Cursor.new(info).field("title")?.as_str()? }
+        }
+        if title is .Some(value) && value.trim().is_empty() { title = .None }
+        out.begin_object()
+        out.field_str("session", "${session.qualifier}/$id")
+        out.field_str("title", title ?? id)
+        out.end_object()
+    }
+    out.end_array()
+    out.end_object()
+}

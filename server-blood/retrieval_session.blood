@@ -1,0 +1,157 @@
+namespace spool_archive
+
+priv const AGENT_PAGE_BYTES: u64 = 24 * 1024
+priv const AGENT_MAX_POSITION: i64 = 100_000
+priv const AGENT_BODY_BYTES: u64 = 16 * 1024
+
+priv struct RetrievalSession {
+    source: str,
+    id: str,
+    qualifier: str,
+    revision: i64,
+    captured: str,
+    count: i64,
+    shared: bool,
+    indexed: bool,
+    parent: Option<str>,
+    fork: Option<str>,
+}
+
+priv fn retrieval_session(connection: u64, reference: Reference, revision: Option<i64>, legacy: bool)
+    -> RetrievalSession needs { Native } fails { ArchiveError, std.Malformed, std.Overflow } {
+    let result = query_on(connection, """
+        $SESSION_MATCHES
+        SELECT m.source_id::text,m.session_id,coalesce(m.alias,m.source_id::text),s.revision::text,
+          ${timestamp_sql("s.captured_at")},
+          (SELECT count(*)::text FROM messages WHERE source_id=s.source_id AND session_id=s.session_id),
+          EXISTS (SELECT 1 FROM sessions other WHERE other.session_id=s.session_id
+                  AND other.source_id<>s.source_id AND other.deleted_at IS NULL)::text,
+          (s.retrieval_title IS NOT NULL)::text,s.parent_id,s.fork_id
+        $MATCHED_SESSION ORDER BY m.source_id
+        """, reference_parameters(reference))?
+    defer Native.clear(result)
+    require_session_match(result)?
+    let current = std.num.parse_i64(required_text(result, 0, 3)?)?
+    if revision is .Some(expected) && expected != current { fail ArchiveError.RevisionChanged("$current") }
+    let indexed = required_text(result, 0, 7)? == "true"
+    if legacy && !indexed { fail ArchiveError.NotIndexed }
+    RetrievalSession {
+        source: required_text(result, 0, 0)?, id: required_text(result, 0, 1)?,
+        qualifier: required_text(result, 0, 2)?, revision: current, captured: required_text(result, 0, 4)?,
+        count: std.num.parse_i64(required_text(result, 0, 5)?)?, shared: required_text(result, 0, 6)? == "true",
+        indexed, parent: read_text(result, 0, 8)?, fork: read_text(result, 0, 9)?,
+    }
+}
+
+priv fn retrieval_name(session: RetrievalSession, typed: bool) -> str {
+    if typed || session.shared { "${session.qualifier}/${session.id}" } else { session.id.clone() }
+}
+
+priv fn write_retrieval_session(mut out: std.json.Writer, session: RetrievalSession, name: str, typed: bool, reader: Option<str>) {
+    out.field_str("session", name)
+    out.field("url", reader_link(reader, name, .None))
+    out.field_str("revision", "${session.revision}")
+    out.field_str("captured_at", session.captured)
+    out.field_i64("message_count", session.count)
+    out.field("parent_session", related_session(session.qualifier, session.parent))
+    if typed { out.field_opt("fork_session", related_session(session.qualifier, session.fork)) }
+}
+
+priv fn related_session(qualifier: str, id: Option<str>) -> Option<str> {
+    if id is .Some(value) { .Some("$qualifier/$value") } else { .None }
+}
+
+priv fn reader_url(req: http.Request) -> Option<str> fails { ArchiveError } {
+    let .Some(origin) = req.header("spool-reader-url") else {
+        if header_count(req, "spool-reader-url") != 0 { fail ArchiveError.Malformed }
+        return .None
+    }
+    if origin.len() > 256 || origin.ends_with("/") || !(origin.starts_with("https://") || origin.starts_with("http://")) {
+        fail ArchiveError.Malformed
+    }
+    .Some(move origin)
+}
+
+priv fn reader_link(reader: Option<str>, name: str, index: Option<i64>) -> Option<str> {
+    let .Some(origin) = reader else { return .None }
+    let path = encode_link(name, true)
+    if index is .Some(position) { .Some("$origin/sessions/$path#$position") } else { .Some("$origin/sessions/$path") }
+}
+
+priv fn entry_link(reader: Option<str>, name: str, entry: str, revision: i64) -> Option<str> {
+    let .Some(link) = reader_link(reader, name, .None) else { return .None }
+    .Some("$link?entry=${encode_link(entry, false)}&revision=$revision")
+}
+
+priv fn passage_link(reader: Option<str>, passage: Passage, token: str) -> Option<str> {
+    let .Some(link) = reader_link(reader, "${passage.source}/${passage.session}", .None) else { return .None }
+    .Some("$link?revision=${passage.revision}&passage=$token")
+}
+
+priv fn encode_link(text: str, path: bool) -> str {
+    let out = ""
+    let upper = "0123456789ABCDEF"
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        let alphanumeric = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9')
+        if alphanumeric || (path && (byte == '-' || byte == '.' || byte == '_' || byte == '~' || byte == '/')) {
+            out.push(text[i..i + 1])
+        } else {
+            let high = (byte >> 4).to_u64()
+            let low = (byte & 15).to_u64()
+            out.push("%${upper[high..high + 1]}${upper[low..low + 1]}")
+        }
+    }
+    move out
+}
+
+priv fn begin_search(connection: u64) needs { Native } fails { ArchiveError, std.Malformed } {
+    execute_on(connection, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")?
+    execute_on(connection, "SET LOCAL statement_timeout='3s'")?
+}
+
+priv fn take_flag(bytes: [u8], mut at: u64) -> bool fails { ArchiveError } {
+    if at >= bytes.len || bytes[at] > 1 { fail ArchiveError.Malformed }
+    let value = bytes[at] == 1
+    at += 1
+    value
+}
+
+priv fn request_revision(value: Option<str>) -> Option<i64> fails { ArchiveError } {
+    let .Some(text) = value else { return .None }
+    let revision = std.num.parse_i64(text) ?? 0
+    if revision <= 0 { fail ArchiveError.Malformed }
+    .Some(revision)
+}
+
+priv fn write_passage_hit(mut out: std.json.Writer, reader: Option<str>, passage: Passage, entry: str, excerpt: str)
+    fails { std.Malformed } {
+    let token = encode_passage(passage)?
+    out.begin_object()
+    out.field_i64("index", passage.index)
+    out.field_str("entry", entry)
+    out.field_str("kind", passage.kind)
+    out.field("part", passage.part)
+    out.field_i64("offset", passage.offset)
+    out.field_str("excerpt", excerpt)
+    out.field("url", passage_link(reader, passage, token))
+    out.field_str("read_cursor", token)
+    out.end_object()
+}
+
+// Prefix ends immediately before the first row of the final array. Include
+// the continuation and closing delimiters in the size before keeping a row.
+priv fn finish_agent_page(prefix: str, rows: [str], cursor: Option<str>) -> str {
+    let out = prefix.clone()
+    for i in 0..rows.len {
+        if i != 0 { out.push(",") }
+        out.push(rows[i])
+    }
+    out.push("],\"next_cursor\":${std.json.encode(cursor)}}")
+    move out
+}
+
+priv fn page_cost(prefix: str, row_bytes: u64, count: u64, cursor: Option<str>) -> u64 {
+    let commas = if count == 0 { 0 } else { count - 1 }
+    prefix.len() + row_bytes + commas + "],\"next_cursor\":}".len() + std.json.encode(cursor).len()
+}

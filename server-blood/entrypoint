@@ -1,0 +1,42 @@
+#!/bin/bash
+set -eu
+
+if [[ $# != 0 && "$1" != serve ]]; then
+    exec spool-archive "$@"
+fi
+
+mkdir -p /tmp/spool-nginx
+envsubst '${PORT} ${SPOOL_INTERNAL_PORT}' </opt/spool/ingress.conf >/tmp/spool-nginx/ingress.conf
+nginx -t -c /opt/spool/nginx.conf
+
+archive=
+rm -f /tmp/spool-nginx.pid
+nginx -c /opt/spool/nginx.conf -g 'daemon off;' &
+ingress=$!
+
+shutdown() {
+    kill -QUIT "$ingress" 2>/dev/null || true
+    wait "$ingress" || true
+    if [[ -n "$archive" ]]; then
+        kill -TERM "$archive" 2>/dev/null || true
+        wait "$archive" || true
+    fi
+}
+trap 'shutdown; exit 0' INT TERM
+
+# Nginx writes its PID after opening its listen sockets.
+for (( attempt=0; attempt<50; attempt++ )); do
+    if [[ -s /tmp/spool-nginx.pid ]]; then break; fi
+    if ! kill -0 "$ingress" 2>/dev/null; then exit 1; fi
+    sleep 0.1
+done
+if [[ ! -s /tmp/spool-nginx.pid ]] || ! kill -0 "$ingress" 2>/dev/null; then
+    shutdown
+    exit 1
+fi
+spool-archive serve "$SPOOL_INTERNAL_PORT" --migrate &
+archive=$!
+status=0
+wait -n "$archive" "$ingress" || status=$?
+shutdown
+exit "$status"

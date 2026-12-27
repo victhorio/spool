@@ -1,0 +1,223 @@
+namespace spool_archive
+
+priv const RETENTION_RULE: str = """
+    FROM artifacts a
+    LEFT JOIN artifact_owner owner ON owner.artifact_id=a.id
+    CROSS JOIN LATERAL (SELECT greatest(owner.grace_until,CASE
+      WHEN owner.last_opened_at IS NULL THEN a.created_at+interval '48 hours'
+      ELSE owner.last_opened_at+interval '1440 hours' END) AS expires_at) expiry
+    WHERE a.share_token IS NULL AND a.created_at<=now()-interval '48 hours'
+      AND NOT coalesce(owner.favorite,false) AND expiry.expires_at<=now()
+      AND (a.media_type NOT LIKE 'image/%' OR NOT EXISTS (
+        SELECT 1 FROM artifact_image_references ref WHERE ref.image_id=a.id
+      ))
+    """
+
+priv fn purge_session(source: str, session: str, epoch: u32) -> str
+    needs { Native, Database } fails { ArchiveError, std.Malformed } {
+    let connection = Database.acquire()?
+    defer Database.release(connection)
+    begin_archive_write(connection, epoch)?
+    execute_on(connection, "SELECT pg_advisory_xact_lock_shared(187394170,10)")?
+    cancel_deliveries(connection, source, .Some(session.clone()))?
+    let pair = [source.clone(), session.clone()]
+    let inserted = query_on(connection, """
+        INSERT INTO sessions (source_id,session_id,revision,format,deleted_at)
+        VALUES ($1::uuid,$2,next_archive_revision(0),'opencode.v2',now())
+        ON CONFLICT (source_id,session_id) DO NOTHING RETURNING 1
+        """, pair)?
+    defer Native.clear(inserted)
+    let created = Native.rows(inserted) == 1
+    let locked = query_on(connection, """
+        SELECT (CASE WHEN $3::bool THEN revision ELSE next_archive_revision(revision) END)::text
+        FROM sessions WHERE source_id=$1::uuid AND session_id=$2 FOR UPDATE
+        """, [source.clone(), session.clone(), "$created"])?
+    defer Native.clear(locked)
+    let revision = required_text(locked, 0, 0)?
+    for table in ["artifacts", "expired_artifacts", "messages"] {
+        Native.clear(query_on(connection, "DELETE FROM $table WHERE source_id=$1::uuid AND session_id=$2", pair)?)
+    }
+    Native.clear(query_on(connection, """
+        UPDATE sessions SET revision=$3::bigint,info=NULL,info_sha256=NULL,retrieval_title=NULL,repository=NULL,
+          activity=NULL,parent_id=NULL,archive_title=NULL,archive_activity=NULL,fork_id=NULL,
+          deleted_at=coalesce(deleted_at,now()),received_at=now()
+        WHERE source_id=$1::uuid AND session_id=$2
+        """, [source.clone(), session.clone(), revision.clone()])?)
+    execute_on(connection, "COMMIT")?
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("source_id", source)
+    out.field_str("session_id", session)
+    out.field_str("revision", revision)
+    out.field_bool("deleted", true)
+    out.end_object()
+    std.json.Writer.finish(move out)
+}
+
+priv fn rebuild_timeline(source: str, session: str) -> str
+    needs { Native, Database } fails { ArchiveError, std.Malformed } {
+    let connection = Database.acquire()?
+    defer Database.release(connection)
+    execute_on(connection, "BEGIN")?
+    let pair = [source.clone(), session.clone()]
+    let session_row = query_on(connection, """
+        SELECT revision FROM sessions WHERE source_id=$1::uuid AND session_id=$2 AND deleted_at IS NULL FOR UPDATE
+        """, pair)?
+    defer Native.clear(session_row)
+    let count = 0u64
+    if Native.rows(session_row) != 0 {
+        let queued = query_on(connection, """
+            INSERT INTO timeline_entries (source_id,session_id,message_id,payload_hash)
+            SELECT source_id,session_id,message_id,payload_hash FROM messages WHERE source_id=$1::uuid AND session_id=$2
+            ON CONFLICT (source_id,session_id,message_id) DO UPDATE SET payload_hash=EXCLUDED.payload_hash,
+              role=NULL,agent=NULL,items=NULL,tools=NULL,discovery_text=NULL,invalid_evidence=false,unsupported=false,retry_at=NULL
+            RETURNING 1
+            """, pair)?
+        defer Native.clear(queued)
+        count = Native.rows(queued).to_u64()
+    }
+    execute_on(connection, "COMMIT")?
+    "{\"queued\":$count}"
+}
+
+priv fn purge_artifact(id: str) -> str needs { Native, Database } fails { ArchiveError, std.Malformed } {
+    let connection = Database.acquire()?
+    defer Database.release(connection)
+    execute_on(connection, "BEGIN")?
+    execute_on(connection, "SELECT pg_advisory_xact_lock_shared(187394170,10)")?
+    let removed = query_on(connection, """
+        WITH live AS (DELETE FROM artifacts WHERE id=$1 RETURNING id),
+        expired AS (DELETE FROM expired_artifacts WHERE id=$1 RETURNING id)
+        SELECT id FROM live UNION ALL SELECT id FROM expired
+        """, [id.clone()])?
+    defer Native.clear(removed)
+    if Native.rows(removed) == 0 { fail ArchiveError.Missing }
+    execute_on(connection, "COMMIT")?
+    "{\"id\":\"$id\",\"deleted\":true}"
+}
+
+priv fn preview_retention() -> str needs { Native, Database } fails { ArchiveError, std.Malformed } {
+    let result = query("""
+        WITH pending AS (SELECT EXISTS (SELECT 1 FROM artifact_reference_backfill) AS value),
+        eligible AS (
+          SELECT a.id,a.title,${timestamp_sql("expiry.expires_at")} AS expires_at
+          $RETENTION_RULE AND NOT (SELECT value FROM pending) ORDER BY a.created_at,a.id LIMIT 101
+        )
+        SELECT pending.value::text,eligible.id,eligible.title,eligible.expires_at FROM pending LEFT JOIN eligible ON true
+        """, [])?
+    defer Native.clear(result)
+    let pending = required_text(result, 0, 0)? == "true"
+    let count = if Native.cell_size(result, 0, 1) < 0 { 0 } else { Native.rows(result).to_u64() }
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_bool("references_pending", pending)
+    out.field_bool("more", count > 100)
+    out.key("eligible")
+    out.begin_array()
+    for i in 0..std.num.min(count, 100) {
+        let row = i.to_i32()
+        out.begin_object()
+        out.field_str("id", required_text(result, row, 1)?)
+        out.field_str("title", required_text(result, row, 2)?)
+        out.field_str("expires_at", required_text(result, row, 3)?)
+        out.end_object()
+    }
+    out.end_array()
+    out.end_object()
+    std.json.Writer.finish(move out)
+}
+
+priv struct UnpackResult { converted: u64 = 0, invalid: u64 = 0, first_error: Option<str> = .None }
+
+priv fn unpack_archive(limit: u64) -> UnpackResult needs { Native, Database } fails { ArchiveError, std.Malformed } {
+    let report = UnpackResult {}
+    let source = "00000000-0000-0000-0000-000000000000"
+    let session = ""
+    let id = ""
+    while report.converted < limit {
+        let connection = Database.acquire()?
+        defer Database.release(connection)
+        execute_on(connection, "BEGIN")?
+        let result = query_on(connection, """
+            SELECT source_id::text AS source,session_id,message_id,payload_hash,detail
+            FROM messages m JOIN sessions s USING (source_id,session_id)
+            WHERE (m.source_id,m.session_id,m.message_id)>($1::uuid,$2,$3) AND m.detail IS NOT NULL AND s.deleted_at IS NULL
+            ORDER BY m.source_id,m.session_id,m.message_id LIMIT 1 FOR UPDATE OF s,m SKIP LOCKED
+            """, [source.clone(), session.clone(), id.clone()])?
+        defer Native.clear(result)
+        if Native.rows(result) == 0 {
+            execute_on(connection, "COMMIT")?
+            break
+        }
+        source = required_text(result, 0, 0)?
+        session = required_text(result, 0, 1)?
+        id = required_text(result, 0, 2)?
+        let verified: Option<Evidence> = try unpack_checked(result)
+        if verified is .Some(evidence) && evidence.rendering is .Some(text) {
+            Native.clear(query_on(connection, """
+                UPDATE messages SET payload=$4::json,retrieval_text=$5,detail=NULL
+                WHERE source_id=$1::uuid AND session_id=$2 AND message_id=$3
+                """, [source.clone(), session.clone(), id.clone(), evidence.original.clone(), text.clone()])?)
+            report.converted += 1
+        } else {
+            report.invalid += 1
+            if report.first_error.is_none() { report.first_error = .Some("$source/$session/$id: invalid archive evidence") }
+        }
+        execute_on(connection, "COMMIT")?
+    }
+    move report
+}
+
+priv fn unpack_checked(result: u64) -> Evidence needs { Native } fails { ArchiveError, std.Malformed } {
+    let .Some(detail) = read_cell(result, 0, 4) else { fail ArchiveError.InvalidEvidence }
+    let evidence = unpack(detail)?
+    let .Some(hash) = read_cell(result, 0, 3) else { fail ArchiveError.InvalidEvidence }
+    verify_sha256(evidence.original, hash)?
+    if evidence.rendering is .Some(text) && text.contains("\0") { fail ArchiveError.InvalidEvidence }
+    move evidence
+}
+
+priv fn operator_admin(url: str, args: [str]) -> u8
+    needs { Native, std.sys.Env, std.sys.Stdio, std.sys.Random } {
+    let idle = std.sync.Channel.new<u64>(1)
+    defer std.sync.Channel.close_drain(move idle) { move connection => Native.disconnect(connection) }
+    provide { ConnectedDatabase(url, idle, false) } {
+        try {
+            if args[0] == "session" && args.len == 4 && args[1] == "unpack" && args[2] == "--limit" {
+                let limit = std.num.parse_u64(args[3]) ?? 0
+                if limit == 0 || limit > std.u32.MAX.to_u64() { fail ArchiveError.Malformed }
+                let report = unpack_archive(limit)?
+                let out = std.json.Writer.new()
+                out.begin_object()
+                out.field_u64("converted", report.converted)
+                out.field_u64("invalid", report.invalid)
+                out.field_opt("first_error", report.first_error)
+                out.end_object()
+                std.sys.Stdio.write_out("${std.json.Writer.finish(move out)}\n")?
+                if report.invalid == 0 { 0 } else { 1 }
+            } else {
+                let output = admin_action(args)?
+                std.sys.Stdio.write_out("$output\n")?
+                0
+            }
+        } catch {
+            ArchiveError.Malformed => { std.sys.Stdio.eprintln("spool-archive: invalid operator command or arguments"); 2 },
+            ArchiveError.Missing => { std.sys.Stdio.eprintln("spool-archive: record not found"); 1 },
+            _ => { std.sys.Stdio.eprintln("spool-archive: operator command failed"); 1 },
+        }
+    }
+}
+
+priv fn admin_action(args: [str]) -> str needs { Native, Database, std.sys.Random, std.sys.Env }
+    fails { ArchiveError, std.Malformed } {
+    if args[0] == "source" { return admin_source(args[1..args.len])? }
+    if args[0] == "session" && args.len == 4 && valid_source(args[2]) && valid_id(args[3]) {
+        if args[1] == "purge" { return purge_session(args[2].lower(), args[3], revision_epoch()?)? }
+        if args[1] == "rebuild-timeline" { return rebuild_timeline(args[2], args[3])? }
+    }
+    if args[0] == "artifact" && args.len == 3 {
+        if args[1] == "purge" && valid_artifact_id(args[2]) { return purge_artifact(args[2])? }
+        if args[1] == "sweep" && args[2] == "--dry-run" { return preview_retention()? }
+    }
+    fail ArchiveError.Malformed
+}

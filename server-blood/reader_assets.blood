@@ -1,0 +1,15 @@
+namespace spool_archive
+
+priv shareable service ReaderAssets {
+    fn enabled() -> bool
+    fn respond(req: http.Request, file: str) -> http.Response
+}
+
+priv layer StaticReader(root: Option<std.path.OsPath>): ReaderAssets needs { std.sys.Fs } {
+    fn enabled() -> bool { root.is_some() }
+
+    fn respond(req: http.Request, file: str) -> http.Response {
+        let .Some(directory) = root else { return api_error(404, "not_found") }
+        http.serve_file(directory, file, req)
+    }
+}

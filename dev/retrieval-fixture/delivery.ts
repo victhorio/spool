@@ -54,9 +54,10 @@ export class DeliveryFixture {
         const response = await fetch(`${runtime.url}${url.pathname}${url.search}`, {
           method: request.method, headers, body, signal,
         })
-        if (!this.beforeCommands || url.pathname !== "/v1/delivery/poll" || !response.ok) return response
+        if (url.pathname !== "/v1/delivery/poll" || !response.ok) return response
+        // Blood can send headers before the long-poll body is ready.
         const payload = await response.json() as { commands: WireCommand[] }
-        await this.beforeCommands(payload.commands)
+        await this.beforeCommands?.(payload.commands)
         return Response.json(payload)
       },
       error: (error) => {

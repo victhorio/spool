@@ -1,0 +1,45 @@
+namespace spool_archive
+
+priv fn expensive_request(route: u32) -> bool {
+    route == SYNC_SNAPSHOT || artifact_write_route(route) || agent_route(route) || route == READER_SEARCH ||
+        (buffered_download_route(route) && route != SYNC_MANIFEST)
+}
+
+// Give health, upload authorization, manifests and delivery a separate queue
+// from parsing uploads, scanning the archive and fetching large content.
+priv layer ArchiveWorkerLanes(short: http.WorkerPool, expensive: http.WorkerPool): http.WorkerLane needs { http.SseHub } {
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool {
+        provide { http.WorkerLane.FromPool(short) } { http.WorkerLane.is_closed() }
+    }
+    fn max_response_bytes() -> u64 { http.DEFAULT_WORKER_MAX_RESPONSE_BYTES }
+    fn claim_reactor(reactor_id: u64, move wake: http.OffloadWake) -> bool {
+        let other = wake.share()
+        if !provide { http.WorkerLane.FromPool(short) } { http.WorkerLane.claim_reactor(reactor_id, move wake) } {
+            other.release()
+            return false
+        }
+        if !provide { http.WorkerLane.FromPool(expensive) } { http.WorkerLane.claim_reactor(reactor_id, move other) } {
+            provide { http.WorkerLane.FromPool(short) } { http.WorkerLane.release_reactor(reactor_id) }
+            return false
+        }
+        true
+    }
+    fn release_reactor(reactor_id: u64) {
+        provide { http.WorkerLane.FromPool(short) } { http.WorkerLane.release_reactor(reactor_id) }
+        provide { http.WorkerLane.FromPool(expensive) } { http.WorkerLane.release_reactor(reactor_id) }
+    }
+    fn try_submit(reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move body: http.CompletedBody)
+        -> Result<(), (http.Overloaded, http.Request)> {
+        if expensive_request(meta.route_id) {
+            return provide { http.WorkerLane.FromPool(expensive) } { http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body) }
+        }
+        provide { http.WorkerLane.FromPool(short) } { http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body) }
+    }
+    fn drain_into(reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        let quick = provide { http.WorkerLane.FromPool(short) } { http.WorkerLane.drain_into(reactor_id, mut out) }
+        let slow = provide { http.WorkerLane.FromPool(expensive) } { http.WorkerLane.drain_into(reactor_id, mut out) }
+        quick + slow
+    }
+    fn in_flight() -> u64 { short.in_flight() + expensive.in_flight() }
+}

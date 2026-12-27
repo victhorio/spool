@@ -1,0 +1,229 @@
+namespace spool_archive
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SearchInput {
+    session: str,
+    query: str,
+    revision: Option<str> = .None,
+    include_tools: bool = false,
+    limit: Option<u64> = .None,
+    timeline: bool = false,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Continuation { cursor: str }
+
+priv struct SearchRequest {
+    reference: Reference,
+    search: str,
+    revision: Option<i64>,
+    include_tools: bool,
+    limit: Option<u64>,
+    timeline: bool,
+    before: i64 = AGENT_MAX_POSITION,
+}
+
+priv fn search_request(input: SearchInput) -> SearchRequest fails { ArchiveError } {
+    SearchRequest { reference: parse_reference(input.session)?, search: input.query.clone(),
+        revision: request_revision(input.revision)?, include_tools: input.include_tools, limit: input.limit,
+        timeline: input.timeline }
+}
+
+priv fn search_from_reader(pairs: [(str, str)]) -> SearchRequest fails { ArchiveError, std.Malformed } {
+    let session = optional_param(pairs, "session")?
+    let revision = optional_param(pairs, "revision")?
+    let search = optional_param(pairs, "q")?
+    if session is .Some(id) && revision is .Some(pin) && search is .Some(text) {
+        return search_request(SearchInput { session: id.clone(), revision: .Some(pin.clone()),
+            query: text.clone(), include_tools: true, timeline: true, limit: .Some(20) })?
+    }
+    if session.is_some() || revision.is_some() || search.is_some() { fail ArchiveError.Malformed }
+    search_continuation(required_param(pairs, "cursor")?)?
+}
+
+priv fn search_from_agent(body: str) -> SearchRequest fails { ArchiveError, std.Malformed } {
+    let input: Option<SearchInput> = try std.json.decode<SearchInput>(body)
+    if input is .Some(request) { return search_request(request)? }
+    let token = std.json.decode<Continuation>(body) catch { _ => fail ArchiveError.Malformed }
+    search_continuation(token.cursor)?
+}
+
+priv fn search_continuation(token: str) -> SearchRequest fails { ArchiveError, std.Malformed } {
+    let timeline = token.starts_with("e.")
+    let bytes = cursor_bytes(if timeline { token[2..token.len()] } else { token })?
+    let at: u64 = 1
+    if take_varint(bytes, mut at)? != 1 { fail ArchiveError.Malformed }
+    let source = take_source(bytes, mut at)?
+    let id = take_string(bytes, mut at)?
+    let search = take_string(bytes, mut at)?
+    let revision = bind.unzigzag(take_varint(bytes, mut at)?)
+    let include_tools = take_flag(bytes, mut at)?
+    let limit = if take_flag(bytes, mut at)? { Option<u64>.Some(take_varint(bytes, mut at)?) } else { Option<u64>.None }
+    let before = bind.unzigzag(take_varint(bytes, mut at)?)
+    if at != bytes.len() || revision <= 0 || before < 0 || before >= AGENT_MAX_POSITION || !valid_id(id) {
+        fail ArchiveError.Malformed
+    }
+    SearchRequest { reference: Reference { source: move source, id: move id }, search: move search,
+        revision: .Some(revision), include_tools, limit, timeline, before }
+}
+
+priv fn search_cursor(session: RetrievalSession, request: SearchRequest, before: i64) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(2)
+    out.push_byte(1)
+    put_source(mut out, session.source)?
+    put_string(mut out, session.id)
+    put_string(mut out, request.search)
+    put_varint(mut out, bind.zigzag(session.revision))
+    out.push_byte(if request.include_tools { 1 } else { 0 })
+    if request.limit is .Some(limit) {
+        out.push_byte(1)
+        put_varint(mut out, limit)
+    } else { out.push_byte(0) }
+    put_varint(mut out, bind.zigzag(before))
+    let token = std.enc.base64_str(out.view_of(), .UrlNoPad)
+    if request.timeline { "e.$token" } else { move token }
+}
+
+priv fn search_messages(request: SearchRequest, reader: Option<str>, reader_only: bool) -> str
+    needs { Native, Database } fails { ArchiveError, std.Malformed, std.Overflow } {
+    if reader_only && (!request.include_tools || !request.timeline) { fail ArchiveError.Malformed }
+    let terms = search_terms(request.search)
+    let limit = request.limit ?? 20
+    if terms.is_empty() || limit == 0 || limit > 100 { fail ArchiveError.Malformed }
+    let connection = Database.acquire()?
+    defer Database.release(connection)
+    begin_search(connection)?
+    let session = retrieval_session(connection, request.reference, request.revision, !request.timeline)?
+    let name = retrieval_name(session, request.timeline)
+    let header = std.json.Writer.new()
+    header.begin_object()
+    write_retrieval_session(mut header, session, name, request.timeline, reader)
+    if request.timeline { write_coverage(mut header, connection, session, request.include_tools)? }
+    header.end_object()
+    let fields = std.json.Writer.finish(move header)
+    let prefix = "${fields[0..fields.len() - 1]},\"matches\":["
+    let result = message_matches(connection, session, request, terms, limit)?
+    defer Native.clear(result)
+    execute_on(connection, "COMMIT")?
+
+    let rows: Vec<str> = []
+    let size: u64 = 0
+    let last: Option<str> = .None
+    let next: Option<str> = .None
+    for i in 0..Native.rows(result).to_u64() {
+        if i == limit { next = move last; break }
+        let row = i.to_i32()
+        let position = std.num.parse_i64(required_text(result, row, 0)?)?
+        let fragment = search_hit(result, row, position, session, name, request.include_tools, reader)?
+        let cursor = search_cursor(session, request, position)?
+        if page_cost(prefix, size + fragment.len(), i + 1, .Some(cursor.clone())) > AGENT_PAGE_BYTES {
+            next = move last
+            break
+        }
+        size += fragment.len()
+        rows.push(move fragment)
+        last = .Some(move cursor)
+    }
+    finish_agent_page(prefix, rows, next)
+}
+
+priv fn write_coverage(mut out: std.json.Writer, connection: u64, session: RetrievalSession, tools: bool)
+    needs { Native } fails { ArchiveError, std.Malformed } {
+    let result = query_on(connection, """
+        SELECT (count(*) FILTER (WHERE t.items IS NULL AND NOT coalesce(t.invalid_evidence OR t.unsupported,false)) > 0)::text,
+               (count(*) FILTER (WHERE t.invalid_evidence OR t.unsupported OR ($3::bool AND t.items IS NOT NULL AND t.tools IS NULL)) > 0)::text
+        FROM messages m LEFT JOIN timeline_entries t USING (source_id,session_id,message_id)
+        WHERE m.source_id=$1::uuid AND m.session_id=$2
+        """, [session.source.clone(), session.id.clone(), "$tools"])?
+    defer Native.clear(result)
+    out.key("coverage")
+    out.begin_object()
+    out.field_bool("pending", required_text(result, 0, 0)? == "true")
+    out.field_bool("incomplete", required_text(result, 0, 1)? == "true")
+    out.end_object()
+}
+
+priv fn message_matches(connection: u64, session: RetrievalSession, request: SearchRequest, terms: Vec<str>, limit: u64)
+    -> u64 needs { Native } fails { ArchiveError, std.Malformed } {
+    let params: Vec<str> = [session.source.clone(), session.id.clone(), "${request.before}", "${limit + 1}"]
+    let restriction = "m.source_id=$1::uuid AND m.session_id=$2 AND m.position<$3::int"
+    let ending = "ORDER BY m.position DESC LIMIT $4::int"
+    let tools = request.include_tools
+    if request.timeline {
+        params.push(std.json.encode(terms))
+        let tool_items = if tools { "coalesce(t.tools,'[]'::jsonb)" } else { "'[]'::jsonb" }
+        let filter = if tools { "t.items IS NOT NULL" } else { "t.discovery_text <> ''" }
+        if !tools { append_patterns(mut filter, mut params, "t.discovery_text", terms) }
+        return query_on(connection, """
+            SELECT m.position::text,m.message_id,item.byte_offset::text,item.excerpt,item.kind,item.part::text,item.fingerprint
+            FROM messages m JOIN timeline_entries t USING (source_id,session_id,message_id)
+            CROSS JOIN LATERAL timeline_hit(t.items,$tool_items,ARRAY(SELECT jsonb_array_elements_text($5::jsonb))) item
+            WHERE $filter AND $restriction $ending
+            """, params)?
+    }
+    params.push(terms[0].clone())
+    let filter = restriction.clone()
+    let column = if tools { "(m.conversation_text || E'\\n' || m.tool_text)" } else { "m.conversation_text" }
+    append_patterns(mut filter, mut params, column, terms)
+    let tool_projection = if tools { ", (1,convert_to(m.tool_text,'UTF8'),m.tool_spans)" } else { "" }
+    let offset = if tools { "ranges.start" } else { "ranges.preceding_bytes" }
+    query_on(connection, """
+        SELECT m.position::text,m.message_id,evidence.hit_offset::text,evidence.hit_excerpt,
+               NULL::text,NULL::text,NULL::bytea
+        FROM messages m CROSS JOIN LATERAL (
+          WITH projections(priority,bytes,spans) AS MATERIALIZED (
+            VALUES (0,convert_to(m.conversation_text,'UTF8'),m.conversation_spans) $tool_projection
+          )
+          SELECT $offset + octet_length(left(span.text,hit.start))::bigint AS hit_offset,
+                 substring(span.text FROM hit.start + 1 FOR 300) AS hit_excerpt
+          FROM projections p CROSS JOIN LATERAL (
+            SELECT ordinal,start,length,coalesce(sum(length + 1) OVER (ORDER BY ordinal ROWS
+              BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0)::integer AS preceding_bytes
+            FROM jsonb_array_elements(p.spans) WITH ORDINALITY items(value,ordinal)
+            CROSS JOIN LATERAL (SELECT (value->>0)::integer AS start,
+              (value->>1)::integer - (value->>0)::integer AS length) bounds
+          ) ranges CROSS JOIN LATERAL (
+            SELECT convert_from(substring(p.bytes FROM ranges.preceding_bytes + 1 FOR ranges.length),'UTF8') AS text
+          ) span CROSS JOIN LATERAL (SELECT strpos(lower(span.text),lower($5)) AS position) found
+          CROSS JOIN LATERAL (SELECT greatest(found.position - 129,0) AS start) hit
+          WHERE found.position>0 ORDER BY p.priority,ranges.ordinal LIMIT 1
+        ) evidence WHERE $filter $ending
+        """, params)?
+}
+
+priv fn append_patterns(mut filter: str, mut params: Vec<str>, column: str, terms: [str]) {
+    let mark = "$"
+    for term in terms {
+        params.push(like_pattern(term))
+        filter.push(" AND $column ILIKE $mark${params.len()}::text")
+    }
+}
+
+priv fn like_pattern(term: str) -> str {
+    "%${term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")}%"
+}
+
+priv fn search_hit(result: u64, row: i32, position: i64, session: RetrievalSession, name: str, tools: bool,
+    reader: Option<str>) -> str needs { Native } fails { ArchiveError, std.Malformed, std.Overflow } {
+    let out = std.json.Writer.new()
+    let index = position + 1
+    let offset = std.num.parse_i64(required_text(result, row, 2)?)?
+    let excerpt = required_text(result, row, 3)?
+    if read_text(result, row, 4)? is .Some(kind) && read_cell(result, row, 6) is .Some(fingerprint) {
+        let part: Option<i64> = if read_text(result, row, 5)? is .Some(value) { .Some(std.num.parse_i64(value)?) } else { .None }
+        let passage = Passage { source: session.source.clone(), session: session.id.clone(), revision: session.revision,
+            index, kind: kind.clone(), part, offset, fingerprint: fingerprint.clone() }
+        write_passage_hit(mut out, reader, passage, required_text(result, row, 1)?, excerpt)?
+    } else {
+        out.begin_object()
+        out.field_i64("index", index)
+        out.field_str("excerpt", excerpt)
+        out.field("url", reader_link(reader, name, .Some(index)))
+        out.field_str("read_cursor", legacy_read_cursor(session, index, index, offset, tools)?)
+        out.end_object()
+    }
+    std.json.Writer.finish(move out)
+}

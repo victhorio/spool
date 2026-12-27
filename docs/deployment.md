@@ -2,7 +2,7 @@
 
 Production is one Railway service, `spool`, with Railway PostgreSQL, served at
 `https://spool.example.com` through Cloudflare. Railway builds
-`server/Dockerfile` from GitHub `main` on every push. The service applies
+`server-blood/Dockerfile` from GitHub `main` on every push. The service applies
 migrations at startup, then serves on `PORT` (default 8080); Railway checks
 `/healthz` at the origin, where it needs no credentials. It needs
 `DATABASE_URL`, and `ACCESS_ISSUER` and `ACCESS_AUD` for the reader; without
@@ -14,6 +14,51 @@ Operator commands run the same binary with direct database access.
 Spool keeps sessions after they are deleted locally, so it may hold their only
 copy. Railway backs up the PostgreSQL volume daily, kept 6 days, and weekly,
 kept 27 days. Purged and expired content can remain in backups for up to 27 days.
+
+## Cut over the archive server to Blood
+
+Rehearse with the release candidate on a separate Railway project and database.
+Use synthetic sessions to verify the packaged build on the deployment architecture,
+HTTPS, capture, pinned exports and citations, and delivery. Restore a database
+dump, confirm that Rust can serve it, then stop Rust and start Blood at a higher
+writer epoch. Keep a tested Blood image available for recovery at the new epoch.
+
+Before switching the live archive, check the stored session IDs for path forms
+the Blood router may reject. The following read-only query reports counts
+without returning IDs:
+
+```sql
+SELECT deleted_at IS NOT NULL AS deleted,
+       count(*) FILTER (WHERE session_id ~ '[[:cntrl:]]') AS control_bytes,
+       count(*) FILTER (WHERE right(session_id, 1) IN ('.', ' ')) AS trailing_dot_or_space,
+       count(*) FILTER (WHERE strpos(session_id, chr(92)) > 0) AS backslashes,
+       count(*) FILTER (WHERE strpos(session_id, '/') > 0) AS slashes
+FROM sessions
+GROUP BY deleted_at IS NOT NULL;
+```
+
+If any counts are nonzero, check those ID forms through both capture and reader
+routes before switching. For example, a slash inside an ID can pass one route
+and fail another.
+
+For the live cutover:
+
+1. Record the active deployment and confirm the Railway service has one replica,
+   a `/healthz` health check, and no override of the image entrypoint. Keep
+   `DATABASE_URL` and the existing Access and share configuration. Set
+   `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=40` for Blood shutdowns.
+2. Let in-flight deliveries settle, then stop the Rust deployment and confirm it
+   has stopped. Take a final database backup. Record a `SPOOL_REVISION_EPOCH`
+   higher than every epoch previously used for this archive, outside PostgreSQL.
+   The revision fence does not stop an old server from all other database
+   writes or delivery activity.
+3. Set `RAILWAY_DOCKERFILE_PATH=server-blood/Dockerfile` and the new epoch
+   without triggering a deployment, then deploy the qualified release. Do not
+   use Railway's automatic overlap to hand off the live writer.
+4. Open a pinned transcript with verified original evidence, run a new daemon
+   capture and a delivery, and check signed-in reader access. If sharing is
+   enabled, check that a synthetic share and its images stop working after
+   revocation. After the new epoch is active, recover with Blood at that epoch.
 
 ## Cut over to the Blood daemon
 

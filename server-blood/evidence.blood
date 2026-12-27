@@ -1,0 +1,109 @@
+namespace spool_archive
+
+priv const ORIGINAL_LIMIT: u64 = 16 * 1024 * 1024
+priv const DETAIL_LIMIT: u64 = 64 * 1024 * 1024
+
+priv struct Evidence {
+    original: str,
+    rendering: Option<str>,
+}
+
+@derive(Copy)
+priv struct Span {
+    start: u64,
+    end: u64,
+}
+
+priv fn read_evidence(result: u64, row: i32) -> Evidence
+    needs { Native } fails { ArchiveError, std.Malformed } {
+    if read_cell(result, row, 4) is .Some(packed) {
+        if Native.cell_size(result, row, 2) >= 0 || Native.cell_size(result, row, 3) >= 0 {
+            fail ArchiveError.InvalidEvidence
+        }
+        return unpack(packed)?
+    }
+    Evidence { original: required_text(result, row, 2)?, rendering: read_text(result, row, 3)? }
+}
+
+priv fn unpack(packed: [u8]) -> Evidence fails { ArchiveError, std.Malformed } {
+    if packed.len() < 2 || packed[0] != 1 { fail ArchiveError.InvalidEvidence }
+    let frame = packed[1..packed.len()]
+    let (header, consumed) = std.compress.zstd.scan_frame(frame) catch {
+        _ => fail ArchiveError.InvalidEvidence,
+    }
+    let .Some(size) = header.content_size else { fail ArchiveError.InvalidEvidence }
+    if size < 4 || size > DETAIL_LIMIT + 4 || !header.has_checksum || consumed != frame.len() {
+        fail ArchiveError.InvalidEvidence
+    }
+    let decoded = std.compress.zstd.decompress(frame, size) catch {
+        _ => fail ArchiveError.InvalidEvidence,
+    }
+    if decoded.len() != size { fail ArchiveError.InvalidEvidence }
+    let end = size - 4
+    let boundary = std.bytes.load_u32_le(decoded, end).to_u64()
+    if boundary == 0 || boundary > ORIGINAL_LIMIT || boundary > end { fail ArchiveError.InvalidEvidence }
+    decoded.truncate(end)
+    let text = std.Vec.into_str(move decoded)?
+    if !text.is_char_boundary(boundary) { fail ArchiveError.InvalidEvidence }
+    Evidence { original: text[0..boundary].clone(), rendering: .Some(text[boundary..end].clone()) }
+}
+
+priv fn parse_spans(json: str, rendering: str) -> Vec<Span> fails { ArchiveError, std.json.Bad } {
+    let cursor = std.json.Cursor.new(json)
+    let spans: Vec<Span> = []
+    let previous: u64 = 0
+    while true {
+        let .Some(item) = cursor.next_elem()? else { break }
+        let pair = item
+        let .Some(first) = pair.next_elem()? else { fail ArchiveError.InvalidEvidence }
+        let start = first.as_u64()?
+        let .Some(second) = pair.next_elem()? else { fail ArchiveError.InvalidEvidence }
+        let end = second.as_u64()?
+        if pair.next_elem()?.is_some() || start < previous || end < start || end > rendering.len() ||
+            !rendering.is_char_boundary(start) || !rendering.is_char_boundary(end) {
+            fail ArchiveError.InvalidEvidence
+        }
+        spans.push(Span { start, end })
+        previous = end
+    }
+    move spans
+}
+
+priv fn read_spans(result: u64, row: i32, column: i32, rendering: Option<str>) -> Option<Vec<Span>>
+    needs { Native } fails { ArchiveError, std.Malformed, std.json.Bad } {
+    let .Some(json) = read_text(result, row, column)? else { return .None }
+    let .Some(text) = rendering else { fail ArchiveError.InvalidEvidence }
+    .Some(parse_spans(json, text)?)
+}
+
+priv fn verify_rendering(expected: [u8], rendering: Option<str>, conversation: Option<Vec<Span>>, tools: Option<Vec<Span>>)
+    needs { Native } fails { ArchiveError } {
+    let .Some(text) = rendering else { fail ArchiveError.InvalidEvidence }
+    let .Some(speech_spans) = conversation else { fail ArchiveError.InvalidEvidence }
+    let .Some(tool_spans) = tools else { fail ArchiveError.InvalidEvidence }
+    require_digest(rendering_digest(text, speech_spans, tool_spans)?, expected)?
+}
+
+priv fn rendering_digest(text: str, speech_spans: [Span], tool_spans: [Span]) -> Vec<u8>
+    needs { Native } fails { ArchiveError } {
+    let digest = open_digest()?
+    defer Native.digest_close(digest)
+
+    let fields = std.bytes.Bytes.new()
+    fields.push_u64_le(text.len())
+    update_digest(digest, fields.view_of())?
+    update_digest(digest, text)?
+    fields.clear()
+    append_span_digest(mut fields, speech_spans)
+    append_span_digest(mut fields, tool_spans)
+    update_digest(digest, fields.view_of())?
+    finish_digest(digest)?
+}
+
+priv fn append_span_digest(mut bytes: std.bytes.Bytes, spans: [Span]) {
+    bytes.push_u64_le(spans.len)
+    for span in spans {
+        bytes.push_u64_le(span.start)
+        bytes.push_u64_le(span.end)
+    }
+}

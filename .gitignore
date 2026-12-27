@@ -2,6 +2,7 @@
 /.local/
 /web/dist/
 /client/.blood/
+/server-blood/.blood/
 node_modules/
 .env
 .env.*

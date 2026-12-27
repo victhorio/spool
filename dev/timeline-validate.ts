@@ -6,13 +6,13 @@ import { requestReader } from "../plugin/src/retrieval"
 import { testArchive } from "./archive"
 import { saveTranscript } from "../plugin/src/transcript"
 import { waitFor } from "./command"
-import { LocalStack } from "./stack"
+import { validationStack } from "./stack"
 import { decodeExport, largeTranscript } from "./transcript-fixture"
 
 const local = path.resolve(import.meta.dir, "../.local")
 await mkdir(local, { recursive: true })
 const root = await mkdtemp(path.join(local, "timeline-validate-"))
-const stack = new LocalStack(root)
+const stack = validationStack(root)
 const releaseSignals = stack.handleSignals()
 
 try {
@@ -361,7 +361,9 @@ try {
   console.log("PASS accepted opaque JSON cannot stop the archive projector")
 
   const tool = { type: "tool", name: "\u0001".repeat(256), state: { status: "completed" } }
-  const longId = "\u0002".repeat(510)
+  // Exercise JSON escaping and the ID size limit on both origins. Blood's pinned
+  // path router rejects encoded C0 bytes, independently of the archive's ID limit.
+  const longId = (process.argv.includes("--blood") ? '"' : "\u0002").repeat(510)
   await seedRaw(longId, { id: "\u0001".repeat(510), type: "assistant", content: [
     ...Array.from({ length: 12 }, () => tool),
     { type: "text", text: "The readable sentence survives large activity labels." },

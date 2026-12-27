@@ -1,0 +1,49 @@
+namespace spool_archive
+
+priv fn authenticate_source(req: http.Request) -> str
+    needs { Native, Database } fails { ArchiveError, std.Malformed } {
+    if header_count(req, "authorization") != 1 { fail ArchiveError.Unauthorized }
+    let .Some(token) = req.bearer() else { fail ArchiveError.Unauthorized }
+    let parts = token.split(".")
+    if parts.len() != 3 || parts[0] != "spool_v1" || !valid_source(parts[1]) || parts[2].len() != 43 {
+        fail ArchiveError.Unauthorized
+    }
+    let secret = std.enc.base64_decode_vec(parts[2], std.enc.Base64.UrlNoPad) catch {
+        _ => fail ArchiveError.Unauthorized,
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut secret)
+    let source = parts[1].lower()
+    let result = query("""
+        SELECT token_hash, (last_seen_at IS NULL OR last_seen_at < now() - interval '1 minute')::text
+        FROM sources WHERE id=$1::uuid AND revoked_at IS NULL
+        """, [source.clone()])?
+    defer Native.clear(result)
+    if Native.rows(result) == 0 { fail ArchiveError.Unauthorized }
+    let .Some(expected) = read_cell(result, 0, 0) else { fail ArchiveError.Unauthorized }
+    if Native.secret_matches(secret, expected) != 1 { fail ArchiveError.Unauthorized }
+    if required_text(result, 0, 1)? == "true" {
+        Native.clear(query("""
+            UPDATE sources SET last_seen_at=now()
+            WHERE id=$1::uuid AND revoked_at IS NULL AND token_hash=decode($2,'hex')
+              AND (last_seen_at IS NULL OR last_seen_at < now() - interval '1 minute')
+            """, [source.clone(), hex(expected)])?)
+    }
+    move source
+}
+
+// The framework's header accessor selects the first match. Credentials must
+// be unique, so count names in the already parsed header block.
+priv fn header_count(req: http.Request, name: str) -> u64 {
+    let start = req.head.headers.off.to_u64()
+    let end = start + req.head.headers.len.to_u64()
+    let bytes = req.rx.view_of()
+    let line = start
+    let count: u64 = 0
+    while line < end {
+        let newline = std.bytes.find_byte(bytes, line, end, '\n')
+        let colon = std.bytes.find_byte(bytes, line, newline, ':')
+        if colon < newline && std.bytes.eq_ignore_ascii_case(bytes, line, colon, name) { count += 1 }
+        line = newline + 1
+    }
+    count
+}

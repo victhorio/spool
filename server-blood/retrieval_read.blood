@@ -1,0 +1,376 @@
+namespace spool_archive
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ReadInput {
+    session: str,
+    revision: Option<str> = .None,
+    entry: Option<str> = .None,
+    passage: Option<str> = .None,
+    start: Option<i64> = .None,
+    end: Option<i64> = .None,
+    include_details: bool = true,
+    timeline: bool = false,
+}
+
+priv struct ReadRange {
+    reference: Reference,
+    revision: Option<i64> = .None,
+    start: i64,
+    end: i64,
+    offset: i64 = 0,
+    timeline: bool = false,
+    details: bool = false,
+    entry: Option<str> = .None,
+    passage: Option<Passage> = .None,
+    fingerprint: Option<Vec<u8>> = .None,
+}
+
+priv struct ReadChunk {
+    position: i64,
+    id: str,
+    role: str,
+    text: str,
+    total: i64,
+    fingerprint: Option<Vec<u8>>,
+    activity: Vec<str>,
+}
+
+priv fn read_range(body: str) -> ReadRange fails { ArchiveError, std.Malformed } {
+    let input: Option<ReadInput> = try std.json.decode<ReadInput>(body)
+    let range = if input is .Some(request) {
+        let root = std.json.Cursor.new(body)
+        let explicit: Option<bool> = try { root.field("include_details")?.as_bool()? }
+        initial_range(request, explicit)?
+    } else {
+        let token = std.json.decode<Continuation>(body) catch { _ => fail ArchiveError.Malformed }
+        continued_range(token.cursor)?
+    }
+    if range.start < 1 || range.end < range.start || range.end > AGENT_MAX_POSITION ||
+        range.offset < 0 || range.offset > DETAIL_LIMIT.to_i64() { fail ArchiveError.Malformed }
+    move range
+}
+
+priv fn initial_range(input: ReadInput, details: Option<bool>) -> ReadRange fails { ArchiveError, std.Malformed } {
+    let revision = request_revision(input.revision)?
+    if input.passage is .Some(token) {
+        let p = decode_passage(token)?
+        if input.session != "${p.source}/${p.session}" || revision != .Some(p.revision) || input.entry.is_some() ||
+            input.start.is_some() || input.end.is_some() || details == .Some(true) { fail ArchiveError.Malformed }
+        return passage_range(p)
+    }
+    if input.entry is .Some(id) && (!valid_id(id) || revision.is_none() || input.start.is_some() || input.end.is_some()) {
+        fail ArchiveError.Malformed
+    }
+    let start = input.start ?? 1
+    ReadRange { reference: parse_reference(input.session)?, revision, start, end: input.end ?? start,
+        timeline: input.timeline || input.entry.is_some(), details: input.include_details, entry: input.entry.clone() }
+}
+
+priv fn passage_range(passage: Passage) -> ReadRange {
+    ReadRange { reference: Reference { source: passage.source.clone(), id: passage.session.clone() },
+        revision: .Some(passage.revision), start: passage.index, end: passage.index, offset: passage.offset,
+        timeline: true, passage: .Some(passage.clone()) }
+}
+
+priv fn continued_range(token: str) -> ReadRange fails { ArchiveError, std.Malformed } {
+    if token.starts_with("p.") { return passage_range(decode_passage(token)?) }
+    let bytes = cursor_bytes(token)?
+    let at: u64 = 1
+    let kind = take_varint(bytes, mut at)?
+    if kind != 2 && kind != 3 && kind != 5 && kind != 6 && kind != 7 { fail ArchiveError.Malformed }
+    let source = take_source(bytes, mut at)?
+    let id = take_string(bytes, mut at)?
+    let pin = bind.unzigzag(take_varint(bytes, mut at)?)
+    let start = bind.unzigzag(take_varint(bytes, mut at)?)
+    let end = bind.unzigzag(take_varint(bytes, mut at)?)
+    let offset = bind.unzigzag(take_varint(bytes, mut at)?)
+    if kind == 6 { fail ArchiveError.PassageChanged }
+    if !valid_id(id) || pin <= 0 { fail ArchiveError.Malformed }
+    let typed = kind == 5 || kind == 7
+    let details = if typed { take_flag(bytes, mut at)? } else { kind == 2 }
+    let fingerprint: Option<Vec<u8>> = .None
+    if kind == 7 {
+        if offset <= 0 || bytes.len() - at != 32 { fail ArchiveError.Malformed }
+        fingerprint = .Some(bytes.slice(at, bytes.len()))
+        at += 32
+    }
+    if at != bytes.len() { fail ArchiveError.Malformed }
+    if kind == 5 && offset != 0 { fail ArchiveError.PassageChanged }
+    ReadRange { reference: Reference { source: move source, id: move id }, revision: .Some(pin),
+        start, end, offset, timeline: typed, details, fingerprint: move fingerprint }
+}
+
+priv fn read_cursor(session: RetrievalSession, range: ReadRange, start: i64, offset: i64, fingerprint: Option<Vec<u8>>)
+    -> str fails { ArchiveError, std.Malformed } {
+    if range.passage is .Some(p) {
+        let passage = p.clone()
+        passage.offset = offset
+        return encode_passage(passage)?
+    }
+    if !range.timeline { return legacy_read_cursor(session, start, range.end, offset, range.details)? }
+    let out = std.bytes.Bytes.new()
+    write_read_cursor(mut out, session, if offset == 0 { 5 } else { 7 }, start, range.end, offset)?
+    out.push_byte(if range.details { 1 } else { 0 })
+    if offset != 0 {
+        let .Some(hash) = fingerprint else { fail ArchiveError.InvalidEvidence }
+        if hash.len() != 32 { fail ArchiveError.InvalidEvidence }
+        out.push_bytes(hash)
+    }
+    std.enc.base64_str(out.view_of(), .UrlNoPad)
+}
+
+priv fn legacy_read_cursor(session: RetrievalSession, start: i64, end: i64, offset: i64, details: bool) -> str
+    fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    write_read_cursor(mut out, session, if details { 2 } else { 3 }, start, end, offset)?
+    std.enc.base64_str(out.view_of(), .UrlNoPad)
+}
+
+priv fn write_read_cursor(mut out: std.bytes.Bytes, session: RetrievalSession, kind: u8, start: i64, end: i64, offset: i64)
+    fails { std.Malformed } {
+    out.push_byte(2)
+    out.push_byte(kind)
+    put_source(mut out, session.source)?
+    put_string(mut out, session.id)
+    put_varint(mut out, bind.zigzag(session.revision))
+    put_varint(mut out, bind.zigzag(start))
+    put_varint(mut out, bind.zigzag(end))
+    put_varint(mut out, bind.zigzag(offset))
+}
+
+priv fn read_messages(range: ReadRange, reader: Option<str>) -> str
+    needs { Native, Database } fails { ArchiveError, std.Malformed, std.Overflow, std.json.Bad } {
+    let connection = Database.acquire()?
+    defer Database.release(connection)
+    execute_on(connection, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")?
+    let session = retrieval_session(connection, range.reference, range.revision, !range.timeline)?
+    let selected = range.clone()
+    if range.entry is .Some(id) {
+        selected.start = entry_index(connection, session.source, session.id, id)?
+        selected.end = selected.start
+    }
+    selected.end = std.num.min(selected.end, session.count)
+    let name = retrieval_name(session, range.timeline)
+    let header = std.json.Writer.new()
+    header.begin_object()
+    write_retrieval_session(mut header, session, name, range.timeline, reader)
+    header.end_object()
+    let fields = std.json.Writer.finish(move header)
+    let prefix = "${fields[0..fields.len() - 1]},\"messages\":["
+    if range.passage is .Some(passage) {
+        let body = read_passage(connection, passage, AGENT_PAGE_BYTES)?
+        execute_on(connection, "COMMIT")?
+        let .Some(role) = body.role else { fail ArchiveError.NotIndexed }
+        let chunk = ReadChunk { position: range.start - 1, id: body.entry.clone(), role: role.clone(),
+            text: utf8_page(body.bytes)?, total: body.total, fingerprint: .None, activity: [] }
+        let .Some((entry, cursor, _)) = fit_read_chunk(prefix, 0, 0, session, name, selected, chunk, reader)?
+            else { fail ArchiveError.ResponseTooLarge }
+        return finish_agent_page(prefix, [move entry], cursor)
+    }
+    let result = read_rows(connection, session, selected)?
+    defer Native.clear(result)
+    execute_on(connection, "COMMIT")?
+    if range.fingerprint.is_some() && Native.rows(result) == 0 { fail ArchiveError.PassageChanged }
+    let rows: Vec<str> = []
+    let size: u64 = 0
+    let remaining: u64 = 1024 * 1024
+    let next: Option<str> = .None
+    for i in 0..Native.rows(result).to_u64() {
+        let .Some(chunk) = decode_read_row(result, i.to_i32(), selected, mut remaining)? else { break }
+        if fit_read_chunk(prefix, size, i, session, name, selected, chunk, reader)? is .Some((entry, cursor, partial)) {
+            size += entry.len()
+            rows.push(entry.clone())
+            next = cursor.clone()
+            if partial { break }
+        } else {
+            if i == 0 { fail ArchiveError.ResponseTooLarge }
+            let offset = if chunk.position == selected.start - 1 { range.offset } else { 0 }
+            next = .Some(read_cursor(session, selected, chunk.position + 1, offset, chunk.fingerprint)?)
+            break
+        }
+    }
+    if page_cost(prefix, size, rows.len(), next) > AGENT_PAGE_BYTES { fail ArchiveError.ResponseTooLarge }
+    finish_agent_page(prefix, rows, next)
+}
+
+priv fn entry_index(connection: u64, source: str, id: str, entry: str) -> i64
+    needs { Native } fails { ArchiveError, std.Malformed, std.Overflow } {
+    let result = query_on(connection, """
+        SELECT (position + 1)::text FROM messages WHERE source_id=$1::uuid AND session_id=$2 AND message_id=$3
+        """, [source.clone(), id.clone(), entry.clone()])?
+    defer Native.clear(result)
+    if Native.rows(result) == 0 { fail ArchiveError.Missing }
+    std.num.parse_i64(required_text(result, 0, 0)?)?
+}
+
+priv fn read_rows(connection: u64, session: RetrievalSession, range: ReadRange) -> u64
+    needs { Native } fails { ArchiveError, std.Malformed } {
+    let packed = if range.details { "CASE WHEN m.position=$3 OR octet_length(m.detail)<=$6 THEN m.detail END" }
+        else { "NULL::bytea" }
+    let packed_cost = if range.details { "coalesce(octet_length(detail),0)" } else { "0" }
+    let shown = if range.details { "retrieval_text" } else { "conversation_text" }
+    let role = "m.retrieval_role"
+    let outline = if range.details { "NULL::text" } else { "CASE WHEN m.position<>$3 OR $5=0 THEN m.outline::text END" }
+    let has_tools = if range.details { "'false'::text" } else { "coalesce(octet_length(m.tool_text)>0,false)::text" }
+    let activity = "NULL::text"
+    let joins = ""
+    let cost = shown.clone()
+    let pending = "NULL::text"
+    let fingerprint = "NULL::bytea"
+    let candidates = "messages"
+    if range.timeline {
+        joins = "LEFT JOIN timeline_entries t USING (source_id,session_id,message_id)"
+        candidates = "messages $joins"
+        fingerprint = "sha256(body)"
+        outline = "NULL::text"
+        has_tools = "'false'::text"
+        if range.details {
+            shown = "CASE WHEN m.detail IS NULL THEN coalesce(m.retrieval_text,timeline_details(t.items,t.tools)) END"
+            role = "coalesce(m.retrieval_role,t.role)"
+            cost = "coalesce(retrieval_text,t.discovery_text)"
+            pending = "CASE WHEN t.items IS NULL AND m.retrieval_role IS NULL THEN (NOT coalesce(t.invalid_evidence OR t.unsupported,false))::text END"
+        } else {
+            shown = "projected.speech"
+            role = "t.role"
+            cost = "t.discovery_text"
+            activity = "projected.activity::text"
+            pending = "CASE WHEN t.items IS NULL THEN (NOT coalesce(t.invalid_evidence OR t.unsupported,false))::text END"
+            joins.push("""
+                CROSS JOIN LATERAL (
+                  SELECT coalesce(string_agg(value->>'text',E'\n' ORDER BY ordinal) FILTER (WHERE value->>'kind'='speech'),'') AS speech,
+                         coalesce(jsonb_agg(value - 'preview' ORDER BY ordinal) FILTER (WHERE activity_rank BETWEEN 1 AND 12
+                           AND value->>'kind'<>'speech'),'[]'::jsonb) AS activity
+                  FROM (SELECT value,ordinal,count(*) FILTER (WHERE value->>'kind'<>'speech')
+                        OVER (ORDER BY ordinal) AS activity_rank
+                        FROM jsonb_array_elements(t.items) WITH ORDINALITY AS items(value,ordinal)) ranked
+                ) projected
+                """)
+        }
+    }
+    query_on(connection, """
+        WITH candidates AS MATERIALIZED (
+          SELECT position,sum(512 + $packed_cost + least(coalesce(octet_length($cost),0),$6::int)::bigint)
+            OVER (ORDER BY position) AS bytes
+          FROM $candidates WHERE source_id=$1::uuid AND session_id=$2 AND position>=$3::int AND position<$4::int
+          ORDER BY position LIMIT 200
+        )
+        SELECT m.position::text,m.message_id,$role,$packed,m.payload_hash,$pending,$fingerprint,
+          octet_length(body)::text,substring(body FROM (CASE WHEN m.position=$3 THEN $5::int ELSE 0 END) + 1 FOR $6::int),
+          $outline,$activity,$has_tools
+        FROM candidates JOIN messages m USING (position) $joins
+        CROSS JOIN LATERAL (SELECT convert_to($shown,'UTF8') AS body OFFSET 0) rendered
+        WHERE m.source_id=$1::uuid AND m.session_id=$2 AND (m.position=$3 OR candidates.bytes<=98304) ORDER BY m.position
+        """, [session.source.clone(), session.id.clone(), "${range.start - 1}", "${range.end}", "${range.offset}", "$AGENT_PAGE_BYTES"])?
+}
+
+priv fn decode_read_row(result: u64, row: i32, range: ReadRange, mut remaining: u64) -> Option<ReadChunk>
+    needs { Native } fails { ArchiveError, std.Malformed, std.Overflow, std.json.Bad } {
+    let position = std.num.parse_i64(required_text(result, row, 0)?)?
+    let first = position == range.start - 1
+    let offset = if first { range.offset } else { 0 }
+    if read_text(result, row, 5)? is .Some(pending) {
+        if !first { return .None }
+        if pending == "true" { fail ArchiveError.TimelinePending }
+        fail ArchiveError.InvalidEvidence
+    }
+    let fingerprint = read_cell(result, row, 6)
+    let (bytes, total) = if read_cell(result, row, 8) is .Some(chunk) {
+        (chunk.clone(), std.num.parse_i64(required_text(result, row, 7)?)?)
+    } else if read_cell(result, row, 3) is .Some(frame) {
+        let size = detail_expansion(.Some(frame.clone()))
+        if size > remaining && !first { return .None }
+        remaining -= std.num.min(remaining, size)
+        let evidence = unpack(frame)?
+        let .Some(hash) = read_cell(result, row, 4) else { fail ArchiveError.InvalidEvidence }
+        verify_sha256(evidence.original, hash)?
+        let .Some(text) = evidence.rendering else { fail ArchiveError.InvalidEvidence }
+        if offset.to_u64() > text.len() || !text.is_char_boundary(offset.to_u64()) { fail ArchiveError.Malformed }
+        if range.timeline {
+            let digest = Vec.filled<u8>(32, 0)
+            if Native.sha256(text, mut digest) != 1 { fail ArchiveError.DigestFailed }
+            fingerprint = .Some(move digest)
+        }
+        let all: [u8] = text
+        let start = offset.to_u64()
+        let buffer = std.bytes.Bytes.with_capacity(std.num.min(text.len() - start, AGENT_PAGE_BYTES))
+        buffer.push_bytes(all[start..std.num.min(text.len(), start + AGENT_PAGE_BYTES)])
+        (std.bytes.Bytes.into_vec(move buffer), text.len().to_i64())
+    } else {
+        if range.details && !first { return .None }
+        fail ArchiveError.NotIndexed
+    }
+    if first && range.fingerprint.is_some() && range.fingerprint != fingerprint { fail ArchiveError.PassageChanged }
+    if offset > total { fail ArchiveError.Malformed }
+    let text = utf8_page(bytes)?
+    let activity = if !range.details && offset == 0 {
+        read_activity(read_text(result, row, 10)?, read_text(result, row, 9)?, required_text(result, row, 11)? == "true", total == 0)?
+    } else { [] }
+    let .Some(role) = read_text(result, row, 2)? else { fail ArchiveError.NotIndexed }
+    .Some(ReadChunk { position, id: required_text(result, row, 1)?, role: move role,
+        text: move text, total, fingerprint: move fingerprint, activity: move activity })
+}
+
+priv fn fit_read_chunk(prefix: str, size: u64, count: u64, session: RetrievalSession, name: str, range: ReadRange,
+    chunk: ReadChunk, reader: Option<str>) -> Option<(str, Option<str>, bool)>
+    fails { ArchiveError, std.Malformed, std.json.Bad } {
+    let index = chunk.position + 1
+    let offset = if index == range.start { range.offset } else { 0 }
+    let fields = std.json.Writer.new()
+    fields.begin_object()
+    fields.field_i64("index", index)
+    let url = if range.passage is .Some(p) {
+        passage_link(reader, p, encode_passage(p)?)
+    } else if range.timeline {
+        entry_link(reader, name, chunk.id, session.revision)
+    } else { reader_link(reader, name, .Some(index)) }
+    fields.field("url", url)
+    fields.field_str("id", chunk.id)
+    fields.field_str("role", chunk.role)
+    fields.field_i64("offset_bytes", offset)
+    fields.field_i64("total_bytes", chunk.total)
+    if range.passage is .Some(p) {
+        fields.field_str("kind", p.kind)
+        fields.field("part", p.part)
+    } else if !chunk.activity.is_empty() {
+        fields.key("activity")
+        fields.begin_array()
+        for hint in chunk.activity { fields.raw(hint)? }
+        fields.end_array()
+    }
+    fields.end_object()
+    let base = std.json.Writer.finish(move fields)
+    let base_length = base.len() - 1
+    let boundaries: Vec<u64> = [0]
+    let at: u64 = 0
+    while at < chunk.text.len() {
+        at += std.text.decode_char(chunk.text, at).len
+        boundaries.push(at)
+    }
+    let low: u64 = 0
+    let high = boundaries.len() - 1
+    while low < high {
+        let middle = low + (high - low + 1) / 2
+        let length = boundaries[middle]
+        let encoded = std.json.encode(chunk.text[0..length])
+        let cursor = read_continuation(session, range, chunk, offset, length)?
+        let row_length = base_length + ",\"text\":}".len() + encoded.len()
+        if page_cost(prefix, size + row_length, count + 1, cursor) <= AGENT_PAGE_BYTES { low = middle }
+        else { high = middle - 1 }
+    }
+    let length = boundaries[low]
+    if length == 0 && !chunk.text.is_empty() { return .None }
+    let fragment = "${base[0..base_length]},\"text\":${std.json.encode(chunk.text[0..length])}}"
+    let cursor = read_continuation(session, range, chunk, offset, length)?
+    if page_cost(prefix, size + fragment.len(), count + 1, cursor) > AGENT_PAGE_BYTES { return .None }
+    .Some((move fragment, move cursor, offset + length.to_i64() < chunk.total))
+}
+
+priv fn read_continuation(session: RetrievalSession, range: ReadRange, chunk: ReadChunk, offset: i64, served: u64)
+    -> Option<str> fails { ArchiveError, std.Malformed } {
+    let index = chunk.position + 1
+    let after = offset + served.to_i64()
+    if after < chunk.total { return .Some(read_cursor(session, range, index, after, chunk.fingerprint)?) }
+    if index < range.end { return .Some(read_cursor(session, range, index + 1, 0, .None)?) }
+    .None
+}

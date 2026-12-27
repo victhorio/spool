@@ -1,0 +1,5 @@
+services:
+  server:
+    stop_grace_period: 40s
+    build:
+      dockerfile: server-blood/Dockerfile

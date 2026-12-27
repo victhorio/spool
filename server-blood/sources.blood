@@ -1,0 +1,103 @@
+namespace spool_archive
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SourceAlias { alias: str }
+
+priv struct SourceSecret { encoded: str, hash: str }
+
+priv fn source_secret() -> SourceSecret needs { Native, std.sys.Random } fails { ArchiveError } {
+    let secret = std.sys.Random.bytes(32) catch { _ => fail ArchiveError.DigestFailed }
+    defer std.crypto.Wipe.wipe_in_place(mut secret)
+    SourceSecret { encoded: std.enc.base64_str(secret, .UrlNoPad), hash: snapshot_hash(secret)? }
+}
+
+priv fn credential_json(source: str, secret: SourceSecret, alias: Option<str>) -> str {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("source_id", source)
+    out.field_str("token", "spool_v1.$source.${secret.encoded}")
+    out.field_opt("alias", alias)
+    out.end_object()
+    std.json.Writer.finish(move out)
+}
+
+priv fn assign_alias(source: str, body: str) -> str
+    needs { Native, Database } fails { ArchiveError, std.Malformed } {
+    let request = std.json.decode<SourceAlias>(body) catch { _ => fail ArchiveError.Malformed }
+    if !valid_alias(request.alias) { fail ArchiveError.Malformed }
+    let result = query("""
+        UPDATE sources SET alias=$2 WHERE id=$1::uuid AND alias IS NULL RETURNING alias
+        """, [source.clone(), request.alias.clone()])?
+    defer Native.clear(result)
+    if Native.rows(result) == 0 {
+        let existing = query("SELECT alias FROM sources WHERE id=$1::uuid", [source.clone()])?
+        defer Native.clear(existing)
+        if Native.rows(existing) != 1 || required_text(existing, 0, 0)? != request.alias {
+            fail ArchiveError.Http { status: 409, code: "source_alias_mismatch" }
+        }
+    }
+    std.json.encode(request)
+}
+
+priv fn admin_source(args: [str]) -> str
+    needs { Native, Database, std.sys.Random } fails { ArchiveError, std.Malformed } {
+    if args.len == 3 && args[0] == "add" && args[1] == "--label" {
+        let label = args[2]
+        if label.len() > 256 || trim_whitespace(label).is_empty() || label.contains("\0") { fail ArchiveError.Malformed }
+        let token = source_secret()?
+        let result = query("""
+            INSERT INTO sources (id,label,token_hash) VALUES (gen_random_uuid(),$1,decode($2,'hex')) RETURNING id::text
+            """, [label.clone(), token.hash.clone()])?
+        defer Native.clear(result)
+        return credential_json(required_text(result, 0, 0)?, token, .None)
+    }
+    if args.len != 2 || !valid_source(args[1]) { fail ArchiveError.Malformed }
+    let source = args[1].lower()
+    if args[0] == "rotate" {
+        let secret = source_secret()?
+        let result = query("""
+            UPDATE sources SET token_hash=decode($2,'hex') WHERE id=$1::uuid AND revoked_at IS NULL RETURNING id
+            """, [source.clone(), secret.hash.clone()])?
+        defer Native.clear(result)
+        if Native.rows(result) != 1 { fail ArchiveError.Missing }
+        return credential_json(source, secret, .None)
+    }
+    if args[0] != "revoke" { fail ArchiveError.Malformed }
+    let connection = Database.acquire()?
+    defer Database.release(connection)
+    execute_on(connection, "BEGIN")?
+    let result = query_on(connection, """
+        UPDATE sources SET revoked_at=coalesce(revoked_at,now()) WHERE id=$1::uuid RETURNING id
+        """, [source.clone()])?
+    defer Native.clear(result)
+    if Native.rows(result) != 1 { fail ArchiveError.Missing }
+    cancel_deliveries(connection, source, .None)?
+    execute_on(connection, "COMMIT")?
+    "{\"source_id\":\"$source\",\"revoked\":true}"
+}
+
+priv fn cancel_deliveries(connection: u64, source: str, session: Option<str>)
+    needs { Native } fails { ArchiveError, std.Malformed } {
+    if session is .Some(id) { lock_delivery_session(connection, source, id)? }
+    let target = session.clone() ?? ""
+    Native.clear(query_on(connection, """
+        WITH affected AS (
+          SELECT id FROM deliveries WHERE outcome IS NULL AND
+            ((source_id=$1::uuid AND ($2='' OR session_id=$2)) OR
+              (sender_source_id=$1::uuid AND ($2='' OR sender_session_id=$2)))
+          ORDER BY id FOR UPDATE
+        )
+        UPDATE deliveries d SET text=NULL,directory=NULL,model=NULL,
+          failure=CASE WHEN $2='' THEN 'source_revoked' ELSE 'session_purged' END,
+          outcome=CASE WHEN d.offered_protocol IS NULL THEN 'cancelled' ELSE 'uncertain' END
+        FROM affected WHERE d.id=affected.id
+        """, [source.clone(), move target])?)
+}
+
+priv fn lock_delivery_session(connection: u64, source: str, session: str)
+    needs { Native } fails { ArchiveError, std.Malformed } {
+    Native.clear(query_on(connection, """
+        SELECT pg_advisory_xact_lock(${delivery_session_key("$1::uuid", "$2::text")})
+        """, [source.clone(), session.clone()])?)
+}

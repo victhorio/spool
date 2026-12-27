@@ -1,0 +1,113 @@
+namespace spool_archive
+
+priv shareable extern service Native {
+    fn connect(url: std.ffi.CStr, read_only: i32) -> u64 = "spool_archive_connect"
+    fn disconnect(connection: u64) = "spool_archive_disconnect"
+    fn reset_transaction(connection: u64) -> i32 = "spool_archive_reset_transaction"
+    fn query(connection: u64, sql: std.ffi.CStr, addresses: [u64]) -> u64 = "spool_archive_query"
+    fn script(connection: u64, sql: std.ffi.CStr) -> i32 = "spool_archive_script"
+    fn clear(result: u64) = "spool_archive_clear"
+    fn rows(result: u64) -> i32 = "spool_archive_rows"
+    fn cell_size(result: u64, row: i32, column: i32) -> i32 = "spool_archive_cell_size"
+    fn cell_copy(result: u64, row: i32, column: i32, mut output: [u8]) = "spool_archive_cell_copy"
+    fn digest_open() -> u64 = "spool_archive_digest_open"
+    fn digest_update(digest: u64, bytes: [u8]) -> i32 = "spool_archive_digest_update"
+    fn digest_finish(digest: u64, mut output: [u8]) -> i32 = "spool_archive_digest_finish"
+    fn digest_close(digest: u64) = "spool_archive_digest_close"
+    fn sha256(bytes: [u8], mut output: [u8]) -> i32 = "spool_archive_sha256"
+    fn sha384(bytes: [u8], mut output: [u8]) -> i32 = "spool_archive_sha384"
+    fn secret_matches(secret: [u8], expected: [u8]) -> i32 = "spool_archive_secret_matches"
+    fn share_matches(secret: [u8], message: [u8], proof: [u8]) -> i32 = "spool_archive_share_matches"
+    fn curl_start() -> i32 = "spool_archive_curl_start"
+    fn curl_stop() = "spool_archive_curl_stop"
+    fn fetch_keys(url: std.ffi.CStr, mut output: [u8]) -> i32 = "spool_archive_fetch_keys"
+    fn verify_rs256(modulus: [u8], exponent: [u8], signed: [u8], signature: [u8]) -> i32 = "spool_archive_verify_rs256"
+}
+
+priv enum ArchiveError {
+    Http { status: u16, code: str },
+    Edit { code: str, index: u64 },
+    Database,
+    Missing,
+    RevisionChanged(str),
+    RevisionConflict(str),
+    NoRevision,
+    SessionDeleted,
+    InvalidManifest,
+    PassageChanged,
+    TimelinePending,
+    NotIndexed,
+    ResponseTooLarge,
+    TooLarge,
+    UnsupportedContentType,
+    UnsupportedContentEncoding,
+    Ambiguous { candidates: Vec<str>, more: bool },
+    Unauthorized,
+    Malformed,
+    Busy,
+    OutputClosed,
+    Forbidden,
+    ForbiddenOrigin,
+    AccessUnavailable,
+    InvalidEvidence,
+    DigestFailed,
+    MigrationHistory,
+    StaleEpoch,
+}
+
+priv fn connect(url: str, read_only: bool) -> u64 needs { Native } fails { ArchiveError, std.Malformed } {
+    provide { std.mem.Arena } {
+        let connection = Native.connect(std.ffi.CStr.from_str(url)?, if read_only { 1 } else { 0 })
+        if connection == 0 { fail ArchiveError.Database }
+        connection
+    }
+}
+
+priv fn read_cell(result: u64, row: i32, column: i32) -> Option<Vec<u8>> needs { Native } {
+    let length = Native.cell_size(result, row, column)
+    if length < 0 { return .None }
+    let bytes = Vec.filled<u8>(length.to_u64(), 0)
+    Native.cell_copy(result, row, column, mut bytes)
+    .Some(move bytes)
+}
+
+priv fn read_text(result: u64, row: i32, column: i32) -> Option<str>
+    needs { Native } fails { std.Malformed } {
+    let .Some(bytes) = read_cell(result, row, column) else { return .None }
+    .Some(std.Vec.into_str(move bytes)?)
+}
+
+priv fn required_text(result: u64, row: i32, column: i32) -> str
+    needs { Native } fails { ArchiveError, std.Malformed } {
+    let .Some(text) = read_text(result, row, column)? else { fail ArchiveError.InvalidEvidence }
+    move text
+}
+
+priv fn verify_sha256(bytes: [u8], expected: [u8]) needs { Native } fails { ArchiveError } {
+    let actual = Vec.filled<u8>(32, 0)
+    if Native.sha256(bytes, mut actual) != 1 { fail ArchiveError.DigestFailed }
+    require_digest(actual, expected)?
+}
+
+priv fn require_digest(actual: [u8], expected: [u8]) fails { ArchiveError } {
+    if expected.len() != 32 { fail ArchiveError.InvalidEvidence }
+    for i in 0..32 {
+        if expected[i] != actual[i] { fail ArchiveError.InvalidEvidence }
+    }
+}
+
+priv fn open_digest() -> u64 needs { Native } fails { ArchiveError } {
+    let digest = Native.digest_open()
+    if digest == 0 { fail ArchiveError.DigestFailed }
+    digest
+}
+
+priv fn update_digest(digest: u64, bytes: [u8]) needs { Native } fails { ArchiveError } {
+    if Native.digest_update(digest, bytes) != 1 { fail ArchiveError.DigestFailed }
+}
+
+priv fn finish_digest(digest: u64) -> Vec<u8> needs { Native } fails { ArchiveError } {
+    let out = Vec.filled<u8>(32, 0)
+    if Native.digest_finish(digest, mut out) != 1 { fail ArchiveError.DigestFailed }
+    move out
+}

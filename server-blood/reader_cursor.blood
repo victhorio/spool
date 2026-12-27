@@ -1,0 +1,141 @@
+namespace spool_archive
+
+// The reader's version-2 cursors use Postcard's LEB128 and zigzag scalars.
+// UUID's Serde representation is a length-prefixed sequence of 16 bytes.
+priv struct MessageCursor {
+    source: str,
+    session: str,
+    revision: i64,
+    position: i64,
+    forward: bool,
+}
+
+priv struct Passage {
+    source: str,
+    session: str,
+    revision: i64,
+    index: i64,
+    kind: str,
+    part: Option<i64>,
+    offset: i64,
+    fingerprint: Vec<u8>,
+}
+
+priv fn cursor_bytes(token: str) -> Vec<u8> fails { ArchiveError, std.Malformed } {
+    if token.len() > 8192 { fail ArchiveError.Malformed }
+    let bytes = std.enc.base64_decode_vec(token, .UrlNoPad)?
+    if bytes.is_empty() || bytes[0] != 2 { fail ArchiveError.Malformed }
+    move bytes
+}
+
+priv fn put_varint(mut out: std.bytes.Bytes, number: u64) {
+    let bytes = [0u8; 10]
+    let n = bind.put_u64_varint(mut bytes, 0, number)
+    out.push_bytes(bytes[0..n])
+}
+
+priv fn take_varint(bytes: [u8], mut at: u64) -> u64 fails { ArchiveError } {
+    let .Ok { value, next } = bind.read_uleb128(bytes, at) else { fail ArchiveError.Malformed }
+    at = next
+    value
+}
+
+priv fn put_string(mut out: std.bytes.Bytes, text: str) {
+    put_varint(mut out, text.len())
+    out.push_str(text)
+}
+
+priv fn take_string(bytes: [u8], mut at: u64) -> str fails { ArchiveError, std.Malformed } {
+    let count = take_varint(bytes, mut at)?
+    if count > bytes.len - at { fail ArchiveError.Malformed }
+    let start = at
+    at += count
+    std.bytes.to_str(bytes[start..at])?
+}
+
+priv fn put_source(mut out: std.bytes.Bytes, id: str) fails { std.Malformed } {
+    out.push_byte(16)
+    out.push_bytes(std.enc.hex_decode_vec(id.replace("-", ""))?)
+}
+
+priv fn take_source(bytes: [u8], mut at: u64) -> str fails { ArchiveError } {
+    let count = take_varint(bytes, mut at)?
+    if count != 16 || count > bytes.len - at { fail ArchiveError.Malformed }
+    let text = hex(bytes[at..at + 16])
+    at += 16
+    "${text[0..8]}-${text[8..12]}-${text[12..16]}-${text[16..20]}-${text[20..32]}"
+}
+
+priv fn encode_message_cursor(cursor: MessageCursor) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(2)
+    out.push_byte(if cursor.forward { 2 } else { 1 })
+    put_source(mut out, cursor.source)?
+    put_string(mut out, cursor.session)
+    put_varint(mut out, bind.zigzag(cursor.revision))
+    put_varint(mut out, bind.zigzag(cursor.position))
+    std.enc.base64_str(out.view_of(), .UrlNoPad)
+}
+
+priv fn decode_message_cursor(token: str) -> MessageCursor fails { ArchiveError, std.Malformed } {
+    let bytes = cursor_bytes(token)?
+    let at: u64 = 1
+    let kind = take_varint(bytes, mut at)?
+    if kind != 1 && kind != 2 { fail ArchiveError.Malformed }
+    let source = take_source(bytes, mut at)?
+    let session = take_string(bytes, mut at)?
+    let revision = bind.unzigzag(take_varint(bytes, mut at)?)
+    let position = bind.unzigzag(take_varint(bytes, mut at)?)
+    if at != bytes.len() || revision <= 0 || position <= 0 || position > 2147483647 || !valid_id(session) {
+        fail ArchiveError.Malformed
+    }
+    MessageCursor { source: move source, session: move session, revision, position, forward: kind == 2 }
+}
+
+priv fn encode_passage(passage: Passage) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(2)
+    put_source(mut out, passage.source)?
+    put_string(mut out, passage.session)
+    put_varint(mut out, bind.zigzag(passage.revision))
+    put_varint(mut out, bind.zigzag(passage.index))
+    put_string(mut out, passage.kind)
+    if passage.part is .Some(part) {
+        out.push_byte(1)
+        put_varint(mut out, bind.zigzag(part))
+    } else { out.push_byte(0) }
+    put_varint(mut out, bind.zigzag(passage.offset))
+    out.push_bytes(passage.fingerprint)
+    "p.${std.enc.base64_str(out.view_of(), .UrlNoPad)}"
+}
+
+priv fn decode_passage(token: str) -> Passage fails { ArchiveError, std.Malformed } {
+    if !token.starts_with("p.") { fail ArchiveError.Malformed }
+    let bytes = cursor_bytes(token[2..token.len()])?
+    let at: u64 = 1
+    let source = take_source(bytes, mut at)?
+    let session = take_string(bytes, mut at)?
+    let revision = bind.unzigzag(take_varint(bytes, mut at)?)
+    let index = bind.unzigzag(take_varint(bytes, mut at)?)
+    let kind = take_string(bytes, mut at)?
+    let part = match take_varint(bytes, mut at)? {
+        0 => Option<i64>.None,
+        1 => {
+            let number = bind.unzigzag(take_varint(bytes, mut at)?)
+            if number < 0 || number > 2147483647 { fail ArchiveError.Malformed }
+            Option<i64>.Some(number)
+        },
+        _ => fail ArchiveError.Malformed,
+    }
+    let offset = bind.unzigzag(take_varint(bytes, mut at)?)
+    if bytes.len() - at != 32 || revision <= 0 || index <= 0 || index > 2147483647 ||
+        offset < 0 || offset > DETAIL_LIMIT.to_i64() || !valid_id(session) || !valid_focus(kind) {
+        fail ArchiveError.Malformed
+    }
+    Passage { source: move source, session: move session, revision, index, kind: move kind, part, offset,
+        fingerprint: bytes.slice(at, bytes.len()) }
+}
+
+priv fn valid_focus(kind: str) -> bool {
+    kind == "speech" || kind == "tool" || kind == "compaction" || kind == "delegation_call" || kind == "delegation_report"
+}

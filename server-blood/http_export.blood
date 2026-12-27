@@ -1,0 +1,194 @@
+namespace spool_archive
+
+priv enum ExportFrame {
+    Bytes(std.bytes.Bytes),
+    Complete,
+    Interrupted,
+}
+
+priv linear struct Download {
+    request: u64,
+    frames: Option<std.sync.Channel<ExportFrame>>,
+    buffered: Option<DownloadBody> = .None,
+    fragment: u64 = 0,
+    offset: u64 = 0,
+}
+
+priv enum DownloadBody {
+    Json(Vec<str>),
+    Binary(Vec<u8>),
+}
+
+priv linear struct ExportJob {
+    session: Session,
+    output: std.sync.Sink<ExportFrame>,
+}
+
+priv shareable service Downloads {
+    fn register(request: u64, reserve: bool) -> bool
+    fn start_export(request: u64, move session: Session) -> bool
+    fn start_buffered(request: u64, move body: DownloadBody) -> bool
+    fn pull(request: u64, mut out: std.bytes.Bytes) -> http.PullStep
+    fn close(request: u64)
+    fn close_all()
+}
+
+priv layer DownloadSlots(active: std.sync.Shared<std.sync.Mutex<Vec<Download>>>, jobs: std.sync.Channel<ExportJob>): Downloads {
+    fn register(request: u64, reserve: bool) -> bool {
+        active.with_mutex { mut downloads =>
+            if reserve {
+                let occupied = 0u64
+                for download in downloads { if download.frames.is_some() { occupied += 1 } }
+                if occupied >= 2 { return false }
+            }
+            let frames: Option<std.sync.Channel<ExportFrame>> =
+                if reserve { .Some(std.sync.Channel.new<ExportFrame>(2)) } else { .None }
+            downloads.push_linear(Download { request, frames: move frames })
+            true
+        }
+    }
+
+    fn start_export(request: u64, move session: Session) -> bool {
+        let output: Option<std.sync.Sink<ExportFrame>> = active.with_mutex { mut downloads =>
+            for download in downloads {
+                if download.request == request && download.frames is .Some(frames) { return .Some(frames.sink()) }
+            }
+            .None
+        }
+        let .Some(sink) = move output else { return false }
+        let job = ExportJob { session: move session, output: move sink }
+        match move jobs.try_send(move job) {
+            .Ok(_) => true,
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                discard_job(move item)
+                false
+            },
+        }
+    }
+
+    fn start_buffered(request: u64, move body: DownloadBody) -> bool {
+        active.with_mutex { mut downloads =>
+            let occupied = 0u64
+            for download in downloads { if download.buffered.is_some() { occupied += 1 } }
+            if occupied >= 2 { return false }
+            for i in 0..downloads.len() {
+                if downloads[i].request == request {
+                    downloads[i].buffered = .Some(move body)
+                    return true
+                }
+            }
+            false
+        }
+    }
+
+    fn pull(request: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+        active.with_mutex { mut downloads =>
+            for i in 0..downloads.len() {
+                if downloads[i].request != request { continue }
+                if downloads[i].frames is .Some(frames) {
+                    return match move frames.try_recv() {
+                        .Ok(.Bytes(bytes)) => { out.push_bytes(bytes.view_of()); .More },
+                        .Ok(.Complete) => .Done,
+                        .Ok(.Interrupted) | .Err(.Closed) => .Abort,
+                        .Err(.Empty) => .Wait,
+                    }
+                }
+                return pull_buffered(mut downloads[i], mut out)
+            }
+            .Abort
+        }
+    }
+
+    fn close(request: u64) {
+        let removed: Option<Download> = active.with_mutex { mut downloads =>
+            for i in 0..downloads.len() {
+                if downloads[i].request == request {
+                    let download: Option<Download> = try downloads.swap_remove(i)
+                    return move download
+                }
+            }
+            .None
+        }
+        if move removed is .Some(download) { close_download(move download) }
+    }
+
+    fn close_all() {
+        let downloads = active.with_mutex { mut pending =>
+            std.mem.replace(mut pending, Vec.new_linear<Download>())
+        }
+        for download in move downloads { close_download(move download) }
+    }
+}
+
+priv fn pull_buffered(mut download: Download, mut out: std.bytes.Bytes) -> http.PullStep {
+    let offset = download.offset
+    if download.buffered is .Some(.Binary(bytes)) {
+        if offset == bytes.len() { return .Done }
+        let end = std.num.min(offset + 64 * 1024, bytes.len())
+        out.push_bytes(bytes.view_of()[offset..end])
+        download.offset = end
+        return .More
+    }
+    if download.buffered is .Some(.Json(text)) {
+        let i = download.fragment
+        let start = offset
+        while i < text.len() && out.len() < 64 * 1024 {
+            let bytes: [u8] = text[i]
+            let end = std.num.min(start + 64 * 1024 - out.len(), bytes.len)
+            out.push_bytes(bytes[start..end])
+            if end < bytes.len { start = end; break }
+            i += 1
+            start = 0
+        }
+        download.fragment = i
+        download.offset = start
+        return if out.is_empty() { .Done } else { .More }
+    }
+    .Abort
+}
+
+priv fn close_download(move download: Download) {
+    let Download { frames, .. } = move download
+    if move frames is .Some(channel) { std.sync.Channel.release(move channel) }
+}
+
+priv fn discard_job(move job: ExportJob) {
+    let ExportJob { output, .. } = move job
+    std.sync.Sink.release(move output)
+}
+
+priv layer ChannelExport(output: std.sync.Sink<ExportFrame>, wake: http.ServerHandle): ExportOutput {
+    fn send(move bytes: std.bytes.Bytes) fails { ArchiveError } {
+        // Keep each HTTP pull below the framework's send-queue high-water mark.
+        if bytes.len() <= 64 * 1024 {
+            send_frame(output, wake, .Bytes(move bytes))?
+            return
+        }
+        let start: u64 = 0
+        while start < bytes.len() {
+            let end = std.num.min(start + 64 * 1024, bytes.len())
+            let piece = std.bytes.Bytes.with_capacity(end - start)
+            piece.push_bytes(bytes.view_of()[start..end])
+            send_frame(output, wake, .Bytes(move piece))?
+            start = end
+        }
+    }
+}
+
+priv fn send_frame(output: std.sync.Sink<ExportFrame>, wake: http.ServerHandle, move frame: ExportFrame)
+    fails { ArchiveError } {
+    if output.send(move frame).is_err() { fail ArchiveError.OutputClosed }
+    wake.wake()
+}
+
+priv fn export_worker(jobs: std.sync.Channel<ExportJob>, wake: http.ServerHandle) needs { Native, Database } {
+    while (try jobs.recv()).ok() is .Some(job) {
+        let ExportJob { session, output } = move job
+        defer std.sync.Sink.release(move output)
+        let complete: Option<()> = provide { ChannelExport(output, wake) } {
+            try export_session(session)
+        }
+        let terminal = if complete.is_some() { ExportFrame.Complete } else { ExportFrame.Interrupted }
+        send_frame(output, wake, move terminal) ?? ()
+    }
+}

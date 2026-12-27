@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
-import { chmod, mkdir, readdir } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readdir, rm, symlink } from "node:fs/promises"
+import { tmpdir } from "node:os"
 import path from "node:path"
 import { Service } from "@opencode/client/service"
 import { command, waitFor } from "./command"
@@ -10,6 +11,10 @@ export interface Source { source_id: string; token: string }
 
 const repository = path.resolve(import.meta.dir, "..")
 
+export function validationStack(root: string) {
+  return new LocalStack(root, process.argv.includes("--blood") ? "compose.blood.yaml" : undefined)
+}
+
 export class LocalStack {
   readonly project: string
   url = ""
@@ -19,7 +24,7 @@ export class LocalStack {
   private cleanup: Promise<void> | undefined
   private plugin: Promise<string> | undefined
 
-  constructor(readonly root: string) {
+  constructor(readonly root: string, private readonly composeOverride?: string) {
     this.project = `spool-${createHash("sha256").update(root).digest("hex").slice(0, 12)}`
   }
 
@@ -40,7 +45,9 @@ export class LocalStack {
   }
 
   private dockerCompose(...args: string[]): Promise<string> {
-    return command(["docker", "compose", "--project-name", this.project, "--file", path.join(repository, "compose.yaml"), ...args], repository)
+    return command(["docker", "compose", "--project-name", this.project,
+      "--file", path.join(repository, "compose.yaml"),
+      ...(this.composeOverride ? ["--file", path.join(repository, this.composeOverride)] : []), ...args], repository)
   }
 
   async compose(...args: string[]): Promise<string> {
@@ -90,10 +97,25 @@ export class LocalStack {
     await chmod(tokenFile, 0o600)
     this.plugin ??= packPlugin(this.root)
     const directory = path.join(this.root, `opencode-${label}`)
-    const host = await startOpenCode(directory, await this.plugin, socketPath(directory), this.signal)
-    await attachDaemon(host, { url, tokenFile, antigravity })
-    this.hosts.push(host)
-    return host
+    // A worktree can put the socket beyond Darwin's sockaddr_un limit.
+    const shortcut = Buffer.byteLength(socketPath(directory)) >= 104 ? await mkdtemp(path.join(tmpdir(), "sp-")) : undefined
+    const hostRoot = shortcut ? path.join(shortcut, "host") : directory
+    const removeShortcut = async () => { if (shortcut) await rm(shortcut, { recursive: true, force: true }) }
+    try {
+      if (shortcut) {
+        await mkdir(directory, { recursive: true })
+        await symlink(directory, hostRoot)
+      }
+      const host = await startOpenCode(hostRoot, await this.plugin, socketPath(hostRoot), this.signal)
+      await attachDaemon(host, { url, tokenFile, antigravity })
+      const stop = host.stop
+      host.stop = async () => { try { await stop() } finally { await removeShortcut() } }
+      this.hosts.push(host)
+      return host
+    } catch (error) {
+      await removeShortcut()
+      throw error
+    }
   }
 
   down(removeVolumes = false): Promise<void> {
@@ -116,7 +138,7 @@ export class LocalStack {
 }
 
 if (import.meta.main) {
-  const stack = new LocalStack(path.join(repository, ".local", "dev"))
+  const stack = new LocalStack(path.join(repository, ".local", "dev"), "compose.blood.yaml")
   if (process.argv[2] === "down") {
     await stack.down()
   } else if (process.argv[2] === "up") {

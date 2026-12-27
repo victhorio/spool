@@ -9,8 +9,9 @@ Built-in reader-agent orchestration and session resume remain out of scope.
 
 ## Architecture
 
-`server/` is the Rust service. It owns authentication, validation and durable
-storage in PostgreSQL, with migrations in `server/migrations/`. `client/` is the
+`server-blood/` runs the archive service. It owns authentication, validation,
+and durable storage in PostgreSQL. `server/migrations/` owns the shared schema;
+the Rust server in `server/` is the compatibility reference. `client/` is the
 Blood daemon for capture, delivery, and local archive access. `plugin/` exposes
 the daemon to OpenCode agents. `transcript/` interprets original messages for
 the archive's indexing worker and `web/`, the reader.
@@ -57,14 +58,16 @@ Run the checks relevant to the change from the repository root. See
 [Development](docs/development.md#validation) for what each suite exercises.
 
 ```sh
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
 bun install --frozen-lockfile
 bun run typecheck
 bun test plugin scripts
-bun run validate
+bun run validate --blood
+bun run daemon:validate --blood
+bun run timeline:validate --blood
 bun run retrieval:validate
 bun run web:validate
 ```
 
-Plain `cargo test` skips the PostgreSQL tests; `bun run validate` runs them.
+For changes to the Rust reference, run `cargo fmt --all -- --check`,
+`cargo clippy --workspace --all-targets -- -D warnings`, and `bun run validate`
+without `--blood`. The last command runs the Rust PostgreSQL tests.

@@ -1,12 +1,13 @@
 # Local development
 
-Requires Docker with Compose, Rust, Bun, OpenCode, and Blood 0.0.22. The daemon
-builds with Clang and links macOS system libcurl. The harness runs the installed
+The local sandbox requires Docker with Compose, Bun, OpenCode, Blood 0.0.22,
+and Clang. The daemon links macOS system libcurl. The validation suites that
+compile the Rust reference also need Rust. The harness runs the installed
 OpenCode with isolated state and credentials.
 
 ## Sandbox
 
-`bun run local:up` starts PostgreSQL and the release service image in containers,
+`bun run local:up` starts PostgreSQL and the Blood service image in containers,
 provisions a source, and runs the daemon and OpenCode with the local plugin. It prints the
 endpoints and state directory; Ctrl-C or `bun run local:down` stops it and keeps
 its database volume. Restart it after changing plugin code: like the validation
@@ -47,6 +48,20 @@ rejected truncations and rewrites, rewinds, search and read-only delivery.
 The Rust PostgreSQL tests run only when `SPOOL_TEST_DATABASE_URL` points at a
 disposable PostgreSQL superuser; each test creates and drops its own database.
 
+Run the same packaged daemon, capture, and timeline checks against Blood:
+
+```sh
+bun run daemon:validate --blood
+bun run validate --blood
+bun run timeline:validate --blood
+```
+
+The Blood capture run skips the Rust-only tests. The timeline fixture for long
+IDs uses quotes on Blood because its pinned router rejects encoded control
+bytes in paths. Before a cutover, qualify existing session IDs and links against
+the origin and ingress. Rust has accepted IDs with characters the Blood router
+rejects, including trailing dots and encoded control bytes.
+
 `bun run retrieval:validate` checks repository capture with real Git checkouts,
 worktrees and clones, and runs the actual General agent loop through skill
 loading and the retrieval tools with a scripted model. It verifies schemas,
@@ -56,8 +71,8 @@ replay after a lost acknowledgement and restart. The script controls the
 model's choices.
 
 `bun run web:validate` enables compressed fixture writes, builds the reader
-and runs Playwright in installed Google Chrome with a disposable profile,
-a synthetic archive and a synthetic Access team (`dev/access.ts`).
+and runs Playwright against Blood in installed Google Chrome with a disposable
+profile, a synthetic archive and a synthetic Access team (`dev/access.ts`).
 Screenshots and traces go to `.local/web-artifacts/`.
 
 `bun run timeline:validate` tests historical discovery, raw-only backfill,
@@ -65,6 +80,74 @@ passage and continuation identity across rebuilds, partial tool coverage, and
 exact exports near capture limits. It also restores a PostgreSQL dump, checks
 that new revisions cannot reuse discarded citations, and verifies capture and
 export with projection paused.
+
+### Blood server
+
+`server-blood/Dockerfile` builds the service and the existing reader and Bun
+workers. The runtime image runs as UID 10001 and contains no compiler. Its
+entry point starts Nginx on `PORT` (8080 by default). The archive binds a
+loopback listener, applies the existing PostgreSQL migrations, and starts serving. Nginx
+authenticates large writes before forwarding their bodies. Use the ingress
+port for daemon and reader requests. The image exposes the existing operator
+commands as `spool-server` and also supports `spool-archive export SOURCE_UUID
+SESSION_ID REVISION` for a verified export directly from the database.
+
+Edits to the Blood service can use the native build loop. Install Blood
+0.0.22, Clang, and the PostgreSQL, OpenSSL, and libcurl development libraries.
+On Debian, use `libpq-dev`, `libssl-dev`, and `libcurl4-openssl-dev`. On Apple
+Silicon, put Homebrew's `pg_config` and Clang on `PATH`, install `openssl@3`,
+and use the compiler wrapper:
+
+```sh
+cd server-blood
+mkdir -p ../.local
+blood pkg fetch
+BLOOD_CC="$PWD/macos-clang" blood test
+BLOOD_CC="$PWD/macos-clang" blood build -o ../.local/spool-archive
+```
+
+On Linux, omit the wrapper. The prebuilt amd64 Blood compiler needs an
+x86-64-v3 build host. `spool-archive serve PORT` runs the service directly on
+loopback for local tests. Run `spool-archive migrate` first against a fresh
+database. To exercise ingress and the packaged workers, validate the image:
+
+```sh
+docker build -f server-blood/Dockerfile -t spool-blood:local .
+bun dev/blood-export-validate.ts --image spool-blood:local spool-rust-reference
+```
+
+For the native loop, replace `--image spool-blood:local` with
+`.local/spool-archive`. The comparison uses disposable PostgreSQL, synthetic
+Access credentials, the installed daemon, and a prebuilt Rust reference image
+from the same schema (`docker build -f server/Dockerfile -t
+spool-rust-reference .` if needed). The image run also rehearses startup
+against a dump and restore, preserves existing revisions, rejects snapshot
+writes from a stale epoch, and checks restart at the new epoch. It also checks
+that invalid origin configuration leaves the epoch alone, that historical
+parent links are repaired with timeline projection disabled, and that an
+in-flight snapshot can commit during shutdown.
+
+Keep the existing epoch for a routine rebuild. Before a cutover, rehearse
+startup and recovery on a restored archive with the packaged image built
+natively for the deployment architecture. Stop and drain the previous server,
+then use an epoch higher than every epoch previously used by the archive. The
+package binds Nginx and the Blood loopback listener before
+running migration and epoch activation. This does not replace the rehearsal:
+the fence applies to session revisions, and readiness also depends on the
+ingress and database. After activation, roll forward with a corrected Blood
+image at that epoch. Allow up to 30 seconds for Nginx to drain before the
+archive process receives its shutdown signal.
+
+#### Build measurements
+
+One Apple Silicon run used fresh project caches and installed toolchains and
+dependencies. The first native development build took 12.3 s for Blood
+(`build --dev`) and 65.4 s for Rust (`cargo build --locked`). After warming both
+caches, three edits to an operator error message gave median rebuilds of
+1.25 s and 1.65 s, respectively. The resulting Blood store and executable
+used about 147 MiB. Cargo's target directory used about 1.4 GiB. These are
+local build measurements; they exclude dependency downloads, the toolchains,
+and PostgreSQL tests. Both Linux arm64 runtime images were about 307–309 MB.
 
 ### Measuring transcript storage
 

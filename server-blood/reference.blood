@@ -1,0 +1,101 @@
+namespace spool_archive
+
+priv struct Reference {
+    id: str,
+    source: str = "",
+    alias: str = "",
+}
+
+priv const SESSION_MATCHES: str = """
+    WITH matches AS MATERIALIZED (
+      SELECT s.source_id, s.session_id, src.alias FROM sessions s JOIN sources src ON src.id=s.source_id
+      WHERE s.session_id=$1 AND s.deleted_at IS NULL
+        AND (($2='' AND $3='') OR s.source_id=nullif($2,'')::uuid OR src.alias=nullif($3,''))
+      ORDER BY s.source_id LIMIT 11
+    )
+    """
+
+priv const MATCHED_SESSION: str = """
+    FROM matches m LEFT JOIN sessions s ON s.source_id=m.source_id AND s.session_id=m.session_id
+      AND (SELECT count(*) FROM matches)=1
+    """
+
+priv fn reference_parameters(reference: Reference) -> Vec<str> {
+    [reference.id.clone(), reference.source.clone(), reference.alias.clone()]
+}
+
+// Session resolution queries select source, ID and qualifier first. Do not
+// open the selected session's larger columns until the match is unique.
+priv fn require_session_match(result: u64) needs { Native } fails { ArchiveError, std.Malformed } {
+    let rows = Native.rows(result)
+    if rows == 0 { fail ArchiveError.Missing }
+    if rows == 1 { return }
+    let candidates: Vec<str> = []
+    for row in 0..std.num.min(rows.to_u64(), 10) {
+        let qualifier = required_text(result, row.to_i32(), 2)?
+        let id = required_text(result, row.to_i32(), 1)?
+        candidates.push("$qualifier/$id")
+    }
+    fail ArchiveError.Ambiguous { candidates: move candidates, more: rows > 10 }
+}
+
+priv fn parse_reference(input: str) -> Reference fails { ArchiveError } {
+    let slash: Option<u64> = try input.find("/")
+    let .Some(split) = slash else {
+        if !valid_id(input) { fail ArchiveError.Malformed }
+        return Reference { id: input.clone() }
+    }
+    let name = input[0..split]
+    let id = input[split + 1..input.len()]
+    if !valid_id(id) { fail ArchiveError.Malformed }
+    if valid_alias(name) { return Reference { id: id.clone(), alias: name.clone() } }
+    if valid_source(name) { return Reference { id: id.clone(), source: name.clone() } }
+    fail ArchiveError.Malformed
+}
+
+priv fn valid_id(id: str) -> bool {
+    !id.is_empty() && id.len() <= 512 && !id.contains("\0")
+}
+
+priv fn trim_whitespace(text: str) -> view str {
+    let start = 0u64
+    let end = 0u64
+    let at = 0u64
+    while at < text.len() {
+        let character = std.text.decode_char(text, at)
+        let next = at + character.len
+        if !std.text.is_whitespace(character.c) {
+            if end == 0 { start = at }
+            end = next
+        }
+        at = next
+    }
+    text[start..end]
+}
+
+priv fn valid_revision(revision: str) -> bool {
+    let number = std.num.parse_i64(revision) ?? 0
+    number > 0 && "$number" == revision
+}
+
+priv fn valid_alias(alias: str) -> bool {
+    if alias.len() == 0 || alias.len() > 32 || alias.byte(0) < 'a' || alias.byte(0) > 'z' { return false }
+    for i in 1..alias.len() {
+        let byte = alias.byte(i)
+        if !(byte >= 'a' && byte <= 'z') && !(byte >= '0' && byte <= '9') && byte != '-' { return false }
+    }
+    true
+}
+
+priv fn valid_source(source: str) -> bool {
+    if source.len() != 36 { return false }
+    for i in 0..36 {
+        let byte = source.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if byte != '-' { return false }
+        } else if !(byte >= '0' && byte <= '9') && !(byte >= 'a' && byte <= 'f') && !(byte >= 'A' && byte <= 'F') {
+            return false
+        }
+    }
+    true
+}

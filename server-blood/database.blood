@@ -1,0 +1,78 @@
+namespace spool_archive
+
+priv shareable service Database {
+    fn acquire() -> u64 fails { ArchiveError, std.Malformed }
+    fn release(connection: u64)
+}
+
+// PGresult owns its bytes independently of PGconn. The connection goes back
+// before callers verify or stream any of those bytes.
+priv layer ConnectedDatabase(url: str, idle: std.sync.Channel<u64>, read_only: bool): Database needs { Native } {
+    fn acquire() -> u64 fails { ArchiveError, std.Malformed } {
+        match idle.try_recv() {
+            .Ok(ready) => ready,
+            .Err(_) => connect(url, read_only)?,
+        }
+    }
+
+    fn release(connection: u64) {
+        if Native.reset_transaction(connection) != 1 || idle.try_send(connection).is_err() {
+            Native.disconnect(connection)
+        }
+    }
+
+}
+
+priv fn query(sql: str, parameters: [str]) -> u64 needs { Database, Native } fails { ArchiveError, std.Malformed } {
+    let connection = Database.acquire()?
+    defer Database.release(connection)
+    query_on(connection, sql, parameters)?
+}
+
+priv fn query_on(connection: u64, sql: str, parameters: [str]) -> u64
+    needs { Native } fails { ArchiveError, std.Malformed } {
+    let result = provide { std.mem.Arena } {
+        let values = Vec.with_capacity<u64>(parameters.len)
+        for value in parameters { values.push(std.ffi.CStr.from_str(value)?.as_ptr()) }
+        Native.query(connection, std.ffi.CStr.from_str(sql)?, values)
+    }
+    if result == 0 { fail ArchiveError.Database }
+    if result == 1 { fail ArchiveError.Http { status: 409, code: "source_alias_conflict" } }
+    result
+}
+
+priv fn execute_on(connection: u64, sql: str) needs { Native } fails { ArchiveError, std.Malformed } {
+    Native.clear(query_on(connection, sql, [])?)
+}
+
+priv fn monitor_archive_reads() needs { Database, Native, std.sys.Clock, std.sys.Stdio } {
+    let next: u64 = 0
+    let failures: u64 = 0
+    while !std.tasks.scope_cancelled() {
+        let now = std.sys.Clock.now()
+        if now >= next {
+            let reason = read_probe()
+            if !reason.is_empty() {
+                failures = failures.saturating_add(1)
+                let event = if failures < 3 { "archive_read_probe_failed" } else { "archive_read_unavailable" }
+                let line = "{\"event\":\"$event\",\"reason\":\"$reason\",\"consecutive_failures\":$failures}"
+                if failures < 3 { std.sys.Stdio.write_out("$line\n") ?? () } else { std.sys.Stdio.eprintln(line) }
+            } else if failures > 0 {
+                std.sys.Stdio.write_out("{\"event\":\"archive_read_recovered\",\"consecutive_failures\":$failures}\n") ?? ()
+                failures = 0
+            } else if next == 0 {
+                std.sys.Stdio.write_out("{\"event\":\"archive_read_probe_ready\"}\n") ?? ()
+            }
+            next = now + 60 * 1000000000
+        }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+}
+
+priv fn read_probe() -> str needs { Database, Native } {
+    let opened: Option<u64> = try Database.acquire()
+    let .Some(connection) = opened else { return "acquire_error" }
+    defer Database.release(connection)
+    let probe: Option<()> = try execute_on(connection, "SELECT 1")
+    if probe.is_none() { "query_error" } else { "" }
+}
