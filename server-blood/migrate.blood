@@ -14,7 +14,7 @@ priv fn revision_epoch() -> u32 needs { std.sys.Env } fails { ArchiveError } {
 }
 
 priv fn migrate_archive(url: str) -> bool needs { Native, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let directory = std.sys.Env.var("SPOOL_MIGRATIONS_DIR") ?? "server/migrations"
+    let directory = std.sys.Env.var("SPOOL_MIGRATIONS_DIR") ?? "server-blood/migrations"
     try {
         migrate(url, directory, revision_epoch()?)?
         true
@@ -33,8 +33,7 @@ priv fn migrate(url: str, directory: str, epoch: u32)
     fails { ArchiveError, std.Malformed, std.Overflow, std.sys.IoError } {
     let migrations = load_migrations(directory)?
     let connection = connect(url, false)?
-    // Use the SQLx lock key so the two migration commands serialize while
-    // qualifying the handoff. Closing this dedicated connection releases it.
+    // Keep the existing migration lock key for archives created by older releases.
     defer Native.disconnect(connection)
     // Unqualified CREATE statements in the historical files target public.
     execute_on(connection, "SET search_path = public")?

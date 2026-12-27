@@ -3,9 +3,9 @@ import { mkdir, mkdtemp, rm, unlink } from "node:fs/promises"
 import path from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { isDeepStrictEqual } from "node:util"
-import { command, waitFor } from "./command"
+import { waitFor } from "./command"
 import { activate, mutateWithoutEvent, seed, type Host } from "./fixtures"
-import { validationStack, type Source } from "./stack"
+import { LocalStack, type Source } from "./stack"
 import { conversation, conversationLog, logSteps } from "./antigravity"
 import { requestReader } from "../plugin/src/retrieval"
 import { testArchive } from "./archive"
@@ -28,7 +28,7 @@ const repository = path.resolve(import.meta.dir, "..")
 const local = path.join(repository, ".local")
 await mkdir(local, { recursive: true })
 const root = await mkdtemp(path.join(local, "validate-"))
-const stack = validationStack(root)
+const stack = new LocalStack(root)
 const releaseSignals = stack.handleSignals()
 const records: { session: string; metadata: unknown; supplied: number; status: number }[] = []
 let intercept: ((body: Envelope, request: Request) => Promise<void>) | undefined
@@ -344,15 +344,6 @@ try {
   await converged(secondHost, second, id)
   pass("operator purge erases bodies, blocks resurrection, and leaves the other source intact")
 
-  if (!process.argv.includes("--blood")) {
-    const db = await stack.compose("port", "db", "5432")
-    console.log("Running Rust HTTP/CLI regressions against the isolated PostgreSQL container")
-    const testDb = `SPOOL_TEST_DATABASE_URL=postgres://spool:local-spool-only@${db}/spool`
-    console.log(await command(["env", testDb, "SPOOL_COMPRESS_DETAILS=0", "cargo", "test", "--workspace", "--locked"], repository))
-    pass("Rust HTTP and CLI regression suite with real PostgreSQL")
-    console.log(await command(["env", testDb, "SPOOL_COMPRESS_DETAILS=1", "cargo", "test", "--locked", "--test", "ingestion", "--test", "retrieval"], repository))
-    pass("sparse ingestion, agent reads, exact evidence cursors and searches with compressed writes enabled")
-  }
   console.log(JSON.stringify({ result: "passed", cases: passed, uploads: records.length, conflicts: records.filter((record) => record.status === 409).length, root }, null, 2))
 } catch (error) {
   console.error(`Validation ${stack.signal.aborted ? "interrupted" : "failed"}; isolated logs retained in ${root}`)

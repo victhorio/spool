@@ -17,18 +17,13 @@ import { LocalStack } from "./stack"
 import { buildDaemon } from "./spool-client"
 import { decodeExport, largeTranscript } from "./transcript-fixture"
 
-const [mode, target, reference] = process.argv.slice(2)
-const bloodImage = mode === "--image" ? target : undefined
-const image = bloodImage ? reference : target
-if (!mode || !target || !image || process.argv.length !== (bloodImage ? 5 : 4)) {
-  throw Error("Usage: bun dev/blood-export-validate.ts (BLOOD_BINARY | --image BLOOD_IMAGE) LOCAL_RUST_IMAGE")
-}
-const binary = path.resolve(mode)
-await command(["docker", "image", "inspect", "--format", "{{.Id}}", image, ...(bloodImage ? [bloodImage] : [])])
+const [image] = process.argv.slice(2)
+if (!image || process.argv.length !== 3) throw Error("Usage: bun dev/blood-export-validate.ts IMAGE")
+await command(["docker", "image", "inspect", "--format", "{{.Id}}", image])
 const local = path.resolve(import.meta.dir, "../.local")
 await mkdir(local, { recursive: true })
 const root = await mkdtemp(path.join(local, "blood-export-"))
-if (bloodImage) await chmod(root, 0o755)
+await chmod(root, 0o755)
 const stack = new LocalStack(root)
 const releaseSignals = stack.handleSignals()
 const exporters = new AbortController()
@@ -56,21 +51,18 @@ function freePort() {
 }
 
 function bloodCommand(args: string[], env: Record<string, string>) {
-  if (!bloodImage) return [binary, ...args]
   return ["docker", "run", "--rm", "--network", "host", "--entrypoint", "spool-archive",
     "--mount", `type=bind,src=${root},dst=${root},readonly`,
-    ...Object.entries(env).flatMap(([key, value]) => ["--env", `${key}=${value}`]), bloodImage, ...args]
+    ...Object.entries(env).flatMap(([key, value]) => ["--env", `${key}=${value}`]), image, ...args]
 }
 
 function runBlood(args: string[], env = pgEnv) {
-  return Bun.spawn(bloodCommand(args, env), {
-    cwd: root, env: bloodImage ? process.env : env, stdout: "pipe", stderr: "pipe", signal: stack.signal,
-  })
+  return Bun.spawn(bloodCommand(args, env), { stdout: "pipe", stderr: "pipe", signal: stack.signal })
 }
 
 function exportFromBlood(source: string, session: string, revision: string, env = pgEnv) {
   return Bun.spawn(bloodCommand(["export", source, session, revision], env), {
-    cwd: root, env: bloodImage ? process.env : env, stdin: "ignore", stdout: "pipe", stderr: "pipe", signal: exportSignal,
+    stdin: "ignore", stdout: "pipe", stderr: "pipe", signal: exportSignal,
   })
 }
 
@@ -155,14 +147,6 @@ try {
     "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
     "-keyout", key, "-out", certificate])
   access = await startAccess()
-  const jwks = path.join(root, "access-keys.json")
-  const nginx = path.join(root, "access.conf")
-  await Bun.write(jwks, JSON.stringify(access.keys))
-  // The Rust container sees the same synthetic issuer on its own loopback.
-  await Bun.write(nginx, `server {
-    listen 127.0.0.1:${new URL(access.env.ACCESS_ISSUER).port};
-    location = /cdn-cgi/access/certs { alias /fixtures/access-keys.json; default_type application/json; }
-  }\n`)
   const override = path.join(root, "export.yaml")
   await Bun.write(override, `services:
   db:
@@ -183,18 +167,8 @@ try {
     environment:
       SPOOL_COMPRESS_DETAILS: "1"
       SPOOL_TIMELINE_WORKER: ""
-      ACCESS_ISSUER: ${JSON.stringify(access.env.ACCESS_ISSUER)}
-      ACCESS_AUD: ${JSON.stringify(access.env.ACCESS_AUD)}
-      PUBLIC_SHARE_ORIGIN: ${JSON.stringify(publicOrigin)}
-      PUBLIC_SHARE_READER_ORIGIN: ${JSON.stringify(readerUrl)}
-  access:
-    image: nginx:alpine
-    network_mode: service:server
-    volumes:
-      - ${JSON.stringify(`${nginx}:/etc/nginx/conf.d/default.conf:ro`)}
-      - ${JSON.stringify(`${jwks}:/fixtures/access-keys.json:ro`)}
 `)
-  await stack.compose("--file", override, "up", "--no-build", "--detach", "--wait", "db", "server", "access")
+  await stack.compose("--file", override, "up", "--no-build", "--detach", "--wait", "db", "server")
   await stack.ready()
   await stack.sql(`CREATE ROLE export_reader LOGIN PASSWORD 'local-export-only';
     GRANT SELECT ON sessions, messages TO export_reader;
@@ -217,26 +191,17 @@ try {
   migrationDb.username = "spool"
   migrationDb.password = "local-spool-only"
   migrationDb.pathname = "/blood_migration"
-  const migrations = bloodImage ? "/opt/spool/migrations" : path.resolve(import.meta.dir, "../server/migrations")
-  async function applyMigrations(epoch: string, directory = migrations) {
-    const env = { DATABASE_URL: migrationDb.href, SPOOL_MIGRATIONS_DIR: directory, SPOOL_REVISION_EPOCH: epoch, HOME: root }
-    const child = Bun.spawn(bloodCommand(["migrate"], env), {
-      cwd: root, env: bloodImage ? process.env : env, stdout: "pipe", stderr: "pipe", signal: stack.signal,
-    })
-    const [code, error] = await Promise.all([child.exited, new Response(child.stderr).text()])
-    return { code, error }
+  function applyMigrations(epoch: string) {
+    return output(runBlood(["migrate"], { DATABASE_URL: migrationDb.href, SPOOL_REVISION_EPOCH: epoch }))
   }
   const migrated = await applyMigrations("3")
-  assert.equal(migrated.code, 0, migrated.error)
-  await stack.compose("exec", "--no-TTY",
-    "--env", "DATABASE_URL=postgres://spool:local-spool-only@db:5432/blood_migration",
-    "--env", "SPOOL_REVISION_EPOCH=3", "server", "spool-server", "migrate")
+  assert.equal(migrated.code, 0, migrated.stderr)
   const repeated = await applyMigrations("3")
-  assert.equal(repeated.code, 0, repeated.error)
+  assert.equal(repeated.code, 0, repeated.stderr)
   const staleEpoch = await applyMigrations("2")
   assert.equal(staleEpoch.code, 1)
-  assert.match(staleEpoch.error, /older than this archive/)
-  console.log("PASS Blood and SQLx agree on migration history and reject a stale writer epoch")
+  assert.match(staleEpoch.stderr, /older than this archive/)
+  console.log("PASS packaged migrations can be reapplied and reject a stale writer epoch")
 
   const source = await stack.source("export-fixture")
   const archive = testArchive(stack.url, source.token)
@@ -280,40 +245,29 @@ try {
   assert.equal(await stack.sql("SELECT message_id FROM messages WHERE detail IS NOT NULL"), "packed")
   assert.equal(await stack.sql("SELECT count(*) FROM messages WHERE rendering_digest IS NOT NULL"), "2")
 
-  const rust = await archive.fetch(`/v1/transcript-export?${new URLSearchParams({ session: reference, revision })}`, { signal: stack.signal })
-  if (rust.status !== 200) throw Error(`Rust export failed (${rust.status}): ${await rust.text()}`)
-  const rustVerification = rust.clone().body
-  assert(rustVerification)
-  const blood = exportFromBlood(source.source_id, session, revision)
-  const [bloodExport, verifiedRust, rustText] = await Promise.all([
-    output(blood), verify(rustVerification, reference, revision), rust.text(),
-  ])
+  const bloodExport = await output(exportFromBlood(source.source_id, session, revision))
   assert.equal(bloodExport.code, 0, bloodExport.stderr)
   const verifiedBlood = await verify(new Blob([bloodExport.stdout]).stream(), reference, revision)
-  assert.equal(verifiedBlood.count, verifiedRust.count)
+  assert.equal(verifiedBlood.count, allIds.length)
   assert.equal(verifiedBlood.renderings_without_capture_digest, 0)
   const bloodRecords = decodeExport(bloodExport.stdout)
-  assert.deepEqual(bloodRecords.slice(0, -1), decodeExport(rustText).slice(0, -1))
   assert.equal(bloodRecords[0].info, info)
   assert.equal(bloodRecords[1].original, original)
   assert.equal(bloodRecords.at(-2).rendering, rendering)
   assert.deepEqual(bloodRecords.at(-2).conversation_spans, spans)
-  console.log("PASS both exporters verify the same exact originals, packed evidence, and chunked UTF-8 text and spans")
+  console.log("PASS the CLI export verifies exact originals, packed evidence, and chunked UTF-8 text and spans")
 
   const log = Bun.file(path.join(root, "blood-http.log"))
   const assets = path.join(root, "web")
   await mkdir(path.join(assets, "assets"), { recursive: true })
   await Bun.write(path.join(assets, "index.html"), '<!doctype html><script src="/assets/test.js"></script>')
   await Bun.write(path.join(assets, "assets/test.js"), 'console.log("archive fixture")')
-  const rewriter = path.join(root, "share-rewrite")
-  await writeFile(rewriter, `#!/bin/sh\nexec ${JSON.stringify(Bun.which("bun"))} --no-env-file ${JSON.stringify(path.resolve(import.meta.dir, "../scripts/share-rewrite.ts"))}\n`, { mode: 0o700 })
   const serverEnv = {
     ...pgEnv, ...access.env, PUBLIC_SHARE_ORIGIN: publicOrigin,
     PUBLIC_SHARE_READER_ORIGIN: readerUrl, SPOOL_COMPRESS_DETAILS: "1", ASSETS_DIR: assets, SPOOL_TIMELINE_WORKER: "",
-    ...(!bloodImage && { SPOOL_SHARE_REWRITER: rewriter }),
   }
   server = Bun.spawn(bloodCommand(["serve", "0"], serverEnv), {
-    cwd: root, env: bloodImage ? process.env : serverEnv, stdin: "ignore", stdout: "ignore", stderr: log,
+    stdin: "ignore", stdout: "ignore", stderr: log,
   })
   const origin = await waitFor("Blood HTTP listener", async () => {
     const text = await log.text()
@@ -406,34 +360,32 @@ try {
   await stack.sql(`UPDATE timeline_entries SET role='user', agent='fixture',
     items='[{"kind":"speech","text":"Packed passage 雪","part":0}]', discovery_text='Packed passage 雪'
     WHERE message_id='packed'`)
-  async function compareReader(route: string) {
-    const [expected, actual] = await Promise.all([stack.url, origin].map(async base => {
-      const response = await fetch(base + route, { headers: readerHeaders, signal: stack.signal })
-      const text = await response.text()
-      assert.match(response.headers.get("content-type") ?? "", /^application\/json/, `${base}${route}: ${response.status} ${text}`)
-      return { status: response.status, body: JSON.parse(text) }
-    }))
-    assert.deepEqual(actual, expected, route)
-    assert.equal(actual.status, 200, JSON.stringify(actual))
-    return actual.body
+  async function readJson(route: string) {
+    const response = await fetch(origin + route, { headers: readerHeaders, signal: stack.signal })
+    assert.equal(response.status, 200, await response.clone().text())
+    return response.json()
   }
   const sessionRoute = `/api/sessions/${source.source_id}/${encodeURIComponent(session)}`
-  const rawPage = await compareReader(`${sessionRoute}?limit=3`)
+  const rawPage = await readJson(`${sessionRoute}?limit=3`)
   assert(rawPage.earlier_cursor)
   assert.equal(rawPage.messages.at(-2).id, "packed")
-  await compareReader(`${sessionRoute}?limit=3&cursor=${rawPage.earlier_cursor}`)
-  await compareReader(`${sessionRoute}?view=conversation&limit=3`)
-  const anchored = await compareReader(`${sessionRoute}?view=timeline&entry=packed&revision=${revision}&limit=1`)
+  const previousPage = await readJson(`${sessionRoute}?limit=3&cursor=${rawPage.earlier_cursor}`)
+  assert.equal(previousPage.messages.at(-1).id, "raw-37")
+  const conversationPage = await readJson(`${sessionRoute}?view=conversation&limit=3`)
+  assert.deepEqual(conversationPage.messages.at(-2).prose, [packedText])
+  const anchored = await readJson(`${sessionRoute}?view=timeline&entry=packed&revision=${revision}&limit=1`)
   assert.equal(anchored.messages[0].timeline[0].text, "Packed passage 雪")
   assert(anchored.earlier_cursor)
-  const earlier = await compareReader(`${sessionRoute}?view=timeline&entry=raw-38&revision=${revision}&limit=1`)
+  const earlier = await readJson(`${sessionRoute}?view=timeline&entry=raw-38&revision=${revision}&limit=1`)
   assert(earlier.later_cursor)
-  await compareReader(`${sessionRoute}?view=timeline&cursor=${earlier.later_cursor}`)
-  const listing = await compareReader("/api/sessions?q=Packed+passage")
+  const laterPage = await readJson(`${sessionRoute}?view=timeline&cursor=${earlier.later_cursor}`)
+  assert.equal(laterPage.first_index, earlier.first_index + earlier.messages.length)
+  assert.equal(laterPage.messages.at(-1).id, "large")
+  const listing = await readJson("/api/sessions?q=Packed+passage")
   const passage = listing.sessions[0].hit.passage
-  const fromPassage = await compareReader(`${sessionRoute}?view=timeline&revision=${revision}&passage=${passage}`)
+  const fromPassage = await readJson(`${sessionRoute}?view=timeline&revision=${revision}&passage=${passage}`)
   assert.equal(fromPassage.anchor_passage.excerpt, "Packed passage 雪")
-  console.log("PASS reader transcripts match Rust for original, conversation, timeline, entry and passage links, and cursors")
+  console.log("PASS original, conversation and timeline reads preserve entry links, passage links and cursors")
 
   const laterSession = "reader-second-fixture"
   const accepted = await archive.fetch(`/v1/sync/sessions/${laterSession}/snapshot`, {
@@ -446,75 +398,75 @@ try {
   })
   assert.equal(accepted.status, 201, await accepted.text())
   await stack.sql(`UPDATE sessions SET archive_title=NULL, archive_activity=NULL WHERE session_id='${laterSession}'`)
-  const newest = await compareReader("/api/sessions?limit=1")
+  const newest = await readJson("/api/sessions?limit=1")
   assert.equal(newest.sessions[0].session_id, session)
   assert(newest.next_cursor)
-  const oldest = await compareReader(`/api/sessions?limit=1&cursor=${newest.next_cursor}`)
+  const oldest = await readJson(`/api/sessions?limit=1&cursor=${newest.next_cursor}`)
   assert.equal(oldest.sessions[0].session_id, laterSession)
-  await compareReader(`/api/sessions?source=${source.source_id}&q=%E9%9B%AA`)
-  await compareReader("/api/sessions?q=reader+snow")
-  console.log("PASS reader listings match Rust for metadata and passage search, legacy metadata, and pagination")
+  const legacyTitle = await readJson("/api/sessions?q=reader+snow")
+  assert.deepEqual(legacyTitle.sessions.map((row: { session_id: string }) => row.session_id), [laterSession])
+  console.log("PASS reader listings find legacy metadata and paginate without repeating sessions")
 
   const evidenceRoute = `/api/session-evidence?${new URLSearchParams({ session: reference, revision, q: "packed 雪" })}`
-  const evidence = await compareReader(evidenceRoute)
+  const evidence = await readJson(evidenceRoute)
   assert.equal(evidence.matches[0].read_cursor, passage)
-  async function compareAgent(route: string, body: object) {
-    const [expected, actual] = await Promise.all([archive, candidate].map(async endpoint => {
-      const response = await endpoint.fetch(`/v1/agent/${route}`, {
-        method: "POST", headers: { "content-type": "application/json", "spool-reader-url": readerUrl },
-        body: JSON.stringify(body), signal: stack.signal,
-      })
-      return { status: response.status, body: await response.json() }
-    }))
-    assert.deepEqual(actual, expected, `${route}: ${JSON.stringify(body)}`)
-    assert.equal(actual.status, 200, JSON.stringify(actual))
-    return actual.body
+  async function readAgent(route: string, body: object) {
+    const response = await candidate.fetch(`/v1/agent/${route}`, {
+      method: "POST", headers: { "content-type": "application/json", "spool-reader-url": readerUrl },
+      body: JSON.stringify(body), signal: stack.signal,
+    })
+    assert.equal(response.status, 200, await response.clone().text())
+    return response.json()
   }
   await stack.sql(`UPDATE sessions SET retrieval_title='Verified export' WHERE session_id='${session}'`)
-  const legacySearch = await compareAgent("search", { session: reference, revision, query: "packed rendering" })
+  const legacySearch = await readAgent("search", { session: reference, revision, query: "packed rendering" })
   assert.equal(legacySearch.matches[0].index, bodyOrder.length + 1)
   await stack.sql(`UPDATE timeline_entries SET role='user', items='[{"kind":"speech","text":"Earlier packed passage 雪"}]',
     discovery_text='Earlier packed passage 雪' WHERE message_id='raw-38'`)
-  const searchPage = await compareAgent("search", { session: reference, revision, query: "packed 雪", timeline: true, limit: 1 })
+  const searchPage = await readAgent("search", { session: reference, revision, query: "packed 雪", timeline: true, limit: 1 })
   assert.equal(searchPage.matches[0].read_cursor, passage)
   assert(searchPage.next_cursor)
-  const searchNext = await compareAgent("search", { cursor: searchPage.next_cursor })
+  const searchNext = await readAgent("search", { cursor: searchPage.next_cursor })
   assert.equal(searchNext.matches[0].entry, "raw-38")
   console.log("PASS scoped reader and agent searches preserve matches, coverage, links, and continuations")
 
-  const packedRead = await compareAgent("read", { cursor: legacySearch.matches[0].read_cursor })
+  const packedRead = await readAgent("read", { cursor: legacySearch.matches[0].read_cursor })
   assert.equal(packedRead.messages[0].text, packedText)
-  const hitRead = await compareAgent("read", { cursor: passage })
+  const hitRead = await readAgent("read", { cursor: passage })
   assert.equal(hitRead.messages[0].text, "Packed passage 雪")
-  const typedRead = await compareAgent("read", {
+  const typedRead = await readAgent("read", {
     session: reference, revision, timeline: true, entry: "packed", include_details: false,
   })
   assert.equal(typedRead.messages[0].text, "Packed passage 雪")
-  const firstChunk = await compareAgent("read", { session: reference, revision, timeline: true, entry: "large", include_details: true })
+  const firstChunk = await readAgent("read", { session: reference, revision, timeline: true, entry: "large", include_details: true })
   assert(firstChunk.next_cursor)
   assert(firstChunk.messages[0].text.length > 16_000)
-  const nextChunk = await compareAgent("read", { cursor: firstChunk.next_cursor })
+  const nextChunk = await readAgent("read", { cursor: firstChunk.next_cursor })
   assert(nextChunk.messages[0].offset_bytes > 16_000)
-  console.log("PASS agent reads match Rust for packed evidence, stored passages, and bounded Unicode continuations")
+  console.log("PASS agent reads preserve packed evidence, stored passages, and bounded Unicode continuations")
 
-  const discovered = await compareAgent("discover", { limit: 1 })
+  const discovered = await readAgent("discover", { limit: 1 })
   assert(discovered.next_cursor)
-  const continued = await compareAgent("discover", { cursor: discovered.next_cursor })
+  const continued = await readAgent("discover", { cursor: discovered.next_cursor })
   assert.deepEqual(new Set([discovered.sessions[0].session, continued.sessions[0].session]),
     new Set([`${source.source_id}/${session}`, `${source.source_id}/${laterSession}`]))
-  const matched = await compareAgent("discover", { query: "packed 雪" })
+  const matched = await readAgent("discover", { query: "packed 雪" })
   assert.equal(matched.sessions[0].match.read_cursor, passage)
-  await compareAgent("discover", { query: "雪" })
-  await compareAgent("discover", { repository: "github.com/fixture/absent" })
-  for (const suffix of ["/v1/sync/sessions?limit=1", `/v1/sync/sessions/${session}/manifest`]) {
-    const outcomes = await Promise.all([archive, candidate].map(async endpoint => {
-      const response = await endpoint.fetch(suffix, { signal: stack.signal })
-      assert.equal(response.status, 200, await response.clone().text())
-      return response.json()
-    }))
-    assert.deepEqual(outcomes[1], outcomes[0])
-  }
-  console.log("PASS agent discovery and sync reads preserve coverage, cursor encoding, and manifests")
+  const absent = await readAgent("discover", { repository: "github.com/fixture/absent" })
+  assert.deepEqual(absent.sessions, [])
+  const inventory = await candidate.fetch("/v1/sync/sessions?limit=1", { signal: stack.signal })
+  assert.equal(inventory.status, 200, await inventory.clone().text())
+  const inventoryPage = await inventory.json()
+  assert.deepEqual(inventoryPage.sessions, [{ session_id: session, revision, deleted: false }])
+  const inventoryNext = await candidate.fetch(`/v1/sync/sessions?limit=1&cursor=${inventoryPage.next_cursor}`, { signal: stack.signal })
+  assert.equal(inventoryNext.status, 200, await inventoryNext.clone().text())
+  assert.equal((await inventoryNext.json()).sessions[0].session_id, laterSession)
+  const fixtureManifest = await candidate.fetch(`/v1/sync/sessions/${session}/manifest`, { signal: stack.signal })
+  assert.equal(fixtureManifest.status, 200, await fixtureManifest.clone().text())
+  const manifestBody = await fixtureManifest.json()
+  assert.equal(manifestBody.revision, revision)
+  assert.equal(manifestBody.hashes.original, createHash("sha256").update(original).digest("hex"))
+  console.log("PASS discovery scopes results and sync reads preserve cursors and exact message hashes")
 
   async function uploadArtifact(type: string, body: BodyInit, endpoint = candidate) {
     const response = await endpoint.fetch("/v1/artifacts?title=Share+fixture", {
@@ -531,29 +483,14 @@ try {
 <picture><source srcset="data:image/png;base64,YQ== 1x, ${privatePath}?size=2 2x"><img src="${privatePath}"></picture>
 <a href="${readerUrl}${privatePath}#image">Open image</a>`
   const documentId = await uploadArtifact("text/html", authored)
-  for (const suffix of ["/v1/artifacts?limit=1", `/v1/artifacts/${documentId}`, `/v1/artifacts/${imageId}`]) {
-    const [expected, actual] = await Promise.all([archive, candidate].map(async endpoint => {
-      const response = await endpoint.fetch(suffix, { signal: stack.signal })
-      assert.equal(response.status, 200, await response.clone().text())
-      return response.json()
-    }))
-    assert.deepEqual(actual, expected)
-  }
   async function readerCall(base: string, suffix: string, method = "GET", body?: object) {
     return fetch(base + suffix, { method, body: body && JSON.stringify(body), signal: stack.signal,
       headers: body ? { ...readerHeaders, "content-type": "application/json" } : readerHeaders })
   }
-  for (const suffix of ["/api/artifacts?limit=1", `/api/artifacts/${documentId}`]) {
-    const outcomes = await Promise.all([stack.url, origin].map(async base => {
-      const response = await readerCall(base, suffix)
-      assert.equal(response.status, 200, await response.clone().text())
-      return response.json()
-    }))
-    assert.deepEqual(outcomes[1], outcomes[0])
-  }
   assert.equal((await readerCall(origin, `/api/artifacts/${documentId}/favorite`, "PUT", { favorite: true })).status, 204)
   assert.equal((await readerCall(origin, `/api/artifacts/${documentId}/open`, "POST")).status, 204)
-  assert.equal((await readerCall(stack.url, `/api/artifacts/${documentId}`)).status, 200)
+  const document = await readJson(`/api/artifacts/${documentId}`)
+  assert.equal(document.artifact.id, documentId)
   const privateImage = await readerCall(origin, privatePath)
   assert.equal(privateImage.status, 200)
   assert.equal(privateImage.headers.get("x-frame-options"), "SAMEORIGIN")
@@ -583,7 +520,7 @@ try {
   assert.equal(replaced.status, 200, await replaced.clone().text())
   assert.equal((await replaced.json()).artifact.revision, "3")
   assert.equal(await stack.sql(`SELECT embedded FROM artifact_image_references WHERE document_id='${documentId}' AND image_id='${imageId}'`), "t")
-  console.log("PASS Blood creates, edits, replaces, lists, and serves artifacts readable by Rust")
+  console.log("PASS the server creates, edits, replaces, and serves artifacts and their images")
 
   const device = await jsonCall(candidate, "/v1/device/code", { alias: "blood-device" })
   const pending = await jsonCall(candidate, "/v1/device/token", { device_code: device.device_code }, "POST", 400)
@@ -633,21 +570,18 @@ try {
   assert.equal((await ack).commands[0].text, "Follow-up")
   console.log("PASS device enrollment and long-poll delivery work, including cross-server request replay")
 
-  const shareManagement = `${stack.url}/api/artifacts/${documentId}/share`
-  const opened = await readerCall(origin, `/api/artifacts/${documentId}/share`, "PUT")
+  const shareManagement = `/api/artifacts/${documentId}/share`
+  const opened = await readerCall(origin, shareManagement, "PUT")
   assert.equal(opened.status, 200, await opened.clone().text())
   const share = (await opened.json()).share
   const sharedPath = new URL(share.url).pathname
   const publicHeaders = { host: publicHost }
-  const shared = await Promise.all([stack.url, origin].map(base => fetch(base + sharedPath, { headers: publicHeaders, signal: stack.signal })))
-  for (const response of shared) {
-    assert.equal(response.status, 200, await response.clone().text())
-    assert.equal(response.headers.get("cache-control"), "no-store")
-    assert.equal(response.headers.get("x-frame-options"), "DENY")
-    assert.match(response.headers.get("content-security-policy") ?? "", /^sandbox /)
-  }
-  const [expectedHtml, actualHtml] = await Promise.all(shared.map(async response => response.text()))
-  assert.equal(actualHtml, expectedHtml)
+  const shared = await fetch(origin + sharedPath, { headers: publicHeaders, signal: stack.signal })
+  assert.equal(shared.status, 200, await shared.clone().text())
+  assert.equal(shared.headers.get("cache-control"), "no-store")
+  assert.equal(shared.headers.get("x-frame-options"), "DENY")
+  assert.match(shared.headers.get("content-security-policy") ?? "", /^sandbox /)
+  const actualHtml = await shared.text()
   const imageUrl = actualHtml.match(/https:\/\/shared\.example\.invalid\/a\/[^/]+\/image\/[^/]+\/[A-Za-z0-9_-]{43}/)?.[0]
   assert(imageUrl)
   const imagePath = new URL(imageUrl).pathname
@@ -661,11 +595,12 @@ try {
     assert.equal(response.status, 404, denied)
   }
   assert.equal((await fetch(origin + sharedPath, { signal: stack.signal })).status, 404)
-  const revoke = await fetch(shareManagement.replace(stack.url, origin), {
+  const revoke = await fetch(origin + shareManagement, {
     method: "DELETE", headers: { ...readerHeaders, "content-type": "application/json" },
     body: JSON.stringify({ token: share.token }), signal: stack.signal,
   })
   assert.equal(revoke.status, 200, await revoke.clone().text())
+  assert.equal((await fetch(origin + sharedPath, { headers: publicHeaders, signal: stack.signal })).status, 404)
   assert.equal((await fetch(origin + imagePath, { headers: publicHeaders, signal: stack.signal })).status, 404)
   console.log("PASS the public hostname serves only shares and their scoped images, and revocation closes both")
 
@@ -907,8 +842,7 @@ try {
   await expectRejected(exportFromBlood(source.source_id, session, revision, { ...pgEnv, DATABASE_URL: incorrectPassword.href }), /database unavailable/)
   console.log("PASS libpq requires the expected TLS identity and SCRAM password, and rejects a stale revision")
 
-  // Force an overlap inside the reader's batch statement, independent of
-  // stdout buffering. The Rust fixture writer is a superuser and bypasses RLS.
+  // Block the reader inside a batch. The fixture writer bypasses the read policy.
   await stack.sql(`CREATE FUNCTION hold_export_batch(id text) RETURNS boolean LANGUAGE plpgsql AS $$
     BEGIN
       IF id = 'large' AND current_query() LIKE '%WITH candidates AS MATERIALIZED%' THEN
@@ -993,12 +927,9 @@ try {
     DELETE FROM artifact_image_references WHERE document_id='${documentId}';
     INSERT INTO artifact_reference_backfill(document_id) VALUES ('${documentId}');`)
   assert.equal((await operator("artifact", "sweep", "--dry-run")).references_pending, true)
-  const projector = path.join(root, "projector")
-  await writeFile(projector, `#!/bin/sh\nexec ${JSON.stringify(Bun.which("bun"))} --no-env-file ${JSON.stringify(path.resolve(import.meta.dir, "../scripts/timeline-worker.ts"))}\n`, { mode: 0o700 })
   const projectorLog = Bun.file(path.join(root, "blood-projector.log"))
-  const projectorEnv = { ...pgEnv, ...(!bloodImage && { SPOOL_TIMELINE_WORKER: projector, SPOOL_SHARE_REWRITER: rewriter }) }
-  projectorServer = Bun.spawn(bloodCommand(["serve", "0"], projectorEnv), {
-    cwd: root, env: bloodImage ? process.env : projectorEnv, stdin: "ignore", stdout: "ignore", stderr: projectorLog,
+  projectorServer = Bun.spawn(bloodCommand(["serve", "0"], pgEnv), {
+    stdin: "ignore", stdout: "ignore", stderr: projectorLog,
   })
   await waitFor("published original-only evidence", async () => {
     assert.equal(projectorServer?.exitCode, null, await projectorLog.text())
@@ -1020,20 +951,23 @@ try {
   assert.deepEqual(await operator("artifact", "purge", expiredId), { id: expiredId, deleted: true })
   console.log("PASS the Bun projector publishes historical evidence; retention backfills references, protects live images, and leaves tombstones")
 
-  if (bloodImage) {
+  // Rehearse restoring the archive and switching writer epochs.
+  {
     await stack.sql("CREATE DATABASE blood_handoff")
     await stack.compose("exec", "--no-TTY", "db", "sh", "-ec",
       "set -o pipefail; pg_dump -U spool --no-owner --no-acl spool | psql -U spool -d blood_handoff -X -q -v ON_ERROR_STOP=1")
     const handoffDb = new URL(migrationDb)
     handoffDb.pathname = "/blood_handoff"
     tlsAccess = await startAccess({ cert: Bun.file(certificate), key: Bun.file(key) })
-    const launch = async (name: string, imageName: string, port: number, env: Record<string, string>, trust?: string) => {
+    const launch = async (name: string, port: number, env: Record<string, string>) => {
       handoffContainers.add(name)
       await command(["docker", "run", "--detach", "--name", name, "--network", "host", "--memory", "512m",
         "--mount", `type=bind,src=${root},dst=${root},readonly`,
-        ...(trust ? ["--mount", `type=bind,src=${trust},dst=/etc/ssl/certs/ca-certificates.crt,readonly`] : []),
-        ...Object.entries({ PORT: `${port}`, DATABASE_URL: handoffDb.href, ...env }).flatMap(([key, value]) => ["--env", `${key}=${value}`]),
-        imageName])
+        "--mount", `type=bind,src=${certificate},dst=/etc/ssl/certs/ca-certificates.crt,readonly`,
+        ...Object.entries({
+          PORT: `${port}`, SPOOL_INTERNAL_PORT: `${freePort()}`, DATABASE_URL: handoffDb.href, SPOOL_TIMELINE_WORKER: "", ...env,
+        }).flatMap(([key, value]) => ["--env", `${key}=${value}`]),
+        image])
       const url = `http://127.0.0.1:${port}`
       await waitFor(name, async () => {
         if ((await command(["docker", "inspect", "--format", "{{.State.Running}}", name])) === "false") {
@@ -1048,9 +982,7 @@ try {
       return url
     }
     const previousName = `${stack.project}-previous`
-    const previousUrl = await launch(previousName, image, freePort(), {
-      DATABASE_URL: `postgres://spool:local-spool-only@${address}/blood_handoff?sslmode=disable`, SPOOL_TIMELINE_WORKER: "",
-    })
+    const previousUrl = await launch(previousName, freePort(), { SPOOL_REVISION_EPOCH: "0" })
     const previous = testArchive(previousUrl, source.token)
     // Migration 13 used an empty parent ID as a repair marker.
     await stack.compose("exec", "--no-TTY", "db", "psql", "-U", "spool", "-d", "blood_handoff", "-v", "ON_ERROR_STOP=1", "-c",
@@ -1059,13 +991,13 @@ try {
          FROM sessions WHERE session_id='${laterSession}') fixture
        WHERE (s.source_id,s.session_id)=(fixture.source_id,fixture.session_id)`)
     const candidateName = `${stack.project}-handoff`
-    const imageEnv = { ...tlsAccess.env, SPOOL_REVISION_EPOCH: "3", SPOOL_INTERNAL_PORT: `${freePort()}`, SPOOL_TIMELINE_WORKER: "" }
+    const imageEnv = { ...tlsAccess.env, SPOOL_REVISION_EPOCH: "3" }
     const badName = `${candidateName}-bad-config`
-    await assert.rejects(launch(badName, bloodImage, freePort(), { ...imageEnv, ACCESS_AUD: "" }, certificate), /could not serve HTTP/)
+    await assert.rejects(launch(badName, freePort(), { ...imageEnv, ACCESS_AUD: "" }), /could not serve HTTP/)
     const preflightEpoch = await stack.compose("exec", "--no-TTY", "db", "psql", "-U", "spool", "-d", "blood_handoff", "-XAt", "-c",
       "SELECT epoch FROM archive_revision_state")
     assert.equal(preflightEpoch, "0")
-    const imageUrl = await launch(candidateName, bloodImage, freePort(), imageEnv, certificate)
+    const imageUrl = await launch(candidateName, freePort(), imageEnv)
     const current = testArchive(imageUrl, source.token)
     const fixture = `${source.source_id}/${writerId}`
     const manifest = await current.fetch(`/v1/sync/sessions/${writerId}/manifest`, { signal: stack.signal })
@@ -1139,10 +1071,10 @@ try {
     assert.equal(await command(["docker", "inspect", "--format", "{{.State.ExitCode}}", candidateName]), "0")
     await command(["docker", "rm", candidateName])
     handoffContainers.delete(candidateName)
-    const rolledUrl = await launch(candidateName, bloodImage, freePort(), imageEnv, certificate)
+    const rolledUrl = await launch(candidateName, freePort(), imageEnv)
     const after = await testArchive(rolledUrl, source.token).fetch(`/v1/sync/sessions/${writerId}/manifest`, { signal: stack.signal })
     assert.equal((await after.json()).revision, drainedRevision)
-    console.log("PASS the packaged image verifies Access, preserves restored evidence, fences Rust and drains an in-flight snapshot before restart")
+    console.log("PASS the packaged image verifies Access, preserves restored evidence, fences a stale writer and drains a snapshot before restart")
   }
   complete = true
 } catch (error) {

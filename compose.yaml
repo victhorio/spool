@@ -17,12 +17,12 @@ services:
       retries: 30
     mem_limit: 1g
   server:
+    stop_grace_period: 40s
     build:
       context: .
-      dockerfile: server/Dockerfile
+      dockerfile: server-blood/Dockerfile
     environment:
       DATABASE_URL: postgres://spool:local-spool-only@db:5432/spool
-      BIND_ADDR: 0.0.0.0
       PORT: "8080"
     depends_on:
       db:

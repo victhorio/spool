@@ -9,12 +9,12 @@ Built-in reader-agent orchestration and session resume remain out of scope.
 
 ## Architecture
 
-`server-blood/` runs the archive service. It owns authentication, validation,
-and durable storage in PostgreSQL. `server/migrations/` owns the shared schema;
-the Rust server in `server/` is the compatibility reference. `client/` is the
-Blood daemon for capture, delivery, and local archive access. `plugin/` exposes
-the daemon to OpenCode agents. `transcript/` interprets original messages for
-the archive's indexing worker and `web/`, the reader.
+`server-blood/` owns authentication, validation, and durable storage in
+PostgreSQL. Keep applied SQL migrations in `server-blood/migrations/`
+byte-for-byte intact. `client/` is the Blood daemon for capture, delivery, and
+local archive access. `plugin/` exposes the daemon to OpenCode agents.
+`transcript/` interprets original messages for the archive's indexing worker
+and `web/`, the reader.
 OpenCode's public exports, not its private SQLite schema, define what Spool
 archives. SDK dependencies are pinned for reproducible builds, not to restrict
 the host's OpenCode version.
@@ -23,8 +23,7 @@ One service hosts the machine API (`/v1/*`), the unauthenticated `/healthz`,
 and the reader behind Cloudflare Access, which the server verifies itself.
 The optional public share hostname serves shared artifacts and their embedded
 images, scoped to the share UUID.
-The backend must not depend on a user's computer staying online. Railway is
-the initial host; keep the service ordinary Rust and Postgres.
+The backend runs on Railway and must not depend on a user's computer staying online.
 
 Pushing to `main` deploys production. Run `bun run install-plugin` to update
 the daemon and plugin on each machine. Coordinate breaking server and client
@@ -61,13 +60,12 @@ Run the checks relevant to the change from the repository root. See
 bun install --frozen-lockfile
 bun run typecheck
 bun test plugin scripts
-bun run validate --blood
-bun run daemon:validate --blood
-bun run timeline:validate --blood
+bun run validate
+bun run daemon:validate
+bun run timeline:validate
 bun run retrieval:validate
 bun run web:validate
 ```
 
-For changes to the Rust reference, run `cargo fmt --all -- --check`,
-`cargo clippy --workspace --all-targets -- -D warnings`, and `bun run validate`
-without `--blood`. The last command runs the Rust PostgreSQL tests.
+For changes to the packaged server, run the
+[image validation](docs/development.md#blood-server) against a fresh build.

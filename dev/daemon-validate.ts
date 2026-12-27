@@ -6,7 +6,7 @@ import path from "node:path"
 import { OpenCode } from "@opencode/client"
 import { Service } from "@opencode/client/service"
 import { waitFor, command } from "./command"
-import { validationStack } from "./stack"
+import { LocalStack } from "./stack"
 import { providerID, remoteModelRef } from "./retrieval-fixture/models"
 import { buildDaemon } from "./spool-client"
 import { packPlugin } from "./opencode"
@@ -19,7 +19,7 @@ const repository = path.resolve(import.meta.dir, "..")
 const executable = await buildDaemon()
 // The daemon's Unix socket must fit even when the checkout is a deep worktree.
 const root = await mkdtemp(path.join(await realpath(tmpdir()), "spool-daemon-"))
-const stack = validationStack(root)
+const stack = new LocalStack(root)
 const config = path.join(root, "config")
 const state = path.join(root, "state")
 const home = path.join(root, "home")

@@ -21,7 +21,7 @@ priv const SESSION_STATUS: str = """
       ELSE 'offline' END
     """
 
-// SQLx serialized the timestamp as UTC, using 0, 3 or 6 fractional digits.
+// Preserve the reader's UTC timestamp format with 0, 3, or 6 fractional digits.
 priv fn timestamp_sql(column: str) -> str {
     """
     to_char($column AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS') ||

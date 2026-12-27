@@ -53,9 +53,8 @@ first pending entry returns `timeline_pending` until that entry is ready.
 Every tool result is at most 24 KiB, because it lands in the agent's context.
 A page may hold fewer results than its limit, and a large message continues
 across pages rather than being truncated. Cursors are stateless, versioned
-binary tokens (`server/src/page.rs`) that every Spool listing uses. Search and
-read cursors pin the session's revision: if it changes in between, continuing
-returns `session_changed` rather than mixing two versions. Continuations
+binary tokens. Search and read cursors pin the session's revision. If it
+changes between pages, continuing returns `session_changed`. Continuations
 inside derived text also return `passage_changed` if the text changed.
 `offset_bytes` and
 `total_bytes` refer to the selected text alone, independently of activity hints.

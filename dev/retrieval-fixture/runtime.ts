@@ -102,7 +102,7 @@ export class RetrievalRuntime {
   }
 
   private archiveEnv() {
-    return { ...this.env, DATABASE_URL: this.database, SPOOL_MIGRATIONS_DIR: path.join(this.repository, "server/migrations"),
+    return { ...this.env, DATABASE_URL: this.database, SPOOL_MIGRATIONS_DIR: path.join(this.repository, "server-blood/migrations"),
       SPOOL_SHARE_REWRITER: path.join(this.root, "spool-share-rewrite") }
   }
 

@@ -15,140 +15,67 @@ Spool keeps sessions after they are deleted locally, so it may hold their only
 copy. Railway backs up the PostgreSQL volume daily, kept 6 days, and weekly,
 kept 27 days. Purged and expired content can remain in backups for up to 27 days.
 
-## Cut over the archive server to Blood
+## Deploy and recover the archive
 
-Rehearse with the release candidate on a separate Railway project and database.
-Use synthetic sessions to verify the packaged build on the deployment architecture,
-HTTPS, capture, pinned exports and citations, and delivery. Restore a database
-dump, confirm that Rust can serve it, then stop Rust and start Blood at a higher
-writer epoch. Keep a tested Blood image available for recovery at the new epoch.
+Keep the current `SPOOL_REVISION_EPOCH` for routine deployments and set
+`RAILWAY_DEPLOYMENT_DRAINING_SECONDS=40` so ingress can finish in-flight
+requests. Any previous image used for recovery must support the live schema
+and writer epoch.
 
-Before switching the live archive, check the stored session IDs for path forms
-the Blood router may reject. The following read-only query reports counts
-without returning IDs:
+Store migrations in `server-blood/migrations/`. Add new migrations without
+editing existing files: the service verifies applied checksums in
+`_sqlx_migrations`. Rehearse incompatible schema changes on a separate
+database. Use the packaged image on the deployment architecture to verify
+capture, delivery, and a pinned export.
 
-```sql
-SELECT deleted_at IS NOT NULL AS deleted,
-       count(*) FILTER (WHERE session_id ~ '[[:cntrl:]]') AS control_bytes,
-       count(*) FILTER (WHERE right(session_id, 1) IN ('.', ' ')) AS trailing_dot_or_space,
-       count(*) FILTER (WHERE strpos(session_id, chr(92)) > 0) AS backslashes,
-       count(*) FILTER (WHERE strpos(session_id, '/') > 0) AS slashes
-FROM sessions
-GROUP BY deleted_at IS NOT NULL;
-```
-
-If any counts are nonzero, check those ID forms through both capture and reader
-routes before switching. For example, a slash inside an ID can pass one route
-and fail another.
-
-For the live cutover:
-
-1. Record the active deployment and confirm the Railway service has one replica,
-   a `/healthz` health check, and no override of the image entrypoint. Keep
-   `DATABASE_URL` and the existing Access and share configuration. Set
-   `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=40` for Blood shutdowns.
-2. Let in-flight deliveries settle, then stop the Rust deployment and confirm it
-   has stopped. Take a final database backup. Record a `SPOOL_REVISION_EPOCH`
-   higher than every epoch previously used for this archive, outside PostgreSQL.
-   The revision fence does not stop an old server from all other database
-   writes or delivery activity.
-3. Set `RAILWAY_DOCKERFILE_PATH=server-blood/Dockerfile` and the new epoch
-   without triggering a deployment, then deploy the qualified release. Do not
-   use Railway's automatic overlap to hand off the live writer.
-4. Open a pinned transcript with verified original evidence, run a new daemon
-   capture and a delivery, and check signed-in reader access. If sharing is
-   enabled, check that a synthetic share and its images stop working after
-   revocation. After the new epoch is active, recover with Blood at that epoch.
-
-## Cut over to the Blood daemon
-
-Update the server and machines in one maintenance window. Let in-flight
-deliveries settle, then replace the old collector on each Mac following
-[setup](client-setup.md). Existing source tokens and archive references
-carry over. The old polling, message submission and archive-wide tool search
-endpoints are removed. Validate a cold remote start, discovery of its original
-messages, and tool access from OpenCode before closing the window.
-
-## Conversation timeline (migrations 15–16)
-
-Stop the previous writer before applying migrations 15–16. Migration 15
-holds a write lock on messages while it installs the capture triggers and
-queues the existing archive. Deploy the server and bundled reader before
-updating the plugin or CLI. The server projects from original records, including
-historical rows, and resumes pending work after a restart. The Docker image
-includes the projector; when running the binary elsewhere, set
-`SPOOL_TIMELINE_WORKER` to the compiled `scripts/timeline-worker.ts` executable.
-Check that discovery coverage catches up, then follow a historical result
-through its evidence to a verified export. Legacy clients still use the
-original search and read endpoints during evaluation.
-
-Rehearse startup, backfill, and concurrent search and capture on a
-representative copy with enough database and WAL headroom. A rollback must
-keep the writer that maintains archive metadata and rendering digests.
-Migration 16 rejects snapshots from older binaries, even if they have the
-exact migration files. Keep the citation-aware reader in the fallback:
-older assets ignore passage parameters and can open the wrong transcript.
-Set `SPOOL_TIMELINE_WORKER` to an empty string to pause the projector;
-already-indexed citations, capture, legacy reads, and verified exports stay available.
-Verify a write through the fallback, then check its title, passage and export
-after restarting the projector.
-
-To requeue a session's timeline or restore missing queue entries without
-changing its evidence or revision:
-
-```sh
-spool-server session rebuild-timeline "$SOURCE_UUID" "$SESSION_ID"
-```
+Before stopping the sole writer for a database handoff, give in-flight
+deliveries time to receive an OpenCode acknowledgement. Leave the daemons
+running so they retry capture. Verify the final backup and keep a copy on
+separate storage: a dump on the database volume shares its failure risk.
 
 ### Restore a database backup
 
 Before accepting writes to a restored database, reserve a new
 `SPOOL_REVISION_EPOCH` in the deployment's recovery record, outside PostgreSQL.
-Use a number higher than every epoch previously used by that archive;
-ordinary deployments start at `0`. Set it for `serve`, `migrate`, and operator
+Use a number higher than every epoch previously used by that archive.
+Set it for `serve`, `migrate`, and operator
 commands that write to the restored archive, and keep it set in subsequent
 deployments. Stop the superseded writer before bringing the restored service
 online. Existing revisions keep their numbers. New allocations use the new
 range, so a link issued after the backup cannot point to a different capture
-after recovery. Once activated, the database rejects writers configured for
-an older epoch.
+after recovery. Once activated, the database rejects snapshot writes at an
+older epoch. The fence does not cover all database writes or delivery activity.
 
 Verify an export and follow a pinned link from the backup before resuming
 capture. Check that a citation issued after the backup fails rather than
 retargeting. PostgreSQL holds all accepted evidence, including packed details.
 
-## Compressed details (migration 14)
+## Timeline projector
 
-1. Before merging, retain a recovery image that writes plain columns and
-   includes the exact migrations 13 and 14, lineage maintenance, both read
-   formats and the new client options. Rehearse against a separate database:
-   upgrade an older archive, add a compressed message, then start the recovery
-   image. Follow a tool search cursor issued before the restart, write a plain
-   message, and verify the original JSON and full rendering before and after
-   unpacking. The previous release fails SQLx migration validation even after
-   every row has been unpacked.
-2. Follow the [migration 13 steps](#conversation-reads-migration-13) if those
-   changes are also pending. Leave `SPOOL_COMPRESS_DETAILS` unset or `0`.
-   Migration 14 adds a nullable column and enforces the new layout on writes
-   without scanning or converting historical messages. All readers in this
-   build support both [layouts](ingestion.md#stored-details).
-3. Verify a raw page, a detailed agent read and a tool search on an older
-   session. Ensure all old server instances have stopped. Set
-   `SPOOL_COMPRESS_DETAILS=1` and restart the service. Submitted projected
-   messages with up to 512 KiB of combined JSON and rendering now use
-   compressed details, including any re-sent after a checkpoint reset.
-   No client update is required for compression.
-4. Check a new upload, follow a tool search to its evidence and expand an
-   attachment. Leave historical rows in place. Compare storage growth,
-   backups, CPU, memory, write latency and detailed read latency over the
-   next two to four weeks. A failed decode returns
-   `invalid_archive`; investigate the row and recovery copies before proceeding.
+The Docker image includes the projector. When running the archive binary
+outside the image, set `SPOOL_TIMELINE_WORKER` to the compiled
+`scripts/timeline-worker.ts` executable. An empty value pauses projection;
+already-indexed citations, capture, and verified exports stay available.
+Pending work resumes when the projector restarts.
+
+To requeue a session's timeline without changing its evidence or revision:
+
+```sh
+spool-server session rebuild-timeline "$SOURCE_UUID" "$SESSION_ID"
+```
+
+## Compressed details
+
+`SPOOL_COMPRESS_DETAILS=1` stores newly submitted projected messages with up
+to 512 KiB of combined JSON and rendering in a packed frame. Both storage
+[layouts](ingestion.md#stored-details) remain readable. Changing the setting
+does not rewrite historical rows or require a client update.
 
 ### Recovery
 
-To stop compressed writes, set `SPOOL_COMPRESS_DETAILS=0` and restart with the
-dual-format readers. Existing packed rows remain readable. Keep the recovery
-build available throughout the rollout. Unpacking does not undo migrations.
+To stop compressed writes, set `SPOOL_COMPRESS_DETAILS=0` and restart the
+service. Existing packed rows remain readable. Unpacking does not undo
+migrations.
 
 Only restore plain columns if necessary. First restore a current backup into
 a separate service, rehearse the operation and check free space for WAL,
@@ -171,69 +98,6 @@ are skipped. Invalid rows stay intact and produce a nonzero exit with `invalid`
 and `first_error`. Investigate errors before continuing. After an interruption,
 rerun the command. Check the packed count above to determine completion;
 zero conversions can also mean the remaining sessions were busy.
-
-## Conversation reads (migration 13)
-
-Deploy the server and bundled reader before upgrading the plugin and CLI.
-Stop the previous writer before the migration so it can't write snapshots
-without maintaining parent IDs. Migration 13 renames `sessions.info_hash`
-to `info_sha256` so even a lingering old server fails its writes atomically.
-On startup Spool reads existing session
-metadata in batches to recover [lineage](ingestion.md#transcripts). A restart
-resumes unfinished batches. No historical message bodies need rewriting.
-
-Verify a parent link, a conversation read, and an explicit detail read for
-an older session. After updating a plugin, check a new mixed tool and text
-message. Older plugins can still capture and request the full transcript.
-Keep migration 13 and the lineage and outline writes in a recovery build.
-Revert new clients before removing support for their read options.
-
-## Remote model selection (migration 12)
-
-Deploy the server before updating plugins. Migration 12 adds two columns
-with defaults compatible with existing rows. Wait for the previous server
-to stop before updating either plugin: it rejects the new poll field.
-Update the destination first and check for `start_with_model` from the
-sending machine. Existing machine consent and default starts carry over.
-
-Keep migration 12 **and the model-aware delivery handlers** in any recovery
-build. Older handlers reject upgraded polls and can hand off a queued start
-without its requested model. The model-aware server supports both plugin
-versions. If reverting plugins, stop new model-specific submissions on all
-senders first. Keep destinations online and updated until this count is zero:
-
-```sql
-SELECT count(*) FROM deliveries WHERE model IS NOT NULL AND outcome IS NULL;
-```
-
-Then downgrade destinations. Check uncertain outcomes before resubmitting.
-
-## Artifact library and remote sessions
-
-Stop old writers before migration 10. It queues existing documents for
-image indexing; subsequent writes rely on the new server to update the
-index. Migration 11 moves presence out of `sources` and drops the old
-polling columns. The previous server binary cannot run against this schema.
-
-1. Before pushing to `main`, prepare a recovery build with both migrations
-   and the new indexing, presence and delivery code. Pause new messages and let
-   online machines collect pending messages. Stop the previous server before
-   migration; allow a brief interruption.
-2. Deploy the server. Check the reader, an existing public report with images
-   and message delivery to a machine still running the previous plugin.
-3. Keep the previous plugins running until pre-migration messages have been
-   acknowledged or reached their ten-minute deadline. They may already have
-   been prompted, so the new protocol won't replay them. Check the target
-   session before resending anything.
-4. Update the plugin on both machines. Allow [remote starts](client-setup.md#allow-remote-opencode-starts)
-   on trusted destinations. Check discovery from the sending machine.
-
-[Artifact expiration](artifacts.md#retention) runs automatically after
-reference backfill, even on a server without a reader. Existing documents get
-60 days of grace from migration 10. Verify reader access so the owner can
-open and favorite new documents before the first 48 hours elapse.
-`spool-server artifact sweep --dry-run` previews the next batch. Expiration
-keeps private metadata at the original link.
 
 ## Cloudflare and Railway
 
@@ -286,23 +150,6 @@ verify that the report and its embedded images load, `/api/sessions` and
 `/artifacts/<id>/content` on the share hostname return 404, and the report and
 image links return 404 after revocation. The share hostname is distinct so
 scriptable artifact content never runs on the reader's origin.
-
-## Antigravity rollout and recovery (migration 9)
-
-Deploy the server before enabling collection on any machine. Keep a recovery
-build of the previous release with `server/migrations/0009_antigravity.sql`
-and the OpenCode-only status check in `server/src/delivery.rs` from this
-release. You can deploy those two changes first and retain that Railway
-deployment for rollback. Check `/healthz` and an existing OpenCode session
-before proceeding.
-
-Once migration 9 runs, the original binary fails SQLx's migration check at
-startup. To roll back ingestion, deploy the recovery build against the same
-database. Leave the migration history and archive intact. Check that OpenCode
-still captures updates and that existing Antigravity sessions open without a
-message composer. The recovery build rejects new `antigravity.v1` uploads.
-After restoring the updated server, run `/spool-repair` on each opted-in
-machine to catch up.
 
 ## Verify after deploying
 

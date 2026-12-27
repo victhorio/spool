@@ -45,7 +45,7 @@ COPY --from=build /spool-archive /usr/local/bin/spool-archive
 COPY --from=web /build/web/dist /opt/spool/web
 COPY --from=web /usr/local/bin/bun /usr/local/bin/bun
 COPY --from=web /build/workers /opt/spool/workers
-COPY server/migrations /opt/spool/migrations
+COPY server-blood/migrations /opt/spool/migrations
 COPY server-blood/ingress.conf server-blood/nginx.conf /opt/spool/
 COPY --chmod=755 server-blood/entrypoint /opt/spool/entrypoint
 WORKDIR /opt/spool

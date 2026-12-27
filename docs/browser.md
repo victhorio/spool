@@ -45,9 +45,9 @@ Archive-wide discovery and scoped evidence search use separate connections.
 The reader API also rejects cross-site requests, and when an Access session
 expires, the page reloads to follow Cloudflare's login redirect.
 
-Session metadata stays opaque JSON: PostgreSQL's JSON operators reject escaped
-NUL, which archived documents may contain, so the server interprets metadata in
-Rust and the session list scans it per request rather than using an index.
+Session metadata stays opaque JSON because archived documents can contain
+escaped NUL. The reader uses derived title and activity columns where
+available, with a fallback for captures that predate those columns.
 
 ## Transcript pages
 

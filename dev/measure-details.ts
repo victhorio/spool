@@ -7,11 +7,11 @@ import { projectRetrieval } from "../transcript/projection"
 import { requestReader } from "../plugin/src/retrieval"
 import { testArchive } from "./archive"
 import { startAccess } from "./access"
+import { buildArchiveServer } from "./archive-server"
 import { command, waitFor } from "./command"
 import { LocalStack, type Source } from "./stack"
 
 const root = path.resolve(import.meta.dir, "..")
-const bin = path.join(root, "target/release/spool-server")
 const local = path.join(root, ".local")
 const count = 2_200
 const page = 200
@@ -64,7 +64,7 @@ const large = {
 const p95 = (v: number[]) => +v.sort((a, b) => a - b)[Math.floor(.95 * v.length)]!.toFixed(3)
 const mib = (n: number) => +(n / 1048576).toFixed(3)
 
-async function measure(compress: boolean) {
+async function measure(binary: string, compress: boolean) {
   const directory = await mkdtemp(path.join(local, "details-"))
   const stack = new LocalStack(directory)
   const access = await startAccess()
@@ -75,18 +75,19 @@ async function measure(compress: boolean) {
     const addr = await stack.compose("port", "db", "5432")
     assert.match(addr, /^127\.0\.0\.1:\d+$/)
     const env = {
-      ...access.env, ASSETS_DIR: directory, BIND_ADDR: "127.0.0.1", PORT: "0",
+      ...access.env, ASSETS_DIR: directory,
       DATABASE_URL: `postgres://spool:local-spool-only@${addr}/spool`, SPOOL_COMPRESS_DETAILS: compress ? "1" : "0",
     }
+    await command([binary, "migrate"], root, env)
     await Bun.write(path.join(directory, "index.html"), "<!doctype html>")
-    server = Bun.spawn([bin, "serve"], { env, stdout: "ignore", stderr: Bun.file(log) })
+    server = Bun.spawn([binary, "serve", "0"], { cwd: root, env, stdout: "ignore", stderr: Bun.file(log) })
     const url = await waitFor("test server", async () => {
       const output = await Bun.file(log).text()
       if (server?.exitCode !== null) throw new Error(output)
-      const bound = output.match(/Spool listening on (127\.0\.0\.1:\d+)/)?.[1]
+      const bound = output.match(/spool-archive listening on (127\.0\.0\.1:\d+)/)?.[1]
       return bound ? `http://${bound}` : undefined
     })
-    const { source_id, token }: Source = JSON.parse(await command([bin, "source", "add", "--label", "fixture"], root, env))
+    const { source_id, token }: Source = JSON.parse(await command([binary, "source", "add", "--label", "fixture"], root, env))
     const browser = async (route: string) => {
       const response = await fetch(`${url}/api/${route}`, { headers: { "cf-access-jwt-assertion": access.assertion } })
       assert.equal(response.status, 200)
@@ -159,7 +160,8 @@ async function measure(compress: boolean) {
       assert(result === JSON.stringify(s.messages[i % page]))
       if (j % 2 === 0) {
         const start = performance.now()
-        const hits = JSON.parse(await requestReader(testArchive(url, token), "search", { session, query: "traceEND", include_tools: true }))
+        const hits = JSON.parse(await requestReader(testArchive(url, token), "search",
+          { session, query: "traceEND", include_tools: true }, { timeline: false }))
         searches.push(performance.now() - start)
         assert.equal(hits.matches.length, 20)
         assert(hits.matches.every((m: { excerpt: string }) => m.excerpt.includes("traceEND")))
@@ -176,7 +178,8 @@ async function measure(compress: boolean) {
     const start = performance.now()
     let cursor: string | null = null
     do {
-      const result = JSON.parse(await requestReader(testArchive(url, token), "read", cursor ? { cursor } : { session, include_details: true }))
+      const result = JSON.parse(await requestReader(testArchive(url, token), "read",
+        cursor ? { cursor } : { session, include_details: true }, { timeline: false }))
       chunks.push(result.messages[0].text)
       cursor = result.next_cursor
     } while (cursor)
@@ -198,7 +201,11 @@ async function measure(compress: boolean) {
 }
 
 await mkdir(local, { recursive: true })
-// macOS can reject stripped SQLx macro libraries during the release build.
-await command(["cargo", "build", "--release", "--locked", "-p", "spool-server", "--config", 'profile.release.strip="none"'], root)
-await measure(false)
-await measure(true)
+const build = await mkdtemp(path.join(local, "measure-server-"))
+try {
+  const binary = await buildArchiveServer(root, path.join(build, "spool-archive"))
+  await measure(binary, false)
+  await measure(binary, true)
+} finally {
+  await rm(build, { recursive: true, force: true })
+}

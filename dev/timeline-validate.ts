@@ -6,13 +6,13 @@ import { requestReader } from "../plugin/src/retrieval"
 import { testArchive } from "./archive"
 import { saveTranscript } from "../plugin/src/transcript"
 import { waitFor } from "./command"
-import { validationStack } from "./stack"
+import { LocalStack } from "./stack"
 import { decodeExport, largeTranscript } from "./transcript-fixture"
 
 const local = path.resolve(import.meta.dir, "../.local")
 await mkdir(local, { recursive: true })
 const root = await mkdtemp(path.join(local, "timeline-validate-"))
-const stack = validationStack(root)
+const stack = new LocalStack(root)
 const releaseSignals = stack.handleSignals()
 
 try {
@@ -363,7 +363,7 @@ try {
   const tool = { type: "tool", name: "\u0001".repeat(256), state: { status: "completed" } }
   // Exercise JSON escaping and the ID size limit on both origins. Blood's pinned
   // path router rejects encoded C0 bytes, independently of the archive's ID limit.
-  const longId = (process.argv.includes("--blood") ? '"' : "\u0002").repeat(510)
+  const longId = '"'.repeat(510)
   await seedRaw(longId, { id: "\u0001".repeat(510), type: "assistant", content: [
     ...Array.from({ length: 12 }, () => tool),
     { type: "text", text: "The readable sentence survives large activity labels." },

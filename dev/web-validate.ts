@@ -12,7 +12,7 @@ const repository = path.resolve(import.meta.dir, "..")
 const local = path.join(repository, ".local")
 await mkdir(local, { recursive: true })
 const root = await mkdtemp(path.join(local, "web-validate-"))
-const stack = new LocalStack(root, "compose.blood.yaml")
+const stack = new LocalStack(root)
 const releaseSignals = stack.handleSignals()
 const shareRelay = startShareRelay()
 let browser: Bun.Subprocess | undefined

@@ -29,7 +29,7 @@ its other metadata.
 
 ### Stored details
 
-The [storage setting](deployment.md#compressed-details-migration-14) only
+The [storage setting](deployment.md#compressed-details) only
 affects the server. Each message has one evidence location:
 
 - `payload` (PostgreSQL `json`) and `retrieval_text` (text).

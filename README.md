@@ -35,10 +35,10 @@ them on a server you run. The same background service can also
 
 ```text
 OpenCode + plugin ◀─▶ Spool daemon ◀─▶ Spool server ◀─▶ reader
-                         Blood         Rust · Postgres   (your browser)
+                         Blood         Blood · Postgres  (your browser)
 ```
 
-The daemon runs at login and connects out to one Rust service with PostgreSQL.
+The daemon runs at login and connects out to one Blood service with PostgreSQL.
 Model calls and tool execution stay in OpenCode on the target machine.
 
 ## Get started

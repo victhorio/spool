@@ -11,10 +11,6 @@ export interface Source { source_id: string; token: string }
 
 const repository = path.resolve(import.meta.dir, "..")
 
-export function validationStack(root: string) {
-  return new LocalStack(root, process.argv.includes("--blood") ? "compose.blood.yaml" : undefined)
-}
-
 export class LocalStack {
   readonly project: string
   url = ""
@@ -24,7 +20,7 @@ export class LocalStack {
   private cleanup: Promise<void> | undefined
   private plugin: Promise<string> | undefined
 
-  constructor(readonly root: string, private readonly composeOverride?: string) {
+  constructor(readonly root: string) {
     this.project = `spool-${createHash("sha256").update(root).digest("hex").slice(0, 12)}`
   }
 
@@ -46,8 +42,7 @@ export class LocalStack {
 
   private dockerCompose(...args: string[]): Promise<string> {
     return command(["docker", "compose", "--project-name", this.project,
-      "--file", path.join(repository, "compose.yaml"),
-      ...(this.composeOverride ? ["--file", path.join(repository, this.composeOverride)] : []), ...args], repository)
+      "--file", path.join(repository, "compose.yaml"), ...args], repository)
   }
 
   async compose(...args: string[]): Promise<string> {
@@ -138,7 +133,7 @@ export class LocalStack {
 }
 
 if (import.meta.main) {
-  const stack = new LocalStack(path.join(repository, ".local", "dev"), "compose.blood.yaml")
+  const stack = new LocalStack(path.join(repository, ".local", "dev"))
   if (process.argv[2] === "down") {
     await stack.down()
   } else if (process.argv[2] === "up") {
