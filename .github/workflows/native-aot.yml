@@ -1,0 +1,61 @@
+name: Native AOT validation
+on:
+  push:
+    branches: [aot-workers-validation]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      BASELINE: eabf4f756b96d75a71dfd36fea5e77d0362c5392
+      CANDIDATE: 1d8c2ba408f93d165475b146918d5baf2eb5f55a
+      BLOOD_CC: clang
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install pinned validation tools
+        run: |
+          test "$(uname -m)" = x86_64
+          /lib64/ld-linux-x86-64.so.2 --help | grep -F 'x86-64-v3 (supported'
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang libcurl4-openssl-dev
+          mkdir -p "$RUNNER_TEMP/bin" "$RUNNER_TEMP/blood" "$RUNNER_TEMP/aot-downloads"
+          cd "$RUNNER_TEMP/aot-downloads"
+
+          blood_url=https://github.com/anomalyco/blood/releases/download/v0.0.22
+          curl --retry 3 -fsSLO "$blood_url/SHA256SUMS.txt"
+          curl --retry 3 -fsSLO "$blood_url/blood-0.0.22-linux-x86_64.tar.gz"
+          grep '  blood-0.0.22-linux-x86_64.tar.gz$' SHA256SUMS.txt | sha256sum -c
+          tar -xzf blood-0.0.22-linux-x86_64.tar.gz -C "$RUNNER_TEMP/blood"
+
+          curl --retry 3 -fsSLO https://github.com/anomalyco/opencode/releases/download/v2.6.7/opencode-linux-x64.tar.gz
+          printf '%s\n' '528ca8f31e1260ac12e3a1898227637fec5254fd0286f0b56dbe740b8ba87217  opencode-linux-x64.tar.gz' | sha256sum -c
+          tar -xzf opencode-linux-x64.tar.gz -C "$RUNNER_TEMP/bin"
+
+          container=$(docker create oven/bun:1.5.0)
+          docker cp "$container:/usr/local/bin/bun" "$RUNNER_TEMP/bin/bun"
+          docker rm "$container"
+          printf '%s\n' "$RUNNER_TEMP/bin" "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - name: Build the exact release candidates
+        run: |
+          bun --version
+          blood --version
+          opencode --version
+          bun install --frozen-lockfile
+          git archive "$BASELINE" | docker build -f server-blood/Dockerfile -t spool-blood:baseline -
+          git archive "$CANDIDATE" | docker build -f server-blood/Dockerfile -t spool-blood:aot -
+          docker image inspect spool-blood:baseline spool-blood:aot --format '{{.Architecture}} {{.Size}}'
+
+      - name: Validate the amd64 package
+        run: bun dev/blood-export-validate.ts spool-blood:aot
+
+      - name: Compare preview latency and memory under a 512 MiB limit
+        run: bun dev/aot-trial/measure-preview.ts spool-blood:baseline spool-blood:aot
