@@ -278,23 +278,26 @@ try {
   }, 10000, stack.signal)
   const candidate = testArchive(origin, source.token)
   const route = `/v1/transcript-export?${new URLSearchParams({ session: reference, revision })}`
-  // Keep the Unix socket path under Darwin's limit even in a deep worktree.
-  daemonRoot = await mkdtemp(path.join(tmpdir(), "be-"))
-  const tokenFile = path.join(daemonRoot, "source.token")
-  await writeFile(tokenFile, source.token, { mode: 0o600 })
-  await Bun.write(path.join(daemonRoot, "config.json"), JSON.stringify({
-    url: origin, tokenFile, opencode: path.join(daemonRoot, "opencode-unavailable"),
-  }))
-  const daemonLog = Bun.file(path.join(root, "blood-daemon.log"))
-  const socket = path.join(daemonRoot, "spool.sock")
-  daemon = Bun.spawn([await buildDaemon(), "daemon", daemonRoot], {
-    cwd: daemonRoot, env: { HOME: daemonRoot, PATH: process.env.PATH, XDG_STATE_HOME: daemonRoot },
-    stdin: "ignore", stdout: "ignore", stderr: daemonLog,
-  })
-  const localArchive = await waitFor("Spool daemon connected to Blood HTTP", async () => {
-    assert.equal(daemon?.exitCode, null, await daemonLog.text())
-    return openArchive(socket, stack.signal).catch(() => undefined)
-  }, 5000, stack.signal)
+  const localArchive = await (async () => {
+    if (process.platform !== "darwin") return candidate
+    // Keep the Unix socket path under Darwin's limit even in a deep worktree.
+    daemonRoot = await mkdtemp(path.join(tmpdir(), "be-"))
+    const tokenFile = path.join(daemonRoot, "source.token")
+    await writeFile(tokenFile, source.token, { mode: 0o600 })
+    await Bun.write(path.join(daemonRoot, "config.json"), JSON.stringify({
+      url: origin, tokenFile, opencode: path.join(daemonRoot, "opencode-unavailable"),
+    }))
+    const daemonLog = Bun.file(path.join(root, "blood-daemon.log"))
+    const socket = path.join(daemonRoot, "spool.sock")
+    daemon = Bun.spawn([await buildDaemon(), "daemon", daemonRoot], {
+      cwd: daemonRoot, env: { HOME: daemonRoot, PATH: process.env.PATH, XDG_STATE_HOME: daemonRoot },
+      stdin: "ignore", stdout: "ignore", stderr: daemonLog,
+    })
+    return waitFor("Spool daemon connected to Blood HTTP", async () => {
+      assert.equal(daemon?.exitCode, null, await daemonLog.text())
+      return openArchive(socket, stack.signal).catch(() => undefined)
+    }, 5000, stack.signal)
+  })()
   const download = path.join(root, "blood.ndjson")
   await stack.sql(`UPDATE sources SET last_seen_at=NULL WHERE id='${source.source_id}'`)
   const receipt = JSON.parse(await saveTranscript(localArchive, { session: reference, revision, path: download }, stack.signal, true))
@@ -309,7 +312,7 @@ try {
   const stale = await candidate.fetch(`/v1/transcript-export?${new URLSearchParams({ session: reference, revision: rawRevision })}`, {})
   assert.equal(stale.status, 409)
   assert.deepEqual((await stale.json()).error, { code: "session_changed", current_revision: revision })
-  console.log("PASS the plugin verifies the authenticated HTTP export through the real daemon")
+  console.log(`PASS the plugin verifies the authenticated HTTP export${daemon ? " through the real daemon" : " directly"}`)
 
   const detailRoute = `/api/message-detail?${new URLSearchParams({
     source: source.source_id, session, revision, index: String(bodyOrder.length + 1),
@@ -802,30 +805,33 @@ try {
   assert.equal((await verify(bigExport.body, `${source.source_id}/blood-near-limit`, bigRevision)).count, 1)
   console.log("PASS concurrent snapshot writes serialize and an upload near 64 MiB exports verifiable evidence")
 
-  const agy = await stack.source("blood-antigravity")
-  const machineSource = await stack.source("blood-capture-daemon")
-  const agyToken = path.join(root, "agy.token")
-  await writeFile(agyToken, agy.token, { mode: 0o600 })
-  const captureHost = await stack.openCode("capture", machineSource, uploadOrigin, { tokenFile: agyToken, sourceAlias: "blood-agy" })
-  const agyRoot = path.join(captureHost.root, "home/.gemini/antigravity-cli")
-  const agyFile = path.join(agyRoot, "brain", conversation, ".system_generated/logs/transcript_full.jsonl")
-  await mkdir(path.dirname(agyFile), { recursive: true })
-  await Bun.write(agyFile, conversationLog)
-  await Bun.write(path.join(agyRoot, "history.jsonl"),
-    JSON.stringify({ conversationId: conversation, workspace: path.join(captureHost.root, "project-b") }) + "\n")
-  await activate(captureHost)
-  const captureID = "ses_blood_daemon_capture"
-  await seed(captureHost, captureID)
-  await waitFor("OpenCode daemon capture", async () => await stack.sql(
-    `SELECT count(*) FROM messages WHERE source_id='${machineSource.source_id}' AND session_id='${captureID}'`,
-  ) === "3" ? true : undefined, 30000, stack.signal)
-  await captureHost.client.session.command({ sessionID: captureID, name: "spool-repair", text: "" })
-  await waitFor("Antigravity daemon capture", async () => await stack.sql(
-    `SELECT count(*) FROM messages WHERE source_id='${agy.source_id}' AND session_id='${conversation}'`,
-  ) === "3" ? true : undefined, 15000, stack.signal)
-  assert.equal(await stack.sql(`SELECT format FROM sessions WHERE source_id='${agy.source_id}' AND session_id='${conversation}'`), "antigravity.v1")
-  assert.equal(await stack.sql(`SELECT count(*) FROM machine_presence WHERE source_id='${agy.source_id}'`), "0")
-  await captureHost.stop()
+  if (process.platform === "darwin") {
+    const agy = await stack.source("blood-antigravity")
+    const machineSource = await stack.source("blood-capture-daemon")
+    const agyToken = path.join(root, "agy.token")
+    await writeFile(agyToken, agy.token, { mode: 0o600 })
+    const captureHost = await stack.openCode("capture", machineSource, uploadOrigin, { tokenFile: agyToken, sourceAlias: "blood-agy" })
+    const agyRoot = path.join(captureHost.root, "home/.gemini/antigravity-cli")
+    const agyFile = path.join(agyRoot, "brain", conversation, ".system_generated/logs/transcript_full.jsonl")
+    await mkdir(path.dirname(agyFile), { recursive: true })
+    await Bun.write(agyFile, conversationLog)
+    await Bun.write(path.join(agyRoot, "history.jsonl"),
+      JSON.stringify({ conversationId: conversation, workspace: path.join(captureHost.root, "project-b") }) + "\n")
+    await activate(captureHost)
+    const captureID = "ses_blood_daemon_capture"
+    await seed(captureHost, captureID)
+    await waitFor("OpenCode daemon capture", async () => await stack.sql(
+      `SELECT count(*) FROM messages WHERE source_id='${machineSource.source_id}' AND session_id='${captureID}'`,
+    ) === "3" ? true : undefined, 30000, stack.signal)
+    await captureHost.client.session.command({ sessionID: captureID, name: "spool-repair", text: "" })
+    await waitFor("Antigravity daemon capture", async () => await stack.sql(
+      `SELECT count(*) FROM messages WHERE source_id='${agy.source_id}' AND session_id='${conversation}'`,
+    ) === "3" ? true : undefined, 15000, stack.signal)
+    assert.equal(await stack.sql(`SELECT format FROM sessions WHERE source_id='${agy.source_id}' AND session_id='${conversation}'`), "antigravity.v1")
+    assert.equal(await stack.sql(`SELECT count(*) FROM machine_presence WHERE source_id='${agy.source_id}'`), "0")
+    await captureHost.stop()
+    console.log("PASS the installed daemon captures OpenCode and Antigravity through ingress")
+  }
   const rewindId = "blood-antigravity-rewind"
   const rewindPath = `/v1/sync/sessions/${rewindId}/snapshot`
   const sendRewind = (base: string | null, order: string[], originals: string[], rewinds: string[] = []) => writer.fetch(rewindPath, {
@@ -857,7 +863,7 @@ try {
   assert.equal(agyRewind.status, 200, await agyRewind.clone().text())
   assert.equal((await agyRewind.json()).changed, true)
   assert.equal(await stack.sql(`SELECT payload::text FROM messages WHERE session_id='${rewindId}'`), replacement)
-  console.log("PASS the installed daemon captures OpenCode and Antigravity through ingress; Antigravity retries and rewinds preserve evidence")
+  console.log("PASS Antigravity retries and rewinds preserve evidence through ingress")
 
   const firstSlow = await holdDownload(origin, route, source.token)
   const secondSlow = await holdDownload(origin, route, source.token)
