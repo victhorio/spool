@@ -175,7 +175,7 @@ try {
     GRANT SELECT ON artifact_share_key, archive_revision_state TO export_reader;
     GRANT SELECT, INSERT, UPDATE, DELETE ON sessions, messages, timeline_entries, sources,
       artifacts, artifact_owner, artifact_reference_backfill, artifact_image_references, expired_artifacts,
-      machine_presence, deliveries, device_logins TO export_reader;`)
+       machine_presence, deliveries, device_logins, artifact_previews TO export_reader;`)
   assert.match(await stack.sql(`SELECT rolpassword FROM pg_authid WHERE rolname='export_reader'`), /^SCRAM-SHA-256\$/)
   const address = await stack.compose("port", "db", "5432")
   assert.match(address, /^127\.0\.0\.1:\d+$/)
@@ -265,6 +265,7 @@ try {
   const serverEnv = {
     ...pgEnv, ...access.env, PUBLIC_SHARE_ORIGIN: publicOrigin,
     PUBLIC_SHARE_READER_ORIGIN: readerUrl, SPOOL_COMPRESS_DETAILS: "1", ASSETS_DIR: assets, SPOOL_TIMELINE_WORKER: "",
+    ARTIFACT_PREVIEW_ORIGIN: "http://localhost:8099", ARTIFACT_READER_ORIGIN: readerUrl,
   }
   server = Bun.spawn(bloodCommand(["serve", "0"], serverEnv), {
     stdin: "ignore", stdout: "ignore", stderr: log,
@@ -483,6 +484,22 @@ try {
 <picture><source srcset="data:image/png;base64,YQ== 1x, ${privatePath}?size=2 2x"><img src="${privatePath}"></picture>
 <a href="${readerUrl}${privatePath}#image">Open image</a>`
   const documentId = await uploadArtifact("text/html", authored)
+  const grant = await fetch(`${origin}/api/artifacts/${documentId}/preview`, {
+    method: "POST", headers: readerHeaders, signal: stack.signal,
+  })
+  assert.equal(grant.status, 201, await grant.clone().text())
+  const preview = await grant.json()
+  const previewPath = new URL(preview.url).pathname
+  const previewHeaders = { host: "localhost:8099" }
+  const previewPage = await fetch(origin + previewPath, { headers: previewHeaders, signal: stack.signal })
+  assert.equal(previewPage.status, 200, await previewPage.clone().text())
+  assert.match(previewPage.headers.get("content-security-policy") ?? "", /frame-ancestors https:\/\/reader\.example\.invalid/)
+  const previewImage = previewPath.replace(/\/frame$/, `/image/${imageId}`)
+  assert.equal((await fetch(origin + previewImage, { headers: previewHeaders, signal: stack.signal })).status, 200)
+  await stack.sql(`UPDATE artifact_previews SET expires_at=now() WHERE artifact_id='${documentId}'`)
+  for (const path of [previewPath, previewImage]) {
+    assert.equal((await fetch(origin + path, { headers: previewHeaders, signal: stack.signal })).status, 404)
+  }
   async function readerCall(base: string, suffix: string, method = "GET", body?: object) {
     return fetch(base + suffix, { method, body: body && JSON.stringify(body), signal: stack.signal,
       headers: body ? { ...readerHeaders, "content-type": "application/json" } : readerHeaders })
@@ -595,15 +612,6 @@ try {
     assert.equal(response.status, 404, denied)
   }
   assert.equal((await fetch(origin + sharedPath, { signal: stack.signal })).status, 404)
-  const revoke = await fetch(origin + shareManagement, {
-    method: "DELETE", headers: { ...readerHeaders, "content-type": "application/json" },
-    body: JSON.stringify({ token: share.token }), signal: stack.signal,
-  })
-  assert.equal(revoke.status, 200, await revoke.clone().text())
-  assert.equal((await fetch(origin + sharedPath, { headers: publicHeaders, signal: stack.signal })).status, 404)
-  assert.equal((await fetch(origin + imagePath, { headers: publicHeaders, signal: stack.signal })).status, 404)
-  console.log("PASS the public hostname serves only shares and their scoped images, and revocation closes both")
-
   const ingressPort = freePort()
   const ingressConfig = path.join(root, "ingress.conf")
   const template = await Bun.file(path.resolve(import.meta.dir, "../server-blood/ingress.conf")).text()
@@ -623,6 +631,52 @@ try {
     const denied = await fetch(uploadOrigin + path, { method: "POST", headers: publicHeaders, signal: stack.signal })
     assert.equal(denied.status, 404, await denied.clone().text())
   }
+  const loadGrant = await readerCall(origin, `/api/artifacts/${documentId}/preview`, "POST")
+  assert.equal(loadGrant.status, 201, await loadGrant.clone().text())
+  const loadPreview = new URL((await loadGrant.json()).url).pathname
+  const shareLock = new SQL(`postgres://spool:local-spool-only@${address}/spool`)
+  const shareStatus = async (path: string) => {
+    const response = await fetch(uploadOrigin + path, { headers: publicHeaders, signal: AbortSignal.timeout(5000) })
+    await response.text()
+    return response.status
+  }
+  try {
+    const { pending, burst } = await shareLock.begin(async tx => {
+      await tx`LOCK TABLE artifact_share_key IN ACCESS EXCLUSIVE MODE`
+      const pending = [shareStatus(sharedPath), shareStatus(sharedPath)]
+      void Promise.allSettled(pending)
+      await waitFor("public request blocked on the share key", async () => {
+        return (await stack.sql(`SELECT count(*) FROM pg_stat_activity WHERE application_name='spool_blood_export'
+          AND wait_event_type='Lock' AND query LIKE '%FROM artifacts CROSS JOIN artifact_share_key%'`)) !== "0" || undefined
+      }, 3000, stack.signal)
+      const burst = Promise.all(Array.from({ length: 96 }, () => shareStatus("/a/not-a-token")))
+      void burst.catch(() => {})
+      const signal = AbortSignal.timeout(1500)
+      const responses = await Promise.all([
+        fetch(uploadOrigin + loadPreview, { headers: previewHeaders, signal }),
+        fetch(uploadOrigin + "/api/sessions", { headers: readerHeaders, signal }),
+        testArchive(uploadOrigin, source.token).fetch(`/v1/sync/sessions/${session}/manifest`, { signal }),
+      ])
+      assert.deepEqual(responses.map(response => response.status), [200, 200, 200])
+      await Promise.all(responses.map(response => response.text()))
+      return { pending, burst }
+    })
+    assert.deepEqual(await Promise.all(pending), [200, 200])
+    assert((await burst).includes(429), "ingress did not rate-limit the public burst")
+  } finally {
+    await shareLock.close()
+  }
+  console.log("PASS public requests are rate-limited and a blocked share leaves previews, reader downloads and manifests responsive")
+
+  const revoke = await fetch(origin + shareManagement, {
+    method: "DELETE", headers: { ...readerHeaders, "content-type": "application/json" },
+    body: JSON.stringify({ token: share.token }), signal: stack.signal,
+  })
+  assert.equal(revoke.status, 200, await revoke.clone().text())
+  assert.equal((await fetch(origin + sharedPath, { headers: publicHeaders, signal: stack.signal })).status, 404)
+  assert.equal((await fetch(origin + imagePath, { headers: publicHeaders, signal: stack.signal })).status, 404)
+  console.log("PASS the public hostname serves only shares and their scoped images, and revocation closes both")
+
   const capturePath = "/v1/sync/sessions/writer-fixture/snapshot"
   const invalidToken = await stack.source("revoked-upload-fixture")
   await stack.sql(`UPDATE sources SET revoked_at=now() WHERE id='${invalidToken.source_id}'`)

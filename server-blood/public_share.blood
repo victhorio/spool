@@ -9,7 +9,8 @@ priv struct ShareConfig {
     rewrite: std.sys.Command,
 }
 
-priv enum HostScope { Private, Share, Conflict }
+@derive(Eq)
+priv enum HostScope { Private, Preview, Share, Conflict }
 
 priv shareable service PublicShares {
     fn enabled() -> bool
@@ -18,22 +19,22 @@ priv shareable service PublicShares {
     fn manage(id: str, method: http.Method, token: Option<str>) -> str fails { ArchiveError, std.Malformed }
 }
 
-priv layer Shares(config: Option<ShareConfig>): PublicShares needs { Native, Database, std.sys.Process } {
+priv layer Shares(config: Option<ShareConfig>, preview_host: str): PublicShares needs { Native, Database, std.sys.Process } {
     fn enabled() -> bool { config.is_some() }
 
     fn scope(req: http.Request) -> HostScope {
-        let .Some(settings) = config else { return .Private }
+        let share = if config is .Some(settings) { settings.host.clone() } else { "" }
         let host = req.header("host") ?? ""
         let span = req.head.authority
         let has_authority = span.len != 0
         let authority = if has_authority {
             std.bytes.to_str(req.rx.view_range(span.off.to_u64(), span.off.to_u64() + span.len.to_u64())) ?? ""
         } else { "" }
-        let host_is_public = share_host(host) == settings.host
-        let target_is_public = has_authority && share_host(authority) == settings.host
-        if !host_is_public && !target_is_public { return .Private }
-        if has_authority && !host.is_empty() && host_is_public != target_is_public { return .Conflict }
-        .Share
+        let header_scope = artifact_host(host, share, preview_host)
+        if !has_authority { return header_scope }
+        let target_scope = artifact_host(authority, share, preview_host)
+        if !host.is_empty() && header_scope != target_scope { return .Conflict }
+        target_scope
     }
 
     fn read(req: http.Request, image: bool) -> (http.ResponseHead, DownloadBody)
@@ -73,6 +74,13 @@ priv layer Shares(config: Option<ShareConfig>): PublicShares needs { Native, Dat
         }
         "{\"share\":null}"
     }
+}
+
+priv fn artifact_host(name: str, share: str, preview: str) -> HostScope {
+    let host = share_host(name)
+    if !share.is_empty() && host == share { return .Share }
+    if !preview.is_empty() && host == preview { return .Preview }
+    .Private
 }
 
 @derive(std.Json)

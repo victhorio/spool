@@ -5,7 +5,9 @@ import { SAXParser } from "parse5-sax-parser"
 
 type Share = { origin: string; reader: string; token: string; secret: string; revision: string }
 type Retention = { operation: "references"; id: string; media: string }
-type Reference = { id: string; start: number; end: number; relative: boolean; anchor: boolean }
+type Preview = { operation: "preview"; reader: string; images: string; frame: boolean }
+type Reference = { id: string; start: number; end: number; relative: boolean; anchor: boolean; path: string }
+type Edit = { start: number; end: number; text: string }
 
 const artifact = /^art_[abcdefghijkmnpqrstuvwxyz23456789]{12}$/
 const space = /[\t\n\f\r ]/
@@ -39,7 +41,9 @@ function* sources(value: string, srcset: boolean) {
 function visitImageAttributes(html: string, visit: (value: string, raw: string, start: number, srcset: boolean, anchor: boolean) => void) {
   const parser = new SAXParser({ sourceCodeLocationInfo: true })
   let base = false
+  let doctypeEnd = 0
   let pictures = 0
+  parser.on("doctype", ({ sourceCodeLocation }) => { doctypeEnd = sourceCodeLocation?.endOffset ?? 0 })
   parser.on("endTag", ({ tagName }) => {
     if (tagName === "picture" && pictures > 0) pictures--
   })
@@ -69,50 +73,69 @@ function visitImageAttributes(html: string, visit: (value: string, raw: string, 
   })
   parser.resume()
   parser.end(html)
-  return base
+  return { base, doctypeEnd }
 }
 
-function rewrite(html: string, share: Share): string {
+function rewrite(html: string, reader: string, imageUrl: (id: string) => string, preview?: Preview): string {
   const references: Reference[] = []
-  const base = visitImageAttributes(html, (_value, raw, offset, srcset, anchor) => {
+  const readerLinks: Edit[] = []
+  const { base, doctypeEnd } = visitImageAttributes(html, (_value, raw, offset, srcset, anchor) => {
     for (const { start, url } of sources(raw, srcset)) {
       const path = url.split(/[?#]/, 1)[0]!
+      if (preview && anchor && /^\/(?:artifacts(?:\/|$)|sessions\/)/.test(path) && !path.endsWith("/content")) {
+        readerLinks.push({ start: offset + start, end: offset + start, text: reader })
+      }
       const separator = path.indexOf("/artifacts/")
       if (separator < 0 || !path.endsWith("/content")) continue
       const origin = path.slice(0, separator)
       const id = path.slice(separator + "/artifacts/".length, -"/content".length)
-      if (!artifact.test(id) || (origin && origin.toLowerCase() !== share.reader.toLowerCase())) continue
+      if (!artifact.test(id) || (origin && origin.toLowerCase() !== reader.toLowerCase())) continue
       const from = offset + start
-      references.push({ id, start: from, end: from + path.length, relative: !origin, anchor })
+      references.push({ id, start: from, end: from + path.length, relative: !origin, anchor, path })
     }
   })
   const urls = new Map<string, string>()
+  for (const { id, relative, anchor } of references) {
+    if (anchor || (base && relative) || urls.has(id)) continue
+    urls.set(id, imageUrl(id))
+  }
+  const edits = base ? [] : readerLinks
+  for (const reference of references) {
+    if (base && reference.relative) continue
+    const text = urls.get(reference.id) ?? (preview && reference.anchor && reference.relative ? reader + reference.path : undefined)
+    if (text) edits.push({ ...reference, text })
+  }
+  const frame = preview?.frame
+  if (!edits.length && !frame) return html
+  const ready = frame ? `<script>
+addEventListener("load", () => parent.postMessage(
+  {type:"spool-artifact-ready",path:location.pathname}, ${JSON.stringify(reader)}));
+</script>` : ""
+  const output: string[] = frame ? [html.slice(0, doctypeEnd), ready] : []
+  let offset = frame ? doctypeEnd : 0
+  let size = Buffer.byteLength(html) + ready.length
+  edits.sort((left, right) => left.start - right.start)
+  for (const edit of edits) {
+    if (edit.start < offset) continue
+    size += Buffer.byteLength(edit.text) - Buffer.byteLength(html.slice(edit.start, edit.end))
+    if (size > maxBytes) throw Error("Artifact exceeds the render limit")
+    output.push(html.slice(offset, edit.start), edit.text)
+    offset = edit.end
+  }
+  output.push(html.slice(offset))
+  return output.join("")
+}
+
+function rewriteShare(html: string, share: Share) {
   const key = Buffer.from(share.secret.replaceAll("-", ""), "hex")
   const message = Buffer.alloc(40)
   Buffer.from(share.token.replaceAll("-", ""), "hex").copy(message)
   message.writeBigInt64BE(BigInt(share.revision), 16)
-  for (const { id, relative, anchor } of references) {
-    if (anchor || (base && relative) || urls.has(id)) continue
+  return rewrite(html, share.reader, (id) => {
     message.write(id, 24, "ascii")
     const proof = createHmac("sha256", key).update(message).digest("base64url")
-    urls.set(id, `${share.origin}/a/${share.token}/image/${id}/${proof}`)
-  }
-  if (!urls.size) return html
-  const output: string[] = []
-  let offset = 0
-  let size = Buffer.byteLength(html)
-  references.sort((left, right) => left.start - right.start)
-  for (const reference of references) {
-    if (base && reference.relative) continue
-    const to = urls.get(reference.id)
-    if (!to) continue
-    size += to.length - (reference.end - reference.start)
-    if (size > maxBytes) return html
-    output.push(html.slice(offset, reference.start), to)
-    offset = reference.end
-  }
-  output.push(html.slice(offset))
-  return output.join("")
+    return `${share.origin}/a/${share.token}/image/${id}/${proof}`
+  })
 }
 
 function percentDecode(value: string) {
@@ -150,9 +173,11 @@ function imageReferences(document: string, media: string, text: string) {
 try {
   const input = await Bun.stdin.text()
   const separator = input.indexOf("\n")
-  const header = JSON.parse(input.slice(0, separator)) as Share | Retention
+  const header = JSON.parse(input.slice(0, separator)) as Share | Retention | Preview
   const text = input.slice(separator + 1)
-  const result = "operation" in header ? JSON.stringify(imageReferences(header.id, header.media, text)) : rewrite(text, header)
+  const result = !("operation" in header) ? rewriteShare(text, header)
+    : header.operation === "references" ? JSON.stringify(imageReferences(header.id, header.media, text))
+    : rewrite(text, header.reader, (id) => header.images + id, header)
   await Bun.write(Bun.stdout, result)
 } catch {
   // Input is private artifact content. Do not log parser errors.

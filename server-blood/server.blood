@@ -49,8 +49,12 @@ priv const DELIVERY_START: u32 = 46
 priv const DELIVERY_MESSAGE: u32 = 47
 priv const DELIVERY_STATUS: u32 = 48
 priv const OWNER_MESSAGE: u32 = 49
+priv const PREVIEW_LINK: u32 = 50
+priv const PREVIEW_RAW: u32 = 51
+priv const PREVIEW_FRAME: u32 = 52
+priv const PREVIEW_IMAGE: u32 = 53
 
-priv layer ArchiveExchange: http.Exchange needs { Downloads, ReaderAccess, PublicShares, ReaderAssets, DeliveryWaits } {
+priv layer ArchiveExchange: http.Exchange needs { Downloads, ReaderAccess, PublicShares, ArtifactPreviews, ReaderAssets, DeliveryWaits } {
     fn routes(mut routes: http.RouterBuilder) fails { http.RouteConflict } {
         routes.add_with_plan(.Get, "/healthz", HEALTH, http.BodyPlan.Worker { max_bytes: .Some(0) })?
         routes.add_with_plan(.Get, "/_spool/admit", UPLOAD_ADMISSION, http.BodyPlan.Worker { max_bytes: .Some(0) })?
@@ -92,11 +96,19 @@ priv layer ArchiveExchange: http.Exchange needs { Downloads, ReaderAccess, Publi
             routes.add_with_plan(.Get, "/a/{token}", SHARE_ARTIFACT, http.BodyPlan.Worker { max_bytes: .Some(0) })?
             routes.add_with_plan(.Get, "/a/{token}/image/{id}/{proof}", SHARE_IMAGE, http.BodyPlan.Worker { max_bytes: .Some(0) })?
         }
+        if ArtifactPreviews.origin().is_some() {
+            let no_body = http.BodyPlan.Worker { max_bytes: .Some(0) }
+            routes.add_with_plan(.Post, "/api/artifacts/{id}/preview", PREVIEW_LINK, no_body)?
+            routes.add_with_plan(.Get, "/p/{token}", PREVIEW_RAW, no_body)?
+            routes.add_with_plan(.Get, "/p/{token}/frame", PREVIEW_FRAME, no_body)?
+            routes.add_with_plan(.Get, "/p/{token}/image/{id}", PREVIEW_IMAGE, no_body)?
+        }
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         let host = PublicShares.scope(req)
-        if host is .Conflict || (host is .Share) != share_route(meta.route_id) {
+        if host is .Conflict || (host is .Share) != share_route(meta.route_id) ||
+            (host is .Preview) != preview_route(meta.route_id) {
             if meta.route_id == UPLOAD_ADMISSION { return .Reply(http.Response.status(403)) }
             return .Reply(api_error(404, "not_found"))
         }
@@ -123,7 +135,10 @@ priv layer ArchiveExchange: http.Exchange needs { Downloads, ReaderAccess, Publi
             return .Reply(api_error(400, "malformed_request"))
         }
         let reserve = export_route(meta.route_id)
-        if (reserve || buffered_download_route(meta.route_id)) && !Downloads.register(meta.request_id, reserve) {
+        let lane = if share_route(meta.route_id) { DownloadLane.Share }
+            else if preview_route(meta.route_id) { DownloadLane.Preview } else { DownloadLane.Private }
+        if (reserve || buffered_download_route(meta.route_id)) &&
+            !Downloads.register(meta.request_id, reserve, lane) {
             return .Reply(api_error(503, "export_busy"))
         }
         .ProceedNoContinue
@@ -157,15 +172,16 @@ priv layer ArchiveExchange: http.Exchange needs { Downloads, ReaderAccess, Publi
             head.headers.set("cache-control", "no-store") ?? ()
             return
         }
-        if share_route(meta.route_id) {
+        if artifact_host_route(meta.route_id) {
             head.headers.set("cache-control", "no-store") ?? ()
             head.headers.set("referrer-policy", "no-referrer") ?? ()
             head.headers.set("x-content-type-options", "nosniff") ?? ()
-            head.headers.set("x-frame-options", "DENY") ?? ()
             head.headers.set("x-robots-tag", "noindex, nofollow, noarchive") ?? ()
             head.headers.set("strict-transport-security", "max-age=31536000") ?? ()
+            let ancestors = if meta.route_id == PREVIEW_FRAME { ArtifactPreviews.reader() ?? "'none'" } else { "'none'" }
+            if ancestors == "'none'" { head.headers.set("x-frame-options", "DENY") ?? () }
             head.headers.set("content-security-policy",
-                "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-downloads; frame-ancestors 'none'") ?? ()
+                "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-downloads; frame-ancestors $ancestors") ?? ()
             return
         }
         if !reader_route(meta.route_id) { return }
@@ -181,8 +197,9 @@ priv layer ArchiveExchange: http.Exchange needs { Downloads, ReaderAccess, Publi
         if artifact {
             head.headers.set("content-security-policy", "frame-ancestors 'self'") ?? ()
         } else {
+            let frames = if ArtifactPreviews.origin() is .Some(origin) { "'self' $origin" } else { "'self'" }
             head.headers.set("content-security-policy",
-                "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src * data: blob:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; frame-src 'self'") ?? ()
+                "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src * data: blob:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; frame-src $frames") ?? ()
         }
     }
 }
@@ -239,22 +256,25 @@ priv fn request_body_limit(meta: http.RequestMeta) -> u64 {
 }
 
 priv fn share_route(route: u32) -> bool { route == SHARE_ARTIFACT || route == SHARE_IMAGE }
+priv fn preview_route(route: u32) -> bool { route >= PREVIEW_RAW && route <= PREVIEW_IMAGE }
+priv fn artifact_host_route(route: u32) -> bool { share_route(route) || preview_route(route) }
 
 priv fn buffered_download_route(route: u32) -> bool {
-    route == READER_ARTIFACT_CONTENT || share_route(route) || route == MESSAGE_DETAIL || route == READER_SESSION ||
+    route == READER_ARTIFACT_CONTENT || artifact_host_route(route) || route == MESSAGE_DETAIL || route == READER_SESSION ||
         route == READER_LISTING || route == SYNC_MANIFEST
 }
 
 priv fn reader_route(route: u32) -> bool {
     route == READER_EXPORT || route == MESSAGE_DETAIL || route == READER_SESSION || route == READER_LISTING ||
         route == READER_SEARCH || static_reader_route(route) || route == DEVICE_STATUS || route == DEVICE_APPROVE ||
-        route == DEVICE_DENY || route == OWNER_MESSAGE || (route >= READER_ARTIFACT_LIST && route <= ARTIFACT_SHARE_REVOKE)
+        route == DEVICE_DENY || route == OWNER_MESSAGE || route == PREVIEW_LINK ||
+        (route >= READER_ARTIFACT_LIST && route <= ARTIFACT_SHARE_REVOKE)
 }
 
 priv fn export_route(route: u32) -> bool { route == EXPORT || route == READER_EXPORT }
 
 priv layer ArchiveRequests(epoch: u32, compress: bool): http.WorkerHandler
-    needs { Native, Database, Downloads, ReaderAccess, PublicShares, ReaderAssets, std.sys.Random,
+    needs { Native, Database, Downloads, ReaderAccess, PublicShares, ArtifactPreviews, ReaderAssets, std.sys.Random,
         ArtifactReferences, DeliveryWaits, std.sys.Clock, std.sys.Stdio } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         if meta.route_id == HEALTH {
@@ -297,12 +317,17 @@ priv layer ArchiveRequests(epoch: u32, compress: bool): http.WorkerHandler
 }
 
 priv fn archive_request(req: http.Request, meta: http.RequestMeta, epoch: u32, compress: bool) -> http.Outcome
-    needs { Native, Database, Downloads, ReaderAccess, PublicShares, ReaderAssets, std.sys.Random,
+    needs { Native, Database, Downloads, ReaderAccess, PublicShares, ArtifactPreviews, ReaderAssets, std.sys.Random,
         ArtifactReferences, DeliveryWaits, std.sys.Clock }
     fails { ArchiveError, std.Malformed, std.Overflow, std.json.Bad, std.sys.IoError } {
     if share_route(meta.route_id) {
         if !(PublicShares.scope(req) is .Share) { fail ArchiveError.Missing }
         let (head, body) = PublicShares.read(req, meta.route_id == SHARE_IMAGE)?
+        return send_buffered(req, meta, move head, move body)?
+    }
+    if preview_route(meta.route_id) {
+        if !(PublicShares.scope(req) is .Preview) { fail ArchiveError.Missing }
+        let (head, body) = ArtifactPreviews.read(req, meta.route_id)?
         return send_buffered(req, meta, move head, move body)?
     }
     if meta.route_id == DEVICE_CODE {
@@ -321,6 +346,10 @@ priv fn archive_request(req: http.Request, meta: http.RequestMeta, epoch: u32, c
         return .Reply(json_response(200, device_status(route_param(req, 0)?, decision)?))
     }
     if meta.route_id == ASSIGN_ALIAS { return .Reply(json_response(200, assign_alias(source, json_body(req, DEVICE_BODY)?)?)) }
+    if meta.route_id == PREVIEW_LINK {
+        let url = ArtifactPreviews.issue(route_param(req, 0)?, true)?
+        return .Reply(json_response(201, std.json.encode(PreviewLink { url })))
+    }
     if meta.route_id == ARTIFACT_FAVORITE || meta.route_id == ARTIFACT_OPEN {
         let favorite: Option<bool> = .None
         if meta.route_id == ARTIFACT_FAVORITE {
@@ -395,8 +424,7 @@ priv fn archive_request(req: http.Request, meta: http.RequestMeta, epoch: u32, c
         return .Reply(json_response(200, search_messages(input, .Some(""), true)?))
     }
     if meta.route_id == READER_ARTIFACT_CONTENT {
-        let (head, body) = reader_artifact_content(route_param(req, 0)?)?
-        return send_buffered(req, meta, move head, move body)?
+        return reader_artifact_response(req, meta, route_param(req, 0)?)?
     }
     if export_route(meta.route_id) {
         let head = export_head() catch { _ => fail ArchiveError.Malformed }
@@ -548,7 +576,10 @@ priv fn serve(url: str, port: u16, migrate_at_start: bool) -> u8
     defer keys.release_mutex()
     let artifact_parser = artifact_worker()
     let shares = share_settings(artifact_parser)?
-    if shares.is_some() && access.is_none() { fail ArchiveError.Malformed }
+    let preview = preview_settings(artifact_parser)?
+    if (shares.is_some() || preview.is_some()) && access.is_none() { fail ArchiveError.Malformed }
+    let preview_host = if preview is .Some(settings) { settings.host.clone() } else { "" }
+    if shares is .Some(settings) && settings.host == preview_host { fail ArchiveError.Malformed }
     let assets: Option<std.path.OsPath> = if std.sys.Env.var("ASSETS_DIR") is .Some(directory) {
         if !std.sys.Fs.exists(std.path.join(directory, "index.html"))? { fail ArchiveError.Malformed }
         .Some(std.path.OsPath.from_str(directory))
@@ -573,14 +604,20 @@ priv fn serve(url: str, port: u16, migrate_at_start: bool) -> u8
     defer short.release()
     let expensive = http.WorkerPool.new(workers)?
     defer expensive.release()
+    let artifact_workers = http.WorkerConfig { workers: 1, offload: http.OffloadOptions { max_in_flight: 64 } }
+    let public_requests = http.WorkerPool.new(artifact_workers)?
+    defer public_requests.release()
+    let preview_requests = http.WorkerPool.new(artifact_workers)?
+    defer preview_requests.release()
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
     let projector = projector_command()
 
-    provide { ConnectedDatabase(url, idle, false), CloudflareAccess(access, keys), Shares(shares), StaticReader(assets), DownloadSlots(active, jobs),
+    provide { ConnectedDatabase(url, idle, false), CloudflareAccess(access, keys), Shares(shares, preview_host),
+        Previews(preview), StaticReader(assets), DownloadSlots(active, jobs),
         ArtifactWorker(artifact_parser), WaitForDeliveries(waits),
         ArchiveExchange, ArchiveRequests(epoch, compression == "1"), http.Ticker.None, http.SseHub.None, http.PipeLane.None,
-        ArchiveWorkerLanes(short, expensive) } {
+        ArchiveWorkerLanes(short, expensive, public_requests, preview_requests) } {
         let (server, wake) = http.BoundServer.bind(http.ServerConfig { port, config: http.Config { max_body: SNAPSHOT_LIMIT } })?
         defer wake.release()
         if migrate_at_start && !migrate_archive(url) {
@@ -591,6 +628,8 @@ priv fn serve(url: str, port: u16, migrate_at_start: bool) -> u8
         scope {
             let short_requests = fork { short.run() }
             let expensive_requests = fork { expensive.run() }
+            let shared_requests = fork { public_requests.run() }
+            let private_previews = fork { preview_requests.run() }
             let first = fork { export_worker(jobs, wake) }
             let second = fork { export_worker(jobs, wake) }
             let timeline = fork { maintain_timeline(projector) }
@@ -618,6 +657,8 @@ priv fn serve(url: str, port: u16, migrate_at_start: bool) -> u8
             }
             short.close()
             expensive.close()
+            public_requests.close()
+            preview_requests.close()
             Downloads.close_all()
             jobs.close()
             std.tasks.Task.cancel(move timeline)
@@ -627,6 +668,8 @@ priv fn serve(url: str, port: u16, migrate_at_start: bool) -> u8
             std.tasks.Task.cancel(move reads)
             let _ = std.tasks.Task.join_ok(move short_requests)
             let _ = std.tasks.Task.join_ok(move expensive_requests)
+            let _ = std.tasks.Task.join_ok(move shared_requests)
+            let _ = std.tasks.Task.join_ok(move private_previews)
             let _ = std.tasks.Task.join_ok(move first)
             let _ = std.tasks.Task.join_ok(move second)
             if stopped { 0 } else { 1 }

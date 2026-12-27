@@ -125,10 +125,24 @@ On the Railway service, `ACCESS_ISSUER` is `https://example.cloudflareaccess.com
 and `ACCESS_AUD` is the Spool application's AUD tag (Access → Applications →
 Spool → Overview), not the machine API application's.
 
+## Artifact hosts
+
+Set `ARTIFACT_PREVIEW_ORIGIN` to an HTTPS hostname on a different site from the
+reader. Set `ARTIFACT_READER_ORIGIN` to the reader's exact origin. Point the
+preview hostname at the archive service without an Access application or
+edge caching on that hostname. The signed-in reader issues short-lived grants
+for HTML and SVG; the preview host accepts only those grants. Without a
+preview origin, raw HTML and SVG are served as inert text on the reader.
+
+Use `PUBLIC_SHARE_ORIGIN` for a separate public hostname, preferably on the
+same site as the preview and a different site from the reader. Preview grants
+and public share URLs are independent. Verify that both hostnames reject
+reader and machine API paths.
+
 ## Public artifact links
 
 Sharing is off until `PUBLIC_SHARE_ORIGIN` is set. To enable it, add a separate
-Railway custom domain such as `share.spool.example.com` to the same service.
+Railway custom domain such as `share.example.net` to the same service.
 Add its proxied CNAME and Railway verification TXT record in Cloudflare, and
 leave that hostname outside the reader's Access application. Keep the reader
 hostname and its Access policies as before. Verify that Cloudflare presents a
@@ -136,7 +150,7 @@ valid certificate for the share hostname: Universal SSL ordinarily covers only
 first-level subdomains of the zone. A name such as `share-spool.example.com`
 works with that coverage.
 
-Set `PUBLIC_SHARE_ORIGIN=https://share.spool.example.com` on the Railway
+Set `PUBLIC_SHARE_ORIGIN=https://share.example.net` on the Railway
 service. Spool uses that origin to construct the copied URLs and serves only
 shares and their embedded images on its hostname. Set
 `PUBLIC_SHARE_READER_ORIGIN=https://spool.example.com` so absolute image URLs
@@ -144,6 +158,15 @@ from the private reader work in shared reports. Root-relative Spool image URLs
 work without this variable if the report doesn't set a base URL. Keep the
 original `Host` header intact through the proxies and bypass Cloudflare caching
 for the share hostname so revocation takes effect on the next request.
+
+When retiring a public hostname without redirects, rotate its share tokens
+to preserve shared status while invalidating the old URLs. Removing DNS alone
+does not invalidate the old tokens on the new hostname.
+
+The origin applies separate request budgets to public shares, preview reads,
+and device enrollment. Public shares, private previews, and reader downloads
+each have their own worker and large response capacity. Configure Cloudflare
+rate limits in addition to these origin limits.
 
 After enabling, create a link for a synthetic artifact. In a signed-out browser
 verify that the report and its embedded images load, `/api/sessions` and

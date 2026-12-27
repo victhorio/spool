@@ -25,6 +25,7 @@ priv fn maintain_artifact_batch() needs { Native, Database, ArtifactReferences }
         """, [])?
     defer Native.clear(gate)
     if required_text(gate, 0, 0)? != "true" { execute_on(connection, "ROLLBACK")?; return }
+    execute_on(connection, "DELETE FROM artifact_previews WHERE expires_at<=now()")?
     let candidates = query_on(connection, """
         SELECT a.id $RETENTION_RULE AND NOT EXISTS (SELECT 1 FROM artifact_reference_backfill)
         ORDER BY a.created_at,a.id LIMIT 100 FOR UPDATE OF a SKIP LOCKED

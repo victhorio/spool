@@ -62,12 +62,16 @@ pass after its last referring document expires.
 
 ## Trust
 
-Artifacts come from the owner's own agents, which already act with the owner's
-access, so the reader serves them as ordinary pages on its own origin, free to
-load remote resources. Their raw content at `/artifacts/{id}/content` only
-forbids framing by other sites. Creating an artifact from a `path` reads the
-file with the OpenCode process's own access, outside OpenCode's file
-permissions, and any source token can then read it.
+The reader serves active HTML and SVG on a separate preview site. Preview and
+**Open raw** URLs grant access to one artifact revision for 15 minutes. A
+report can still load public resources and display its embedded Spool images.
+Its scripts cannot act with the reader's sign-in. Scripts do see the report
+they run in, so use self-contained reports for sensitive content. Copy the
+stable reader link to reopen a private artifact later.
+
+Creating an artifact from a `path` reads the file with the OpenCode process's
+own access, outside OpenCode's file permissions, and any source token can then
+read it.
 
 `spool-server artifact purge <id>` permanently removes a live or expired
 artifact, including its identity and provenance. Purging a session also

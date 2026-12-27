@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react"
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react"
 import { ArchiveError, read, readText, request, sessionHref, type Artifact, type ExpiredArtifact } from "./api"
 import { ArtifactShare } from "./ArtifactShare"
 import { Markdown } from "./messages"
@@ -300,6 +300,9 @@ function ArtifactView({ id, visible, load, actions }: {
 }) {
   const [detail, setDetail] = useState<ArtifactDetail>()
   const [text, setText] = useState<string>()
+  const [preview, setPreview] = useState<string>()
+  const [previewError, setPreviewError] = useState(false)
+  const frame = useRef<HTMLIFrameElement>(null)
   const [mediaLoaded, setMediaLoaded] = useState(false)
   const [error, setError] = useState("")
   const [attempt, setAttempt] = useState(0)
@@ -309,6 +312,8 @@ function ArtifactView({ id, visible, load, actions }: {
     const controller = new AbortController()
     setDetail(undefined)
     setText(undefined)
+    setPreview(undefined)
+    setPreviewError(false)
     setMediaLoaded(false)
     setError("")
     void (async () => {
@@ -319,6 +324,15 @@ function ArtifactView({ id, visible, load, actions }: {
         if (!controller.signal.aborted) setText(body)
       }
       if (!controller.signal.aborted) setDetail(detail)
+      if (!artifact.expired_at && artifact.type === "text/html") {
+        try {
+          const response = await request(`/api/artifacts/${id}/preview`, { method: "POST", signal: controller.signal })
+          const { url } = await response.json() as { url: string }
+          if (!controller.signal.aborted) setPreview(url)
+        } catch {
+          if (!controller.signal.aborted) setPreviewError(true)
+        }
+      }
     })().catch((error: unknown) => {
       if (!controller.signal.aborted)
         setError(
@@ -329,6 +343,17 @@ function ArtifactView({ id, visible, load, actions }: {
     })
     return () => controller.abort()
   }, [id, content, attempt, load])
+
+  useLayoutEffect(() => {
+    if (!preview) return
+    const path = new URL(preview).pathname
+    const loaded = (event: MessageEvent) => {
+      if (event.source === frame.current?.contentWindow && event.origin === "null" &&
+          event.data?.type === "spool-artifact-ready" && event.data?.path === path) setMediaLoaded(true)
+    }
+    window.addEventListener("message", loaded)
+    return () => window.removeEventListener("message", loaded)
+  }, [preview])
 
   const type = detail?.artifact.type
   const ready = !!detail && detail.artifact.expired_at === undefined &&
@@ -401,17 +426,20 @@ function ArtifactView({ id, visible, load, actions }: {
           <p className="loading-note">
             This artifact is too large to show here. <a href={content} target="_blank" rel="noreferrer">Open it raw</a>.
           </p>
-        ) : html ? (
+        ) : html && previewError ? (
+          <div className="error-state" role="alert">
+            <p>Couldn’t load the preview.</p>
+            <button type="button" onClick={() => setAttempt(attempt + 1)}>Retry</button>
+          </div>
+        ) : html && preview ? (
           <iframe
+            ref={frame}
             className="artifact-frame"
             title={artifact.title}
-            src={content}
-            onLoad={(event) => {
-              const loaded = event.currentTarget.contentDocument
-              if (loaded?.URL === new URL(content, window.location.origin).href && loaded.contentType === "text/html")
-                setMediaLoaded(true)
-            }}
+            src={preview}
           />
+        ) : html ? (
+          <p className="loading-note" role="status">Opening preview…</p>
         ) : artifact.type === "text/markdown" ? (
           <Markdown text={text ?? ""} artifact />
         ) : artifact.type === "text/plain" ? (

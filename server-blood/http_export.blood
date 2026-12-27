@@ -6,8 +6,12 @@ priv enum ExportFrame {
     Interrupted,
 }
 
+@derive(Copy, Eq)
+priv enum DownloadLane { Private, Preview, Share }
+
 priv linear struct Download {
     request: u64,
+    lane: DownloadLane,
     frames: Option<std.sync.Channel<ExportFrame>>,
     buffered: Option<DownloadBody> = .None,
     fragment: u64 = 0,
@@ -25,7 +29,7 @@ priv linear struct ExportJob {
 }
 
 priv shareable service Downloads {
-    fn register(request: u64, reserve: bool) -> bool
+    fn register(request: u64, reserve: bool, lane: DownloadLane) -> bool
     fn start_export(request: u64, move session: Session) -> bool
     fn start_buffered(request: u64, move body: DownloadBody) -> bool
     fn pull(request: u64, mut out: std.bytes.Bytes) -> http.PullStep
@@ -34,7 +38,7 @@ priv shareable service Downloads {
 }
 
 priv layer DownloadSlots(active: std.sync.Shared<std.sync.Mutex<Vec<Download>>>, jobs: std.sync.Channel<ExportJob>): Downloads {
-    fn register(request: u64, reserve: bool) -> bool {
+    fn register(request: u64, reserve: bool, lane: DownloadLane) -> bool {
         active.with_mutex { mut downloads =>
             if reserve {
                 let occupied = 0u64
@@ -43,7 +47,7 @@ priv layer DownloadSlots(active: std.sync.Shared<std.sync.Mutex<Vec<Download>>>,
             }
             let frames: Option<std.sync.Channel<ExportFrame>> =
                 if reserve { .Some(std.sync.Channel.new<ExportFrame>(2)) } else { .None }
-            downloads.push_linear(Download { request, frames: move frames })
+            downloads.push_linear(Download { request, lane, frames: move frames })
             true
         }
     }
@@ -68,11 +72,14 @@ priv layer DownloadSlots(active: std.sync.Shared<std.sync.Mutex<Vec<Download>>>,
 
     fn start_buffered(request: u64, move body: DownloadBody) -> bool {
         active.with_mutex { mut downloads =>
-            let occupied = 0u64
-            for download in downloads { if download.buffered.is_some() { occupied += 1 } }
-            if occupied >= 2 { return false }
             for i in 0..downloads.len() {
                 if downloads[i].request == request {
+                    let lane = downloads[i].lane
+                    let occupied = 0u64
+                    for download in downloads {
+                        if download.lane == lane && download.buffered.is_some() { occupied += 1 }
+                    }
+                    if occupied >= 2 { return false }
                     downloads[i].buffered = .Some(move body)
                     return true
                 }

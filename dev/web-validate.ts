@@ -4,7 +4,7 @@ import path from "node:path"
 import { startAccess } from "./access"
 import { buildArchiveServer } from "./archive-server"
 import { command, waitFor } from "./command"
-import { startShareRelay } from "./share-relay"
+import { startOriginRelay } from "./origin-relay"
 import { LocalStack, type Source } from "./stack"
 import { envelope, fixtures } from "../web/tests/fixtures"
 
@@ -14,7 +14,9 @@ await mkdir(local, { recursive: true })
 const root = await mkdtemp(path.join(local, "web-validate-"))
 const stack = new LocalStack(root)
 const releaseSignals = stack.handleSignals()
-const shareRelay = startShareRelay()
+const shareRelay = startOriginRelay("[::1]")
+const previewRelay = startOriginRelay("localhost")
+const readerRelay = startOriginRelay("127.0.0.1")
 let browser: Bun.Subprocess | undefined
 let access: Awaited<ReturnType<typeof startAccess>> | undefined
 let tests: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined
@@ -86,6 +88,8 @@ try {
       ASSETS_DIR: path.join(repository, "web/dist"),
       PUBLIC_SHARE_ORIGIN: shareRelay.origin,
       PUBLIC_SHARE_READER_ORIGIN: readerOrigin,
+      ARTIFACT_PREVIEW_ORIGIN: previewRelay.origin,
+      ARTIFACT_READER_ORIGIN: readerRelay.origin,
     },
     stdout: "ignore",
     stderr: Bun.file(log),
@@ -103,15 +107,19 @@ try {
     stack.signal,
   )
   shareRelay.forwardTo(url)
+  previewRelay.forwardTo(url)
+  readerRelay.forwardTo(url)
   const unauthenticated = await fetch(`${url}/api/sessions`, { signal: stack.signal })
   assert.equal(unauthenticated.status, 403, "the reader must require an Access assertion")
-  console.log(`Testing the built frontend against Blood HTTP, synthetic Access and isolated PostgreSQL: ${url}`)
+  console.log(`Testing the built frontend against Blood HTTP, synthetic Access and isolated PostgreSQL: ${readerRelay.origin}`)
   stack.signal.throwIfAborted()
   tests = Bun.spawn([path.join(repository, "web/node_modules/.bin/playwright"), "test"], {
     cwd: path.join(repository, "web"),
     env: {
       ...process.env,
-      SPOOL_WEB_URL: url,
+      SPOOL_WEB_URL: readerRelay.origin,
+      SPOOL_WEB_PREVIEW_ORIGIN: previewRelay.origin,
+      SPOOL_WEB_SHARE_ORIGIN: shareRelay.origin,
       SPOOL_WEB_FIXTURES: JSON.stringify(sources),
       SPOOL_WEB_ACCESS: access.assertion,
       SPOOL_WEB_READER_ORIGIN: readerOrigin,
@@ -144,6 +152,8 @@ try {
   }
   await access?.stop()
   await shareRelay.stop()
+  await previewRelay.stop()
+  await readerRelay.stop()
   try {
     await stack.down(true)
   } finally {

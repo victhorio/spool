@@ -4,6 +4,7 @@ import path from "node:path"
 const sources: Record<string, { source_id: string; token: string }> = JSON.parse(process.env.SPOOL_WEB_FIXTURES!)
 const screenshots = path.resolve(import.meta.dirname, "../../.local/web-artifacts")
 const origin = new URL(process.env.SPOOL_WEB_URL!).origin
+const previewOrigin = process.env.SPOOL_WEB_PREVIEW_ORIGIN!
 // 1×1 transparent PNG.
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64")
 
@@ -77,6 +78,7 @@ test("HTML artifacts can load image artifacts and remote resources", async ({ pa
     ? route.fulfill({ contentType: "text/javascript", body: "window.cdnLoaded = true" })
     : route.fulfill({ contentType: "image/png", body: png }))
   const html = `<!doctype html><title>Probe</title><h1>Probe</h1><p id="result">waiting</p>
+<a href="/sessions/ses_paged" target="_blank">Related session</a>
 <img id="artifact" src="${origin}/artifacts/${image}/content" alt="">
 <img id="remote" src="https://cdn.example.com/chart.png" alt="">
 <script src="https://cdn.example.com/lib.js"></script>
@@ -87,12 +89,38 @@ test("HTML artifacts can load image artifacts and remote resources", async ({ pa
   })
 </script>`
   const probe = await publish(request, "Probe", "text/html", html)
+  const visit = page.waitForResponse(response => response.url().endsWith(`/api/artifacts/${probe}/open`) && response.status() === 204)
   await page.goto(`/artifacts/${probe}`)
-  await expect(page.frameLocator("iframe.artifact-frame").locator("#result")).toHaveText("true true true")
+  const frame = page.locator("iframe.artifact-frame")
+  await expect(frame.contentFrame().locator("#result")).toHaveText("true true true")
+  await expect(frame.contentFrame().getByRole("link", { name: "Related session" })).toHaveAttribute("href", `${origin}/sessions/ses_paged`)
+  await visit
+  const preview = new URL((await frame.getAttribute("src"))!)
+  expect(preview.origin).toBe(previewOrigin)
+  expect(preview.hostname).not.toBe(new URL(origin).hostname)
   await page.screenshot({ path: path.join(screenshots, "spool-artifact-html.png") })
 
   await page.goto(`/artifacts/${probe}/content`)
+  expect(new URL(page.url()).origin).toBe(previewOrigin)
   await expect(page.locator("#result")).toHaveText("true true true")
+  expect((await request.get(`${previewOrigin}/api/sessions`)).status()).toBe(404)
+  expect((await request.put(`/v1/artifacts/${probe}?revision=1`, {
+    headers: { authorization: `Bearer ${sources.laptop!.token}`, "content-type": "text/html" },
+    data: "<h1>Updated</h1>",
+  })).status()).toBe(200)
+  expect((await request.get(preview.href)).status()).toBe(404)
+})
+
+test("raw SVG opens on the preview site", async ({ page, request }) => {
+  const svg = await publish(request, "Diagram", "image/svg+xml",
+    '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><title>Diagram</title></svg>')
+  await page.goto(`/artifacts/${svg}`)
+  const image = page.getByRole("img", { name: "Diagram" })
+  await expect.poll(() => image.evaluate((element: HTMLImageElement) => element.naturalWidth)).toBe(20)
+  const raw = await page.goto(`/artifacts/${svg}/content`)
+  expect(new URL(page.url()).origin).toBe(previewOrigin)
+  expect(raw?.headers()["content-type"]).toContain("image/svg+xml")
+  expect(raw?.headers()["content-security-policy"]).toContain("sandbox")
 })
 
 test("favorites work from the keyboard and remain independent of sharing on desktop and mobile", async ({ page, request }) => {
@@ -307,7 +335,8 @@ test("share a report with its images and revoke all access through the link", as
   await copy.locator(".share-url").click()
   await expect(copy.getByText("Copied", { exact: true })).toBeVisible()
   const url = await page.evaluate(() => navigator.clipboard.readText())
-  expect(url).toMatch(/^http:\/\/localhost:\d+\/a\/[a-f0-9-]{36}$/)
+  expect(new URL(url).origin).toBe(process.env.SPOOL_WEB_SHARE_ORIGIN)
+  expect(new URL(url).pathname).toMatch(/^\/a\/[a-f0-9-]{36}$/)
   await expect(dialog.getByRole("link", { name: "Open link" })).toHaveAttribute("href", url)
   await dialog.screenshot({ path: path.join(screenshots, "spool-artifact-share.png") })
 
@@ -323,7 +352,9 @@ test("share a report with its images and revoke all access through the link", as
       elements.filter((image) => image.naturalWidth === 1).length,
     )).toBe(9)
     const imageURL = await raw.getByRole("img", { name: "Screenshot 0", exact: true }).getAttribute("src")
-    expect(imageURL).toMatch(new RegExp(`^${url}/image/${images[0]}/[A-Za-z0-9_-]{43}$`))
+    const imageLink = new URL(imageURL!)
+    expect(imageLink.origin).toBe(new URL(url).origin)
+    expect(imageLink.pathname).toMatch(new RegExp(`^${new URL(url).pathname}/image/${images[0]}/[A-Za-z0-9_-]{43}$`))
     await expect(raw.getByRole("link", { name: "Screenshot 0", exact: true })).toHaveAttribute("href", imageURL!)
     const opened = await guest.request.get(imageURL!)
     expect(opened.status()).toBe(200)
