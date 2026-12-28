@@ -67,19 +67,21 @@ priv fn migrate(url: str, directory: str, epoch: u32)
         }
     }
     if missing != versions.len() { fail ArchiveError.MigrationHistory }
+    // A migration can publish identities in the deployment's epoch. Commit
+    // its backfill, the history and the epoch together, or none of them.
+    execute_on(connection, "BEGIN ISOLATION LEVEL READ COMMITTED")?
+    Native.clear(query_on(connection, "SELECT set_config('spool.revision_epoch',$1,true)", ["$epoch"])?)
     for migration in migrations {
         if !versions.contains(migration.version) { apply_migration(connection, migration)? }
     }
-    let supported = query_on(connection, "SELECT epoch FROM archive_revision_state WHERE epoch<=$1::bigint", ["$epoch"])?
-    defer Native.clear(supported)
-    if Native.rows(supported) != 1 { fail ArchiveError.StaleEpoch }
-    // Repair historical parent links before readiness, even with message projection disabled.
-    while prepare_session_metadata(connection, true)? {}
     let active = query_on(connection, """
         UPDATE archive_revision_state SET epoch=$1::bigint WHERE epoch<=$1::bigint RETURNING epoch
         """, ["$epoch"])?
     defer Native.clear(active)
     if Native.rows(active) != 1 { fail ArchiveError.StaleEpoch }
+    execute_on(connection, "COMMIT")?
+    // Repair historical lineage under the active epoch, even with message projection disabled.
+    while prepare_session_metadata(connection, true)? {}
     if epoch > 0 { std.sys.Stdio.eprintln("Spool archive revision epoch: $epoch") }
 }
 
@@ -109,7 +111,6 @@ priv fn load_migrations(directory: str) -> Vec<Migration> needs { Native, std.sy
 priv fn apply_migration(connection: u64, migration: Migration)
     needs { Native, std.sys.Clock, std.sys.Stdio } fails { ArchiveError, std.Malformed } {
     let start = std.sys.Clock.now()
-    execute_on(connection, "BEGIN")?
     let accepted = provide { std.mem.Arena } {
         Native.script(connection, std.ffi.CStr.from_str(migration.sql)?)
     }
@@ -122,5 +123,4 @@ priv fn apply_migration(connection: u64, migration: Migration)
         INSERT INTO _sqlx_migrations (version,description,success,checksum,execution_time)
         VALUES ($1::bigint,$2,true,decode($3,'hex'),$4::bigint)
         """, ["${migration.version}", migration.description.clone(), migration.digest.clone(), "$elapsed"])?)
-    execute_on(connection, "COMMIT")?
 }

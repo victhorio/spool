@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { chmod, copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises"
 import { connect, type Socket } from "node:net"
 import { tmpdir } from "node:os"
 import path from "node:path"
@@ -13,6 +13,7 @@ import { activate, seed } from "./fixtures"
 import { conversation, conversationLog } from "./antigravity"
 import { testArchive } from "./archive"
 import { command, waitFor } from "./command"
+import { validateSessionRefs } from "./session-refs"
 import { LocalStack } from "./stack"
 import { buildDaemon } from "./spool-client"
 import { decodeExport, largeTranscript } from "./transcript-fixture"
@@ -173,6 +174,9 @@ try {
   await stack.sql(`CREATE ROLE export_reader LOGIN PASSWORD 'local-export-only';
     GRANT SELECT ON sessions, messages TO export_reader;
     GRANT SELECT ON artifact_share_key, archive_revision_state TO export_reader;
+    GRANT SELECT, INSERT ON session_refs TO export_reader;
+    GRANT USAGE ON SEQUENCE session_ref_number TO export_reader;
+    GRANT UPDATE (epoch) ON archive_revision_state TO export_reader;
     GRANT SELECT, INSERT, UPDATE, DELETE ON sessions, messages, timeline_entries, sources,
       artifacts, artifact_owner, artifact_reference_backfill, artifact_image_references, expired_artifacts,
        machine_presence, deliveries, device_logins, artifact_previews TO export_reader;`)
@@ -191,17 +195,58 @@ try {
   migrationDb.username = "spool"
   migrationDb.password = "local-spool-only"
   migrationDb.pathname = "/blood_migration"
-  function applyMigrations(epoch: string) {
-    return output(runBlood(["migrate"], { DATABASE_URL: migrationDb.href, SPOOL_REVISION_EPOCH: epoch }))
+  function applyMigrations(epoch: string, extra: Record<string, string> = {}) {
+    return output(runBlood(["migrate"], { DATABASE_URL: migrationDb.href, SPOOL_REVISION_EPOCH: epoch, ...extra }))
   }
+  // A restored archive can predate the registry. Neither the initial backfill
+  // nor the repair of a historical parent may allocate from the backup's epoch.
+  const migrations = path.resolve(import.meta.dir, "../server-blood/migrations")
+  const legacy = path.join(root, "pre-refs")
+  await mkdir(legacy)
+  for (const file of await readdir(migrations)) {
+    if (file.endsWith(".sql") && file < "0018") await copyFile(path.join(migrations, file), path.join(legacy, file))
+  }
+  const baseline = await applyMigrations("1", { SPOOL_MIGRATIONS_DIR: legacy })
+  assert.equal(baseline.code, 0, baseline.stderr)
+  const migrationSql = (sql: string) => stack.compose("exec", "--no-TTY", "db", "psql", "-U", "spool",
+    "-d", "blood_migration", "-XAtq", "-v", "ON_ERROR_STOP=1", "-c", sql)
+  await migrationSql(`
+    INSERT INTO sources (id,label,token_hash) VALUES (gen_random_uuid(),'legacy',sha256('fixture'));
+    SET spool.archive_writer='1';
+    SET spool.revision_epoch='1';
+    INSERT INTO sessions (source_id,session_id,revision,format,info,info_sha256,upstream_version,collector_version,captured_at,parent_id)
+      SELECT id,'child',next_archive_revision(0),'opencode.v2','{"parentID":"parent"}',
+        sha256('{"parentID":"parent"}'),'fixture','fixture',now(),'' FROM sources;
+    INSERT INTO expired_artifacts
+      SELECT 'art_123456789012','Expired','text/plain',1,0,id,'origin',now(),now(),now() FROM sources;
+    INSERT INTO deliveries (id,source_id,session_id,sender_source_id,sender_session_id,kind,outcome)
+      SELECT gen_random_uuid(),id,'start',id,'sender','start','accepted' FROM sources;`)
+  assert.equal((await applyMigrations("0")).code, 1)
+  assert.equal(await migrationSql("SELECT to_regclass('session_refs') IS NULL, max(version) FROM _sqlx_migrations"), "t|17")
   const migrated = await applyMigrations("3")
   assert.equal(migrated.code, 0, migrated.stderr)
+  const registry = "SELECT session_id,ref FROM session_refs ORDER BY session_id"
+  const assigned = await migrationSql(registry)
+  assert.deepEqual(assigned.split("\n").map(row => row.split("|")[0]), ["child", "origin", "parent", "sender", "start"])
+  for (const row of assigned.split("\n")) {
+    assert.match(row, /\|3\/[1-9]\d*$/)
+    assert.equal(Number(row.split("/")[1]) % 11, 0)
+  }
   const repeated = await applyMigrations("3")
   assert.equal(repeated.code, 0, repeated.stderr)
+  assert.equal(await migrationSql(registry), assigned)
   const staleEpoch = await applyMigrations("2")
   assert.equal(staleEpoch.code, 1)
   assert.match(staleEpoch.stderr, /older than this archive/)
-  console.log("PASS packaged migrations can be reapplied and reject a stale writer epoch")
+  for (const epoch of ["2", "4"]) {
+    const direct = Bun.spawn(bloodCommand(["serve", "0"], { DATABASE_URL: migrationDb.href, SPOOL_REVISION_EPOCH: epoch }), {
+      stdout: "pipe", stderr: "pipe", signal: AbortSignal.timeout(10_000),
+    })
+    await expectRejected(direct, /run migrate with the deployment's SPOOL_REVISION_EPOCH/)
+  }
+  console.log("PASS packaged migrations can be reapplied; direct serve requires the active epoch")
+  await validateSessionRefs(address)
+  console.log("PASS concurrent first claims, long captures and uploads, and rollback across an epoch change")
 
   const source = await stack.source("export-fixture")
   const archive = testArchive(stack.url, source.token)

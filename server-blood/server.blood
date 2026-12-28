@@ -618,6 +618,19 @@ priv fn serve(url: str, port: u16, migrate_at_start: bool) -> u8
         ArtifactWorker(artifact_parser), WaitForDeliveries(waits),
         ArchiveExchange, ArchiveRequests(epoch, compression == "1"), http.Ticker.None, http.SseHub.None, http.PipeLane.None,
         ArchiveWorkerLanes(short, expensive, public_requests, preview_requests) } {
+        if !migrate_at_start {
+            // Delivery and artifact writes can reserve references before the
+            // first snapshot. Never serve a restore under its previous epoch.
+            let ready = query("""
+                SELECT 1 FROM archive_revision_state
+                WHERE epoch=$1::bigint AND to_regclass('session_refs') IS NOT NULL
+                """, ["$epoch"])?
+            defer Native.clear(ready)
+            if Native.rows(ready) != 1 {
+                std.sys.Stdio.eprintln("spool-archive: run migrate with the deployment's SPOOL_REVISION_EPOCH before serving")
+                return 1
+            }
+        }
         let (server, wake) = http.BoundServer.bind(http.ServerConfig { port, config: http.Config { max_body: SNAPSHOT_LIMIT } })?
         defer wake.release()
         if migrate_at_start && !migrate_archive(url) {

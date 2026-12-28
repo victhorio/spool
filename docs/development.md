@@ -103,8 +103,10 @@ bun dev/blood-export-validate.ts spool-blood:local
 ```
 
 The image checks use disposable PostgreSQL, synthetic Access credentials, and
-the installed daemon. They verify exact exports, ingress admission, share
-revocation, and restart after draining an active upload. The restore test
+the installed daemon. They upgrade an archive from before session references
+and race first captures against lineage updates, uploads, and epoch changes.
+They also verify exact exports, ingress admission, share revocation, and
+restart after draining an active upload. The restore test
 checks that pinned exports survive a new writer epoch, stale writers cannot
 accept snapshots, and invalid origin configuration leaves the epoch unchanged.
 

@@ -28,6 +28,22 @@ editing existing files: the service verifies applied checksums in
 database. Use the packaged image on the deployment architecture to verify
 capture, delivery, and a pinned export.
 
+### Roll out compact session references
+
+Deploy the server first. It activates the configured epoch and assigns
+references to existing sessions before serving traffic. Check an old link,
+then open the same session through its new link. Pause cross-machine messages
+while updating the daemon and plugin together on each machine. Reload active
+OpenCode sessions before resuming delivery. An older plugin can still retrieve
+native references, but cannot reply to a compact address from a new daemon.
+
+Keep migration 18 and the registry when rolling back code. An older image
+missing that migration will refuse to start. Use an older binary only at the
+already active epoch. It cannot resolve compact links and may repair lineage
+before activating a new epoch. Use the new migrator for recovery.
+
+### Switch database writers
+
 Before stopping the sole writer for a database handoff, give in-flight
 deliveries time to receive an OpenCode acknowledgement. Leave the daemons
 running so they retry capture. Verify the final backup and keep a copy on
@@ -35,16 +51,22 @@ separate storage: a dump on the database volume shares its failure risk.
 
 ### Restore a database backup
 
-Before accepting writes to a restored database, reserve a new
-`SPOOL_REVISION_EPOCH` in the deployment's recovery record, outside PostgreSQL.
-Use a number higher than every epoch previously used by that archive.
-Set it for `serve`, `migrate`, and operator
-commands that write to the restored archive, and keep it set in subsequent
-deployments. Stop the superseded writer before bringing the restored service
-online. Existing revisions keep their numbers. New allocations use the new
-range, so a link issued after the backup cannot point to a different capture
-after recovery. Once activated, the database rejects snapshot writes at an
-older epoch. The fence does not cover all database writes or delivery activity.
+1. Stop the old writer and confirm it has stopped before starting the restore.
+   Epoch checks cannot stop writes to a different database or drain in-flight
+   writes and deliveries.
+2. Reserve a new `SPOOL_REVISION_EPOCH` in the deployment's recovery record,
+   outside PostgreSQL. Use a number higher than every epoch previously used
+   by that archive.
+3. Restore the database, including `session_refs` and `session_ref_number`.
+   Set the new epoch for `serve`, `migrate`, and operator commands that write
+   to the archive. Keep it set in subsequent deployments.
+4. Run `migrate` before using `serve` directly. The packaged service migrates
+   at startup. The database rejects new snapshot writes at an older epoch.
+
+Existing revisions and references keep their numbers. New revisions use a
+new range, and new references start with the new epoch. A reference lost
+with writes after the backup stops resolving, even if the session is captured
+again. Never reset the sequence or delete registry rows.
 
 Verify an export and follow a pinned link from the backup before resuming
 capture. Check that a citation issued after the backup fails rather than
