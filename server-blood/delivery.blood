@@ -178,7 +178,9 @@ priv fn find_receipt(source: str, id: str) -> Option<DeliveryReceipt>
         )
         SELECT jsonb_strip_nulls(jsonb_build_object('request',id,'state',state,'code',failure,
           'session',CASE WHEN kind='start' AND state='accepted' THEN session END,
-          'possible_session',CASE WHEN kind='start' AND state='uncertain' THEN session END))::text,
+          'session_ref',CASE WHEN kind='start' AND state='accepted' THEN session_ref(source_id,session_id) END,
+          'possible_session',CASE WHEN kind='start' AND state='uncertain' THEN session END,
+          'possible_session_ref',CASE WHEN kind='start' AND state='uncertain' THEN session_ref(source_id,session_id) END))::text,
           state,encode(fingerprint,'hex') FROM found
         """, [id.clone(), source.clone()])?
     defer Native.clear(row)

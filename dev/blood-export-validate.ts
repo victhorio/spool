@@ -547,6 +547,16 @@ try {
     return (await response.json()).artifact.id as string
   }
   const png = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 1, 2])
+  // The uploader supplies its native ID here, even if that ID looks like
+  // another session's compact reference. Keep the two identities separate.
+  const collision = await candidate.fetch(`/v1/artifacts?title=Native&session=${encodeURIComponent(compact)}`, {
+    method: "POST", headers: { "content-type": "text/plain" }, body: "Native ID with a slash",
+  })
+  assert.equal(collision.status, 201)
+  const { artifact: originArtifact } = await collision.json()
+  assert.equal(originArtifact.session, `${source.source_id}/${compact}`)
+  assert.match(originArtifact.session_ref, /^0\/[1-9]\d*$/)
+  assert.notEqual(originArtifact.session_ref, compact)
   const imageId = await uploadArtifact("image/png", png)
   const privatePath = `/artifacts/${imageId}/content`
   const authored = `<!doctype html><p>雪</p><!-- <img src="${privatePath}"> -->
@@ -638,20 +648,32 @@ try {
   const message = { id: Bun.randomUUIDv7(), from: "local-fixture", session: `${senderAlias}/${session}`, text: "Delivery 雪" }
   const queued = await jsonCall(receiving, "/v1/delivery/message", message)
   assert.deepEqual(queued, { request: message.id, state: "queued" })
-  assert.equal((await senderPoll).commands[0].text, message.text)
+  const offered = (await senderPoll).commands[0]
+  assert.equal(offered.text, message.text)
+  assert.match(offered.from.ref, /^0\/[1-9]\d*$/)
+  assert.equal(offered.from.session, message.from)
+  // The sender has no capture or accepted start. Its reservation cannot
+  // authorize a new delivery, even when its source is online.
+  const reply = await jsonCall(candidate, "/v1/delivery/message", {
+    id: Bun.randomUUIDv7(), from: session, session: offered.from.ref, text: "Must not arrive",
+  }, "POST", 404)
+  assert.equal(reply.error.code, "not_found")
   const start = { id: Bun.randomUUIDv7(), from: session, text: "Start 雪", machine: recipient.source_id, directory: "/fixture", model: "provider/example#fast" }
   const started = jsonCall(candidate, "/v1/delivery/start", start)
   const startedCommand = (await recipientPoll).commands[0]
   assert.equal(startedCommand.model, start.model)
   assert.equal(startedCommand.from.source, senderAlias)
+  assert.equal(startedCommand.from.ref, compact)
   const ack = jsonCall(receiving, "/v1/delivery/poll", {
     ...emptyPoll, outcomes: [{ id: start.id, result: { state: "accepted" } }],
   })
-  assert.deepEqual(await started, { request: start.id, state: "accepted", session: `${recipient.source_id}/${startedCommand.session}` })
+  const startRef = (await started).session_ref
+  assert.match(startRef, /^0\/[1-9]\d*$/)
+  assert.deepEqual(await started, { request: start.id, state: "accepted", session: `${recipient.source_id}/${startedCommand.session}`, session_ref: startRef })
   assert.deepEqual(await jsonCall(archive, "/v1/delivery/start", start), await started)
   assert.deepEqual(await jsonCall(testArchive(stack.url, recipient.token), "/v1/delivery/message", message), queued)
   const followup = await readerCall(origin, "/api/messages", "POST", {
-    session: `${recipient.source_id}/${startedCommand.session}`, text: "Follow-up",
+    session: startRef, text: "Follow-up",
   })
   assert.equal(followup.status, 200, await followup.clone().text())
   assert.equal((await ack).commands[0].text, "Follow-up")

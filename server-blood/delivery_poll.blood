@@ -79,8 +79,9 @@ priv fn collect_delivery(source: str, model_selection: bool) -> PollResult
           WHERE d.id=pending.id RETURNING d.*,pending.replayed
         ), commands AS (
           SELECT jsonb_agg(jsonb_build_object('id',d.id,'kind',d.kind,'session',d.session_id,'text',d.text,
-            'from',CASE WHEN d.sender_session_id IS NOT NULL THEN jsonb_build_object('session',d.sender_session_id,
-              'source',coalesce(sender.alias,sender.id::text)) END,
+            'from',CASE WHEN d.sender_session_id IS NOT NULL THEN jsonb_strip_nulls(jsonb_build_object(
+              'session',d.sender_session_id,'source',coalesce(sender.alias,sender.id::text),
+              'ref',session_ref(d.sender_source_id,d.sender_session_id))) END,
             'replayed',d.replayed,'expires_in_ms',(extract(epoch FROM d.created_at+$DELIVERY_AGE-now())*1000)::bigint)
             || CASE WHEN d.kind='start' THEN jsonb_build_object('directory',d.directory) ELSE '{}'::jsonb END
             || CASE WHEN d.model IS NOT NULL THEN jsonb_build_object('model',d.model,'model_wait_ms',
