@@ -13,6 +13,7 @@ import { parseArgs } from "node:util"
 import { Service } from "@opencode/client/service"
 import { DeviceLoginError, deviceLogin } from "./device-login"
 import { antigravityOptions, archiveUrl, configure, configureAntigravity } from "./client-config"
+import { restartLaunchAgent } from "./launch-agent"
 import { openArchive } from "../plugin/src/archive"
 import { validSourceAlias } from "../plugin/src/reference"
 
@@ -261,14 +262,12 @@ await replace(plist, `<?xml version="1.0" encoding="UTF-8"?>
 </dict>
 </plist>
 `, 0o600)
-const domain = `gui/${process.getuid!()}`
-const launchctl = (...args: string[]) => Bun.spawnSync(["/bin/launchctl", ...args])
-if (launchctl("print", `${domain}/${label}`).exitCode === 0 && launchctl("bootout", `${domain}/${label}`).exitCode !== 0) {
-  fail(`could not stop ${label} before upgrading`)
-}
-const loaded = launchctl("bootstrap", domain, plist)
-if (loaded.exitCode !== 0) fail(`could not start ${label}: ${loaded.stderr.toString().trim()}`)
 const logs = path.join(spoolDirectory, "daemon.log")
+try {
+  await restartLaunchAgent(`gui/${process.getuid!()}`, label, plist)
+} catch (error) {
+  fail(`${(error as Error).message}. Check ${logs}`)
+}
 const readiness = AbortSignal.timeout(10_000)
 while (!readiness.aborted) {
   const active = await openArchive(socket, readiness).catch(() => undefined)
