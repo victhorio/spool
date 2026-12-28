@@ -68,8 +68,9 @@ Revoking a source cancels pending messages and starts to and from that
 source and clears their payloads. Work already offered to the daemon may
 have run; its receipt reports `uncertain` until the receipt expires.
 
-A source may have an alias such as `work-m5`, which names it in session
-references. Aliases are globally unique and permanent: they cannot be renamed,
+A source may have an alias such as `work-m5`. Discovery shows the alias as
+`machine`, and it can qualify a native session ID. Aliases are globally
+unique and permanent: they cannot be renamed,
 cleared or reused, even after revocation. Spool registers the configured alias
 at startup.
 

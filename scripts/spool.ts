@@ -7,6 +7,7 @@ import { saveTranscript } from "../plugin/src/transcript"
 const usage = `Usage: bun run spool <find|search|read|save|send>
 
 Pass one JSON object on stdin. Spool's background service must be running.
+For session, use a Spool reference such as 0/39501, a reader link, or a native ID optionally prefixed by machine/.
 See docs/cli.md for request fields and examples.`
 
 async function run(): Promise<string> {

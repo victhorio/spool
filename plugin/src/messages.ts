@@ -1,5 +1,5 @@
 import { type Archive, archiveFetch, boundedText, DaemonError } from "./archive"
-import { ambiguous, readerLink, validSession, validSourceAlias, validUUID } from "./reference"
+import { ambiguous, readerLink, sessionReferenceDescription, validCompactSession, validNativeSession, validSession, validSourceAlias, validUUID } from "./reference"
 import { maxRemoteModelBytes, validRemoteModel, validRemoteDirectory } from "./remote-starts"
 import { type Tool, toolError } from "./tools"
 
@@ -52,9 +52,19 @@ async function tracked(
     }
     if (route === "machines") return Array.isArray(result.machines) ? JSON.stringify(result) : unknown
     if (result.request !== request || !["queued", "accepted", "legacy_acknowledged", "failed", "cancelled", "expired", "uncertain"].includes(result.state)) return unknown
-    if (result.possible_session !== undefined && !validSession(result.possible_session, true)) return unknown
+    for (const field of ["session", "possible_session"] as const) {
+      const refField = `${field}_ref`
+      const native = result[field]
+      const compact = result[refField]
+      if (native !== undefined && !validNativeSession(native, true)) return unknown
+      if (compact !== undefined) {
+        if (native === undefined || !validCompactSession(compact)) return unknown
+        result.machine ??= native.slice(0, native.indexOf("/"))
+        result[field] = compact
+        delete result[refField]
+      }
+    }
     if (result.session !== undefined) {
-      if (!validSession(result.session, true)) return unknown
       result.url = `${archive.url}/sessions/${result.session.split("/").map(encodeURIComponent).join("/")}`
     }
     return JSON.stringify(result)
@@ -75,7 +85,7 @@ export function messageTools(): Tool[] {
     input: {
       type: "object", additionalProperties: false, required: ["session", "text"],
       properties: {
-        session: { type: "string", minLength: 1, maxLength: 2048, description: "Session reference or Spool link, such as `ses_…` or `work-m5/ses_…`." },
+        session: { type: "string", minLength: 1, maxLength: 2048, description: sessionReferenceDescription },
         text: textProperty, request: requestProperty,
       },
     },

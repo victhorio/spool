@@ -16,10 +16,10 @@ async function fixture(run: (
   const url = "https://spool.example/spool"
   const server = Bun.serve({ unix: socket, async fetch(request) {
     server.timeout(request, 30)
-    const pathname = new URL(request.url).pathname
+    const { pathname, search } = new URL(request.url)
     if (pathname === "/local/status") return Response.json({ url })
     const input = await request.json() as Record<string, unknown>
-    requests.push({ path: pathname, input })
+    requests.push({ path: pathname + search, input })
     expect(request.headers.get("authorization")).toBeNull()
     expect(request.method).toBe("POST")
     expect(request.headers.get("content-type")).toBe("application/json")
@@ -45,7 +45,7 @@ async function fixture(run: (
 }
 
 test("CLI finds archived sessions, searches a session, and reads a linked message or cursor", async () => {
-  const session = "work-laptop/ses_synthetic"
+  const session = "0/3950"
   await fixture(async (call, url, requests) => {
     const link = `${url}/sessions/${session}#2`
     expect(await call("find", '{"query":"quartz"}')).toEqual({
@@ -68,11 +68,11 @@ test("CLI finds archived sessions, searches a session, and reads a linked messag
       code: 1, body: { error: { code: "malformed_request" } },
     })
     expect(requests).toEqual([
-      { path: "/v1/agent/discover", input: { query: "quartz" } },
-      { path: "/v1/agent/search", input: { session, query: "quartz", timeline: true } },
-      { path: "/v1/agent/read", input: { session, revision: "3", start: 2, include_details: false, timeline: true } },
-      { path: "/v1/agent/read", input: { cursor: "fixture-cursor" } },
-      { path: "/v1/agent/read", input: { session, start: 2, include_details: true, timeline: true } },
+      { path: "/v1/agent/discover?refs=short", input: { query: "quartz" } },
+      { path: "/v1/agent/search?refs=short", input: { session, query: "quartz", timeline: true } },
+      { path: "/v1/agent/read?refs=short", input: { session, revision: "3", start: 2, include_details: false, timeline: true } },
+      { path: "/v1/agent/read?refs=short", input: { cursor: "fixture-cursor" } },
+      { path: "/v1/agent/read?refs=short", input: { session, start: 2, include_details: true, timeline: true } },
     ])
   }, (pathname, input, url) => {
     const root = `${url}/sessions/${session}`
@@ -93,7 +93,7 @@ test("CLI retrieval allows a slow response and reports its deadline on a stalled
     ])
     expect(slow).toEqual({ code: 0, body: page })
     expect(stalled).toEqual({ code: 1, body: { error: { code: "reader_timeout" } } })
-    expect(requests.map((request) => request.path).sort()).toEqual(["/v1/agent/discover", "/v1/agent/read"])
+    expect(requests.map((request) => request.path).sort()).toEqual(["/v1/agent/discover?refs=short", "/v1/agent/read?refs=short"])
   }, async (pathname) => {
     if (pathname === "/v1/agent/read") {
       return new Response(new ReadableStream({
@@ -113,7 +113,7 @@ test("CLI returns machine-readable errors for bad credentials and input", async 
     expect(await call("send", '{"session":"ses_target","text":"quartz"}')).toEqual({ code: 1, body: { error: { code: "malformed_request" } } })
     expect(await call("find", "{}", { SPOOL_SOCKET: "/missing-spool-daemon.sock" })).toMatchObject({ code: 1, body: { error: { code: "daemon_unavailable" } } })
     expect(await call("find", "{}")).toEqual({ code: 1, body: { error: { code: "unauthorized" } } })
-    expect(requests).toEqual([{ path: "/v1/agent/discover", input: {} }])
+    expect(requests).toEqual([{ path: "/v1/agent/discover?refs=short", input: {} }])
   }, () => error(401, "unauthorized"))
 })
 
@@ -124,13 +124,13 @@ test("CLI sends once with the supplied sender and distinguishes rejection from u
     expect(await call("send", JSON.stringify({ ...message, session: "ses_offline" }))).toEqual({
       code: 1, body: { error: { code: "session_offline" } },
     })
-    expect(await call("send", JSON.stringify({ ...message, session: `${url}/sessions/work-laptop/ses_target#2` }))).toEqual({
+    expect(await call("send", JSON.stringify({ ...message, session: `${url}/sessions/0/3950#2` }))).toEqual({
       code: 0, body: { request: id, state: "queued" },
     })
     expect(await call("send", JSON.stringify({ ...message, session: "ses_redirect" }))).toEqual({
       code: 1, body: { error: { code: "delivery_outcome_unknown", request: id } },
     })
-    expect(requests).toEqual(["ses_offline", "work-laptop/ses_target", "ses_redirect"].map((session) => ({
+    expect(requests).toEqual(["ses_offline", "0/3950", "ses_redirect"].map((session) => ({
       path: "/v1/delivery/message", input: { from: message.from, text: message.text, id, session },
     })))
   }, (_pathname, input, url) => {

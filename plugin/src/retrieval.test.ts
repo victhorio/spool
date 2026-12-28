@@ -5,6 +5,7 @@ import path from "node:path"
 import type { Plugin, Skill } from "@opencode/plugin"
 import { configure } from "../../scripts/client-config"
 import { testArchive } from "../../dev/archive"
+import { validCompactSession, validNativeSession } from "./reference"
 import { requestReader, validInput } from "./retrieval"
 import { registerTools } from "./register"
 
@@ -68,6 +69,26 @@ test("session references accept native IDs, aliases and source UUIDs within byte
   }
 })
 
+test("compact references use bounded canonical decimal components", () => {
+  for (const session of ["0/3950", "1/1", "2147483647/9223372036854775807"]) {
+    expect(validCompactSession(session)).toBe(true)
+    expect(validNativeSession(session, true)).toBe(false)
+    expect(validInput("search", { session, query: "term" })).toBe(true)
+    expect(validInput("read", { session })).toBe(true)
+  }
+  for (const session of ["3950", "work-m5/0/3950"]) {
+    expect(validCompactSession(session)).toBe(false)
+    expect(validInput("read", { session })).toBe(true)
+  }
+  for (const session of [
+    "00/3950", "0/03950", "0/0", "-1/1", "+1/1", "1/+1", "1/1/1", "1/1\n", "1/１",
+    "2147483648/1", "1/9223372036854775808",
+  ]) {
+    expect(validInput("search", { session, query: "term" })).toBe(false)
+    expect(validInput("read", { session })).toBe(false)
+  }
+})
+
 test("archive transport is bounded, token-authenticated, redirect-free and hides error bodies", async () => {
   let mode = "success"
   let calls = 0
@@ -77,6 +98,7 @@ test("archive transport is bounded, token-authenticated, redirect-free and hides
     expect(request.headers.get("authorization")).toBe(`Bearer ${token}`)
     expect(request.method).toBe("POST")
     expect(new URL(request.url).pathname).toBe("/v1/agent/discover")
+    expect(new URL(request.url).search).toBe("?refs=short")
     expect(await request.json()).toEqual({ query: "needle" })
     switch (mode) {
       case "redirect": return new Response(null, { status: 302, headers: { location: "http://127.0.0.1:1/secret" } })
@@ -134,13 +156,17 @@ test("reader links work as session input, and requests name the reader for resul
     expect(received).toEqual({ cursor: "cursor" })
     await call("search", { session: `${archive.url}/sessions/ses_a#4`, query: "x" })
     expect(received).toEqual({ session: "ses_a", query: "x" })
+    await call("read", { session: `${archive.url}/sessions/0%2F3950?revision=42&entry=evt%2F3#12` })
+    expect(received).toEqual({ session: "0/3950", revision: "42", entry: "evt/3", include_details: false, timeline: true })
+    await call("read", { session: `${archive.url}/sessions/0/3950?revision=42&passage=a%2Bb%2F%3D#12` })
+    expect(received).toEqual({ session: "0/3950", revision: "42", passage: "a+b/=", include_details: false })
     // Links to other hosts are not references.
     expect((await call("read", { session: "https://elsewhere.example/sessions/ses_a" })).error.code).toBe("malformed_request")
   } finally { await server.stop(true) }
 })
 
-test("ambiguous sessions forward only bounded qualified candidates and a boolean more flag", async () => {
-  const candidates = ["laptop/ses_fixture", "00000000-0000-0000-0000-000000000001/ses_fixture"]
+test("ambiguous sessions forward only compact or qualified candidates and a boolean more flag", async () => {
+  const candidates = ["0/3950", "laptop/ses_fixture", "00000000-0000-0000-0000-000000000001/ses_fixture"]
   let error: Record<string, unknown> = { code: "ambiguous_session", candidates, more: false, detail: "SECRET_ERROR_BODY" }
   let status = 409
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
@@ -153,7 +179,7 @@ test("ambiguous sessions forward only bounded qualified candidates and a boolean
     const maximum = Array.from({ length: 10 }, (_, i) => `source-${i}/${"x".repeat(512)}`)
     error = { code: "ambiguous_session", candidates: maximum, more: true }
     expect(await call()).toEqual({ error })
-    for (const invalid of [undefined, null, [], "laptop/ses_fixture", ["ses_fixture"], ["Laptop/ses_fixture"], ["laptop/"], ["laptop/ses_\0fixture"], [`laptop/${"x".repeat(513)}`], [...maximum, "extra/ses_fixture"], [null], [{ session: "laptop/ses_fixture" }]]) {
+    for (const invalid of [undefined, null, [], "laptop/ses_fixture", ["ses_fixture"], ["3950"], ["0/03950"], ["Laptop/ses_fixture"], ["laptop/"], ["laptop/ses_\0fixture"], [`laptop/${"x".repeat(513)}`], [...maximum, "extra/ses_fixture"], [null], [{ session: "laptop/ses_fixture" }]]) {
       error = { code: "ambiguous_session", candidates: invalid, more: false }
       expect(await call()).toEqual({ error: { code: "reader_unavailable" } })
     }

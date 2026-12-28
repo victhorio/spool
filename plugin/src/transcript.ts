@@ -2,7 +2,7 @@ import { link, mkdtemp, open, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { archiveFetch, type Archive, DaemonError } from "./archive"
-import { readerLink, validSession, validUUID } from "./reference"
+import { readerLink, sessionReferenceDescription, validSession, validUUID } from "./reference"
 import { toolError, type Tool } from "./tools"
 import { revisionPattern, verifyTranscript } from "./transcript-stream"
 
@@ -82,7 +82,7 @@ export function transcriptTool(): Tool {
       additionalProperties: false,
       required: ["session"],
       properties: {
-        session: { type: "string", description: "Session reference or Spool link." },
+        session: { type: "string", description: sessionReferenceDescription },
         revision: { type: "string", description: "If supplied, the exact current revision to save.", pattern: revisionPattern.source },
       },
     },

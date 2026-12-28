@@ -153,6 +153,7 @@ try {
   }, 20_000, abort) : offered
   const startMs = Math.round(performance.now() - sentAt)
   assert.equal(started.state, "accepted", JSON.stringify(started))
+  assert.match(started.session_ref, /^0\/[1-9]\d*$/)
   const sessionID = started.session.split("/")[1]
   await client.experimental.session.wait({ sessionID }, { signal: abort })
   const original = await client.experimental.session.export({ sessionID })
@@ -188,8 +189,9 @@ try {
     } finally {
       incomplete.destroy()
     }
-    const receipt = JSON.parse(await saveTranscript(localArchive, { session: started.session, path: transcript }, abort, true))
+    const receipt = JSON.parse(await saveTranscript(localArchive, { session: started.session_ref, path: transcript }, abort, true))
     assert.equal(receipt.verified, true, JSON.stringify(receipt))
+    assert.equal(receipt.session, `${receiver.source_id}/${sessionID}`)
   } finally {
     releaseRequests.resolve()
     await Promise.all(slow.map(async response => assert.ok((await response).ok)))
@@ -198,7 +200,7 @@ try {
   const found = await client.rpc.call({ rpcID: "spool-retrieval-fixture", method: "execute", location: { directory: project },
     input: { tool: "spool_find_sessions", input: { query: text }, sessionID } })
   assert.ok(found.output && typeof found.output === "object" && "content" in found.output && typeof found.output.content === "string")
-  assert.equal(JSON.parse(found.output.content).sessions[0].session, started.session)
+  assert.equal(JSON.parse(found.output.content).sessions[0].session, started.session_ref)
   console.log("PASS: Spool started OpenCode, received a remote task with zero Locations, and uploaded the original transcript for discovery")
 } finally {
   releaseRequests.resolve()

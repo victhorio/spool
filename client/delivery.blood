@@ -4,6 +4,7 @@ namespace spool
 priv struct Sender {
     session: str,
     source: str,
+    ref: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -137,6 +138,12 @@ priv fn prompt_state(http: u64, server: OpenCode, session_path: str, id: str, de
     if match_prompt(std.json.Cursor.new(history.body).field("data")?, id)? { .Accepted } else { .NotFound }
 }
 
+priv fn sender_prompt(sender: Sender, text: str) -> str {
+    let address = if sender.ref is .Some(reference) { "$reference on ${sender.source}" }
+        else { "${sender.source}/${escape(sender.session)}" }
+    "<spool>From agent $address, not the user.</spool>\n\n$text"
+}
+
 priv fn execute(local: u64, config: Config, server: OpenCode, command: Delivery, deadline: u64, model_deadline: u64) -> Result
     needs { Native, std.sys.Fs, std.sys.Clock } fails { Unavailable, std.Malformed, std.json.Bad } {
     let id = "msg_spool_${command.id.replace("-", "")}"
@@ -184,7 +191,7 @@ priv fn execute(local: u64, config: Config, server: OpenCode, command: Delivery,
         return uncertain()
     }
     let text = match command.from {
-        .Some(sender) => "<spool>From agent ${sender.source}/${escape(sender.session)}, not the user.</spool>\n\n${command.text}",
+        .Some(sender) => sender_prompt(sender, command.text),
         .None => command.text.clone(),
     }
     let payload = std.json.encode(Prompt { id: id.clone(), text })
@@ -268,6 +275,20 @@ test "delivery wire omits absent fields" {
     assert model_ref("openai/family/model#high").is_some()
     assert model_ref("openai//model").is_none()
     assert model_ref("openai/model#").is_none()
+}
+
+@derive(std.Json)
+priv struct LegacySender { session: str, source: str }
+
+test "sender prompt accepts both poll formats" {
+    let old_wire = r#"{"session":"ses_fixture#","source":"home-m4"}"#
+    let new_wire = r#"{"session":"ses_fixture#","source":"home-m4","ref":"2/3950"}"#
+    let legacy = std.json.decode<LegacySender>(new_wire)?
+    assert legacy.session == "ses_fixture#" && legacy.source == "home-m4"
+    assert sender_prompt(std.json.decode<Sender>(old_wire)?, "Reply.") ==
+        "<spool>From agent home-m4/ses_fixture%23, not the user.</spool>\n\nReply."
+    assert sender_prompt(std.json.decode<Sender>(new_wire)?, "Reply.") ==
+        "<spool>From agent 2/3950 on home-m4, not the user.</spool>\n\nReply."
 }
 
 test "a transient OpenCode response does not acknowledge delivery" {

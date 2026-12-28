@@ -13,9 +13,9 @@ import { DeliveryFixture, type DeliveryResult } from "./retrieval-fixture/delive
 import { providerID } from "./retrieval-fixture/models"
 
 interface Source { source_id: string; token: string; alias?: string }
-interface FoundSession { session: string; parent_session: string | null; repository: string | null; revision: string; captured_at: string; message_count: number; status: string; match: { index: number; excerpt: string; read_cursor: string } | null }
+interface FoundSession { session: string; machine: string; parent_session: string | null; repository: string | null; revision: string; captured_at: string; message_count: number; status: string; match: { index: number; excerpt: string; read_cursor: string } | null }
 interface Found { sessions: FoundSession[]; coverage: { total_sessions: number; indexed_sessions: number; unassigned_repository_sessions: number }; next_cursor: string | null }
-interface Searched { session: string; parent_session: string | null; revision: string; matches: { index: number; excerpt: string; read_cursor: string }[]; next_cursor: string | null }
+interface Searched { session: string; parent_session: string | null; revision: string; matches: { index: number; excerpt: string; read_cursor: string; url: string }[]; next_cursor: string | null }
 interface Read { session: string; parent_session: string | null; url: string; revision: string; messages: { index: number; id: string; role: string; text: string; offset_bytes: number; total_bytes: number; url: string; activity?: Record<string, JsonValue>[] }[]; next_cursor: string | null }
 
 const repository = path.resolve(import.meta.dir, "..")
@@ -64,7 +64,7 @@ async function activate(host: Host, directory: string) {
 async function converged(host: Host, source: Source, id: string) {
   return waitFor(`capture to PostgreSQL: ${source.source_id}/${id}`, async () => {
     const expected = await host.client.experimental.session.export({ sessionID: id })
-    const raw = await runtime.sql(`SELECT json_build_object('revision', revision::text, 'repository', repository,
+    const raw = await runtime.sql(`SELECT json_build_object('ref', session_ref(source_id,session_id), 'revision', revision::text, 'repository', repository,
       'info', info, 'messages', COALESCE((SELECT json_agg(json_build_array(payload, encode(detail,'base64')) ORDER BY position) FROM messages m
       WHERE m.source_id=s.source_id AND m.session_id=s.session_id), '[]'::json)) FROM sessions s
        WHERE source_id=${quote(source.source_id)} AND session_id=${quote(id)} AND archive_title IS NOT NULL AND deleted_at IS NULL
@@ -164,21 +164,23 @@ try {
   const skills = await first.client.skill.list({ location: location(first) })
   assert.ok(skills.data.some((skill) => skill.id === "spool.searching-sessions"))
   const broad = await findAll(first, { query: needle, limit: 1 })
-  const reference = `${primary.alias}/${sharedID}`
-  const worktreeReference = `${primary.alias}/${worktreeID}`
-  const secondReference = `${secondary.alias}/${sharedID}`
-  const unassignedReference = `${primary.alias}/${unassignedID}`
+  const [reference, worktreeReference, secondReference, unassignedReference] = captured.map(item => item.ref)
+  for (const item of captured) assert.match(item.ref, /^0\/[1-9]\d*$/)
+  const choices = [`${primary.alias}/${sharedID}`, `${secondary.alias}/${sharedID}`].sort()
+  assert.ok((await findAll(first, { query: reference })).sessions.some(item => item.session === reference))
   assert.deepEqual(broad.sessions.map((item) => item.session).sort(), [reference, worktreeReference, secondReference, unassignedReference].sort())
   assert.equal(broad.coverage.indexed_sessions, broad.coverage.total_sessions)
   assert.ok(broad.coverage.unassigned_repository_sessions >= 1)
   const filtered = await findAll(first, { query: needle.toUpperCase(), repository: repoKey, limit: 1 })
   assert.deepEqual(filtered.sessions.map((item) => item.session).sort(), [reference, worktreeReference, secondReference].sort())
   const found = filtered.sessions.find((item) => item.session === reference)!
+  assert.equal(found.machine, primary.alias)
+  assert.equal(filtered.sessions.find(item => item.session === secondReference)?.machine, secondary.alias)
   assert.equal(found.message_count, 4)
   assert.ok(Number.isFinite(Date.parse(found.captured_at)))
   assert.equal(found.revision, captured[0].revision)
   assert.ok(found.match?.read_cursor)
-  const parent = `${primary.alias}/${worktreeID}`
+  const parent = worktreeReference
   assert.equal(broad.sessions.find((item) => item.session === unassignedReference)?.parent_session, parent)
   assert.equal((await tool<Searched>(first, "search", { session: unassignedID, query: needle })).parent_session, parent)
   assert.equal((await tool<Read>(first, "read", { session: unassignedID })).parent_session, parent)
@@ -190,7 +192,7 @@ try {
   assert.match(legacyReference.messages[0]!.text, /durable WAL fencing/)
   const ambiguous = await tool<{ error: { code: string; candidates: string[]; more: boolean } }>(first, "read", { session: sharedID })
   assert.equal(ambiguous.error.code, "ambiguous_session")
-  assert.deepEqual(ambiguous.error.candidates.sort(), [reference, secondReference].sort())
+  assert.deepEqual(ambiguous.error.candidates.sort(), choices)
   assert.equal(ambiguous.error.more, false)
   assert.equal((await tool<Read>(first, "read", { session: secondReference })).session, secondReference)
   const linked = await tool<Read>(first, "read", { session: `${runtime.url}/sessions/${reference}#2` })
@@ -214,6 +216,15 @@ try {
   assert.match(search.matches[0]!.excerpt, /second ordinary match/)
   assert.ok(search.matches[0]!.read_cursor.length <= 144, "Evidence cursor should stay compact with its 32-byte fingerprint")
   const ordinaryJump = await tool<Read>(first, "read", { cursor: search.matches[0]!.read_cursor })
+  const link = new URL(search.matches[0]!.url)
+  assert.equal(link.pathname, `/sessions/${reference}`)
+  for (const address of [reference, `${primary.alias}/${sharedID}`, `${primary.source_id}/${sharedID}`]) {
+    link.pathname = `/sessions/${address}`
+    assert.deepEqual(await tool<Read>(first, "read", { session: link.href }), ordinaryJump)
+  }
+  link.pathname = `/sessions/${secondReference}`
+  const wrongCopy = await tool<{ error: { code: string } }>(first, "read", { session: link.href })
+  assert.equal(wrongCopy.error.code, "malformed_request")
   assert.equal(ordinaryJump.messages[0]!.offset_bytes, 0)
   assert.match(ordinaryJump.messages[0]!.text, /second ordinary match/)
   assert.doesNotMatch(ordinaryJump.messages[0]!.text, /toolinputquartz|reasoningonlyquartz/)
@@ -300,7 +311,7 @@ try {
   await Bun.write(markdownFile, "# Findings\n\nThe quartz cache misses on cold start.\n")
   const published = await execute<Published>(first, "spool_create_artifact", { title: "Synthetic findings", path: markdownFile })
   assert.equal(published.artifact.type, "text/markdown")
-  assert.equal(published.artifact.session, `${primary.alias}/${sharedID}`)
+  assert.equal(published.artifact.session, reference)
   assert.equal(published.artifact.url, `${runtime.url}/artifacts/${published.artifact.id}`)
   const edited = await execute<Published>(first, "spool_edit_artifact", { id: published.artifact.id, revision: "1", edits: [{ old: "cold start", new: "a cold start" }] })
   assert.equal(edited.artifact.revision, "2")
@@ -319,15 +330,15 @@ try {
     model: { providerID, id: "availability" }, location: location(first) })
   await first.client.session.prompt({ sessionID: target.id, text: "Start the synthetic message target." })
   await first.client.experimental.session.wait({ sessionID: target.id })
-  await converged(first, primary, target.id)
+  const targetCapture = await converged(first, primary, target.id)
   const online = await waitFor("both machines polling", async () => {
     const found = await tool<Found>(second, "find", { query: "Synthetic message target" })
     return found.sessions[0]?.status === "idle" ? found.sessions[0] : undefined
   }, 30_000, runtime.signal)
-  assert.equal(online.session, `${primary.alias}/${target.id}`)
+  assert.equal(online.session, targetCapture.ref)
   const sent = await execute<DeliveryResult>(second, "spool_send_message", { session: online.session, text: "Summarize the archive for me." })
   assert.match(sent.state, /^(queued|accepted)$/)
-  const expectedPrompt = `<spool>From agent ${secondary.alias}/${sharedID}, not the user.</spool>\n\nSummarize the archive for me.`
+  const expectedPrompt = `<spool>From agent ${secondReference} on ${secondary.alias}, not the user.</spool>\n\nSummarize the archive for me.`
   const answered = await waitFor("message delivered and answered", async () => {
     const result = await first.client.experimental.session.export({ sessionID: target.id })
     const index = result.messages.findIndex((message) => message.type === "user" && message.text === expectedPrompt)
@@ -341,7 +352,7 @@ try {
   const unknown = await execute<{ error: { code: string } }>(second, "spool_send_message", { session: "ses_absent", text: "Hello" })
   assert.equal(unknown.error.code, "not_found")
   const ambiguousSend = await execute<{ error: { code: string; candidates: string[] } }>(second, "spool_send_message", { session: sharedID, text: "Hello" })
-  assert.deepEqual(ambiguousSend.error.candidates.sort(), [reference, secondReference].sort())
+  assert.deepEqual(ambiguousSend.error.candidates.sort(), choices)
   pass("an agent on one machine messages an idle session on another: delivered once as a prompt naming its sender, answered by a real agent loop and acknowledged")
 
   const deliveryResults = await delivery.verify({
@@ -391,7 +402,7 @@ try {
       message_order: transcript.messages.map((message) => message.id), upsert_messages: transcript.messages }),
   })
   assert.ok(response.ok, `Legacy fixture upload failed: ${response.status} ${await response.text()}`)
-  const legacyRef = `${legacy.source_id}/${legacyID}`
+  const legacyRef = await runtime.sql(`SELECT session_ref('${legacy.source_id}', '${legacyID}')`)
   await waitFor("timeline projection of raw capture", async () => {
     const found = await tool<Found>(first, "find", { query: evidence })
     return found.sessions.find(item => item.session === legacyRef)

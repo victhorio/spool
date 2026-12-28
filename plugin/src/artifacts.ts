@@ -2,6 +2,7 @@ import { open } from "node:fs/promises"
 import { homedir } from "node:os"
 import path from "node:path"
 import { type Archive, archiveFetch, boundedText, DaemonError } from "./archive"
+import { validCompactSession } from "./reference"
 import { type Tool, toolError } from "./tools"
 
 type Input = Record<string, unknown>
@@ -124,7 +125,8 @@ async function body(input: Input): Promise<{ bytes: Uint8Array<ArrayBuffer> | st
 }
 
 function present(archive: Archive, artifact: Input): Input {
-  const { id, title, type, revision, has_public_link, size, source, source_id, source_label, session, created_at, updated_at, expired_at } = artifact
+  const { id, title, type, revision, has_public_link, size, source, source_id, source_label, session_ref, created_at, updated_at, expired_at } = artifact
+  const session = validCompactSession(session_ref) ? session_ref : artifact.session
   const url = `${archive.url}/artifacts/${id}`
   return {
     id, title, type, revision, has_public_link, size, source, session, created_at, updated_at, url,

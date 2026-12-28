@@ -46,6 +46,7 @@ try {
     { id: "checkpoint", type: "compaction", reason: "auto", status: "completed", summary: "Preserved checkpoint evidence" },
   ]
   const headers = { authorization: `Bearer ${source.token}`, "content-type": "application/json" }
+  const lookupRef = (id: string) => `SELECT session_ref('${source.source_id}'::uuid,'${id}')`
   async function capture(base: string | null, entries: ({ id: string } & Record<string, unknown>)[], changed = entries, token = source.token) {
     const response = await fetch(`${stack.url}/v1/sync/sessions/${session}/snapshot`, {
       method: "POST", headers: { ...headers, authorization: `Bearer ${token}` },
@@ -68,6 +69,7 @@ try {
 
   await capture(null, messages)
   await capture(null, [{ id: "foreign", type: "user", text: "A different source. R8." }], undefined, other.token)
+  const shortReference = await stack.sql(lookupRef(session))
   const discover = async (query: string) => {
     const result = JSON.parse(await requestReader(archive, "find", { query }, { timeline: true }))
     assert(!result.error, JSON.stringify(result))
@@ -77,7 +79,7 @@ try {
     const sessions = await discover("gating continues")
     return sessions.length ? sessions : undefined
   }, 15000)
-  assert.equal(found.session, reference)
+  assert.equal(found.session, shortReference)
   assert.equal(found.match.entry, "mid-turn")
   assert.equal(found.match.kind, "speech")
   assert.equal(new URL(found.match.url).searchParams.get("revision"), "1")
@@ -197,13 +199,13 @@ try {
     { type: "text", text: "Partway through the sketch 😄" },
     { type: "tool", name: "read_file", state: { status: "completed", content: [{ type: "text", text: "💬 Café 東京 original-canvas" }] } },
   ] }
-  async function rewind(base: string | null, prompt: typeof rawPrompt) {
+  async function rewind(base: string | null, prompt: typeof rawPrompt, id = rawSession) {
     const changed = [prompt, rawReply]
-    const response = await fetch(`${stack.url}/v1/sync/sessions/${rawSession}/snapshot`, {
+    const response = await fetch(`${stack.url}/v1/sync/sessions/${id}/snapshot`, {
       method: "POST", headers,
       body: JSON.stringify({
         base_revision: base, format: "antigravity.v1", upstream_version: "synthetic", collector_version: "synthetic",
-        captured_at: "2023-01-01T10:30:30Z", info: { id: rawSession, title: "Historical raw fixture" },
+        captured_at: "2023-01-01T10:30:30Z", info: { id, title: "Historical raw fixture" },
         upsert_messages: changed, message_order: changed.map(message => message.id),
         ...(base ? { rewinds: [prompt.id], retrieval: {
           version: 1, title: "Historical raw fixture", repository: null, activity: 1672569030000, messages: changed.map(projectMessage),
@@ -213,13 +215,17 @@ try {
     assert.equal(response.status, base ? 200 : 201, await response.text())
   }
   await rewind(null, rawPrompt)
+  const backedUpRef = await stack.sql(lookupRef(rawSession))
+  assert.match(backedUpRef, /^0\/[1-9][0-9]*$/)
   const rawBefore = path.join(root, "raw-before.ndjson")
   assert.equal(JSON.parse(await saveTranscript(archive, { session: rawReference, path: rawBefore }, undefined, true)).verified, true)
   const [rawHit] = await waitFor("discovery over raw-only capture", async () => {
     const sessions = await discover("historical sketch")
     return sessions.length ? sessions : undefined
   }, 15_000)
-  assert.equal((await discover("Historical raw fixture"))[0]?.session, rawReference)
+  assert.equal((await discover("Historical raw fixture"))[0]?.session, backedUpRef)
+  assert.equal(rawHit.session, backedUpRef)
+  assert.equal(decodeURIComponent(new URL(rawHit.match.url).pathname), `/sessions/${backedUpRef}`)
   const fromCitation = JSON.parse(await requestReader(archive, "read", { session: rawHit.match.url }, { timeline: true }))
   assert.equal(fromCitation.messages[0].text, rawPrompt.text)
   const rawEvidence = JSON.parse(await requestReader(archive, "search", {
@@ -247,7 +253,28 @@ try {
   assert.equal(JSON.parse(await stack.admin("session", "rebuild-timeline", source.source_id, rawSession)).queued, 2)
   await waitFor("historical interpretation rebuilt", async () => (await discover("historical sketch")).length || undefined)
 
+  async function agent(route: string, body: object, status = 200) {
+    const response = await fetch(`${stack.url}/v1/agent/${route}`, {
+      method: "POST", headers: { ...headers, "spool-reader-url": stack.url },
+      body: JSON.stringify(body),
+    })
+    const result = await response.json()
+    assert.equal(response.status, status, JSON.stringify(result))
+    return result
+  }
+  const { sessions: [legacyHit] } = await agent("discover", { query: "historical sketch" })
+  assert.equal(legacyHit.session, rawReference)
+  const legacyCitation = new URL(legacyHit.match.url)
+  assert.equal(decodeURIComponent(legacyCitation.pathname), `/sessions/${rawReference}`)
+
   await stack.compose("exec", "--no-TTY", "db", "pg_dump", "-U", "spool", "-d", "spool", "-Fc", "-f", "/tmp/spool-before-write.dump")
+  const lostSession = "created-after-backup"
+  const lostPrompt = { ...rawPrompt, text: "Only on the discarded branch" }
+  await rewind(null, lostPrompt, lostSession)
+  const lostRef = await stack.sql(lookupRef(lostSession))
+  assert.match(lostRef, /^0\/[1-9][0-9]*$/)
+  const lostHit = await waitFor("discarded session indexed", async () => (await discover(lostPrompt.text))[0])
+  assert.equal(lostHit.session, lostRef)
   await rewind("1", { ...rawPrompt, text: "Replacement for the reused step" })
   assert.equal(JSON.parse(await requestReader(archive, "read", { session: rawHit.match.url }, { timeline: true })).error.code, "session_changed")
   assert.equal(JSON.parse(await requestReader(archive, "read", { cursor: rawEvidence.matches[0].read_cursor })).error.code, "session_changed")
@@ -258,6 +285,8 @@ try {
     return hits.length ? hits : undefined
   })
   assert.equal(discarded.revision, "2")
+  await stack.compose("stop", "server")
+  assert.equal(await stack.compose("ps", "--status", "running", "--quiet", "server"), "")
   await stack.sql("CREATE DATABASE recovered")
   await stack.compose("exec", "--no-TTY", "db", "pg_restore", "-U", "spool", "-d", "recovered", "--exit-on-error", "/tmp/spool-before-write.dump")
   const recoveredSql = (sql: string) => stack.compose("exec", "--no-TTY", "db", "psql", "-U", "spool", "-d", "recovered", "-XAt", "-v", "ON_ERROR_STOP=1", "-c", sql)
@@ -278,12 +307,41 @@ try {
   const restoredFile = path.join(root, "restored.ndjson")
   assert.equal(JSON.parse(await saveTranscript(archive, { session: rawReference, revision: "1", path: restoredFile }, undefined, true)).verified, true)
   assert.equal(await Bun.file(restoredFile).text(), await Bun.file(rawBefore).text())
+  assert.equal(await recoveredSql(lookupRef(rawSession)), backedUpRef)
+  const restoredHit = await agent("read?refs=short", { session: backedUpRef, revision: "1", timeline: true })
+  assert.equal(restoredHit.session, backedUpRef)
+  assert.equal(restoredHit.messages[0].text, rawPrompt.text)
+  const restoredLegacy = await readLink(`${stack.url}${legacyCitation.pathname}${legacyCitation.search}${legacyCitation.hash}`)
+  // Compose can assign the restored service a different loopback port.
+  assert.deepEqual(restoredLegacy.messages, fromCitation.messages.map((message: { url: string }) => ({
+    ...message, url: message.url.replace(legacyCitation.origin, stack.url),
+  })))
+
+  // The first new session reuses the backed-up counter's next value under the new epoch.
+  const reusedSession = "created-after-restore"
+  const reusedPrompt = { ...rawPrompt, text: "Only on the recovered branch" }
+  await rewind(null, reusedPrompt, reusedSession)
+  const reusedRef = await recoveredSql(lookupRef(reusedSession))
+  assert.equal(reusedRef, `1/${lostRef.split("/")[1]}`)
+  await waitFor("recovered session indexed", async () => (await discover(reusedPrompt.text))[0])
+  assert.equal((await agent("read?refs=short", { session: reusedRef, timeline: true })).messages[0].text, reusedPrompt.text)
+  assert.equal((await agent("read?refs=short", { session: lostRef, timeline: true }, 404)).error.code, "not_found")
+
   await rewind("1", { ...rawPrompt, text: "First write after the restore" })
   const staleAfterRestore = JSON.parse(await requestReader(archive, "read", { cursor: discarded.match.read_cursor }))
   assert.deepEqual(staleAfterRestore.error, { code: "session_changed", current_revision: "4294967297" })
   const newTombstone = JSON.parse(await stack.admin("session", "purge", source.source_id, "new-in-recovered-archive"))
   assert.equal(newTombstone.revision, "4294967297")
-  console.log("PASS an actual database restore preserves export bytes and fences discarded links")
+  assert.equal(JSON.parse(await stack.admin("session", "purge", source.source_id, reusedSession)).deleted, true)
+  assert.equal(await recoveredSql(`SELECT ref FROM session_refs WHERE source_id='${source.source_id}' AND session_id='${reusedSession}'`), reusedRef)
+  assert.equal((await agent("read?refs=short", { session: reusedRef, timeline: true }, 404)).error.code, "not_found")
+  const refs = "SELECT source_id,session_id,ref FROM session_refs ORDER BY source_id,session_id"
+  const beforeMigrate = await recoveredSql(refs)
+  await stack.admin("migrate")
+  await stack.admin("migrate")
+  assert.equal(await recoveredSql(refs), beforeMigrate)
+  assert.equal(await recoveredSql(lookupRef(rawSession)), backedUpRef)
+  console.log("PASS database restore preserves exports and backed-up references, fences discarded addresses, and retains tombstones across migrations")
 
   async function seedRaw(id: string, message: object, info: { title?: string; [key: string]: unknown } = {}, projected = false, base: string | null = null, previous: string[] = []) {
     const original = { id: "entry", ...message }
@@ -328,14 +386,14 @@ try {
   const unprojectedFile = path.join(root, "unprojected.ndjson")
   assert.equal(JSON.parse(await saveTranscript(archive, { session: fallbackReference, revision: fallbackRevision, path: unprojectedFile }, undefined, true)).verified, true)
   assert.match(await Bun.file(unprojectedFile).text(), /Accepted while interpretation was paused/)
-  const legacyWhilePaused = JSON.parse(await requestReader(archive, "read", { session: reference, include_details: true }, { timeline: false }))
-  assert.match(legacyWhilePaused.messages[0].text, /Investigate the skyline revision/)
+  const legacyWhilePaused = JSON.parse(await requestReader(archive, "read", { session: prefix.session, start: 2 }, { timeline: false }))
+  assert.equal(legacyWhilePaused.messages[0].text, "Accepted while interpretation was paused")
   await stack.compose("--file", override, "--file", restoredOverride, "up", "--detach", "--wait", "server")
   await stack.ready()
   archive.url = stack.url
   const newFallbackHit = await waitFor("paused evidence caught up", async () => (await discover("Accepted while interpretation was paused"))[0]?.match)
   assert.equal((await readCursor(prefix.next_cursor)).messages[0].text, "Accepted while interpretation was paused")
-  assert.equal((await discover("Updated fallback title"))[0]?.session, fallbackReference)
+  assert.equal((await discover("Updated fallback title"))[0]?.session, await recoveredSql(lookupRef(fallbackSession)))
   assert.deepEqual(await discover("Original fallback title"), [])
   assert.equal((await readCursor(oldFallbackHit.read_cursor)).error.code, "session_changed")
   assert.match((await readLink(newFallbackHit.url)).messages[0].text, /Accepted while interpretation was paused/)
@@ -356,8 +414,8 @@ try {
   await seedRaw("zzz_after_opaque", { type: "user", text: "Projection continued across the opaque fixture" })
   await waitFor("opaque evidence did not stall the next session", async () => (await discover("continued opaque fixture")).length || undefined)
   assert.equal(await recoveredSql("SELECT items IS NOT NULL FROM timeline_entries WHERE session_id='aaa_opaque'"), "t")
-  assert.equal((await discover("archived opaque title"))[0]?.session, `${source.source_id}/aaa_opaque`)
-  assert.equal((await discover("visible valid child reference"))[0]?.session, `${source.source_id}/aaa_lossy_child`)
+  assert.equal((await discover("archived opaque title"))[0]?.session, await recoveredSql(lookupRef("aaa_opaque")))
+  assert.equal((await discover("visible valid child reference"))[0]?.session, await recoveredSql(lookupRef("aaa_lossy_child")))
   console.log("PASS accepted opaque JSON cannot stop the archive projector")
 
   const tool = { type: "tool", name: "\u0001".repeat(256), state: { status: "completed" } }
@@ -393,13 +451,13 @@ try {
   await seedRaw("forked_session", { type: "assistant", content: messages[1]!.content }, {
     fork: { sessionID: session, boundary: { messageID: messages[1]!.id } },
   })
-  const forkReference = `${source.source_id}/forked_session`
+  const forkReference = await recoveredSql(lookupRef("forked_session"))
   const inherited = await waitFor("fork provenance", async () =>
     (await discover("Cobalt audit")).find((result: { session: string }) => result.session === forkReference))
-  assert.equal(inherited.fork_session, reference)
+  assert.equal(inherited.fork_session, shortReference)
   assert.equal(inherited.parent_session, null)
   const inheritedRead = JSON.parse(await requestReader(archive, "read", { cursor: inherited.match.read_cursor }))
-  assert.equal(inheritedRead.fork_session, reference)
+  assert.equal(inheritedRead.fork_session, shortReference)
 
   let nested: unknown = new Array(295_000).fill(0)
   for (let level = 0; level < 115; level++) nested = [nested]

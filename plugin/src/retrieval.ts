@@ -1,11 +1,11 @@
 import { type Archive, archiveFetch, boundedText, DaemonError } from "./archive"
-import { ambiguous, readerLink, validSession, type ReaderLink } from "./reference"
+import { ambiguous, readerLink, sessionReferenceDescription, validSession, type ReaderLink } from "./reference"
 import { type Tool, toolError } from "./tools"
 
 type Route = "find" | "search" | "read"
 const maximumBytes = 24 * 1024
 const string = { type: "string", minLength: 1 }
-const session = { ...string, maxLength: 4096, description: "Session reference or Spool link, such as `ses_…`, `work-m5/ses_…` or `https://…/sessions/ses_…#12`. A link's `#12` is message 12." }
+const session = { ...string, maxLength: 4096, description: `${sessionReferenceDescription} A link's \`#12\` is message 12.` }
 const revision = { ...string, maxLength: 19, pattern: "^[0-9]+$", description: "Revision from a previous result. Returns `session_changed` if the session has changed." }
 const query = { ...string, maxLength: 512, description: "Up to 16 case-insensitive literal terms, all in one message." }
 const include_tools = { type: "boolean", description: "Include tool calls and output alongside conversation and events." }
@@ -13,7 +13,7 @@ const integer = (maximum?: number, defaultValue?: number) => ({ type: "integer",
 const definitions = {
   find: {
     name: "find_sessions",
-    description: "Discover sessions by visible conversation, delegation and compaction. Returns direct links to matching evidence. To investigate tool output, select a session and use search_messages with include_tools.",
+    description: "Discover sessions by visible conversation, delegation and compaction. Returns session references and direct links to matching evidence. To investigate tool output, select a session and use search_messages with include_tools.",
     properties: {
       query: { ...query, description: "Up to 16 case-insensitive literal terms, all in one title, session ID or message." },
       repository: { ...string, description: "Normalized host/path such as `github.com/owner/repo`. Excludes sessions with unknown repository." },
@@ -104,7 +104,7 @@ export async function requestReader(archive: Archive, route: Route, given: unkno
   const request = route === "search" && timeline && !("cursor" in input) ? { ...body, timeline: true } : body
   const endpoint = route === "find" ? "discover" : route
   try {
-    const response = await archiveFetch(archive, `/v1/agent/${endpoint}`, {
+    const response = await archiveFetch(archive, `/v1/agent/${endpoint}?refs=short`, {
       method: "POST", body: JSON.stringify(request), timeout: timeoutMs ?? 5_000, signal,
       // The reader URL lets results link to the reader within the server's page budget.
       headers: { "content-type": "application/json", accept: "application/json", ...(archive.url && { "spool-reader-url": archive.url }) },

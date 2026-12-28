@@ -18,6 +18,7 @@ interface Envelope {
   upsert_messages: { id: string }[]
 }
 interface Archived {
+  ref: string
   revision: string
   info: unknown
   deleted: boolean
@@ -59,7 +60,8 @@ const proxy = Bun.serve({
 
 const quote = (value: string) => `'${value.replaceAll("'", "''")}'`
 async function archived(source: Source, id: string): Promise<Archived | undefined> {
-  const result = await stack.sql(`SELECT json_build_object('revision', revision::text, 'info', info, 'deleted', deleted_at IS NOT NULL,
+  const result = await stack.sql(`SELECT json_build_object('ref', session_ref(source_id, session_id),
+    'revision', revision::text, 'info', info, 'deleted', deleted_at IS NOT NULL,
     'messages', COALESCE((SELECT json_agg(json_build_object('payload', payload, 'xmin', xmin::text) ORDER BY position)
       FROM messages m WHERE m.source_id = s.source_id AND m.session_id = s.session_id), '[]'::json))
     FROM sessions s WHERE source_id = ${quote(source.source_id)} AND session_id = ${quote(id)}`)
@@ -111,9 +113,12 @@ try {
   assert.equal(await stack.sql(`SELECT count(*) FROM machine_presence WHERE source_id='${agy.source_id}'`), "0")
   const archive = testArchive(stack.url, source.token)
   const find = async (query: string) => JSON.parse(await requestReader(archive, "find", { query })).sessions
-  await waitFor("Antigravity search", async () => (await find("liftoff"))[0]?.session === `lab-agy/${conversation}` ? true : undefined)
+  assert.match(captured.ref, /^0\/[1-9]\d*$/)
+  const match = await waitFor("Antigravity search", async () => (await find("liftoff"))[0])
+  assert.equal(match.session, captured.ref)
+  assert.equal(match.machine, "lab-agy")
   assert.equal((await find("launchWindow")).length, 0)
-  assert.equal(JSON.parse(await requestReader(archive, "search", { session: conversation, query: "launchWindow", include_tools: true })).session, `lab-agy/${conversation}`)
+  assert.equal(JSON.parse(await requestReader(archive, "search", { session: conversation, query: "launchWindow", include_tools: true })).session, captured.ref)
   const brief = JSON.parse(await requestReader(archive, "read", { session: conversation, start: 1, end: 3, include_details: false }))
   assert.equal(brief.messages[0].text, "Check the launch sequence")
   assert.equal(brief.messages[2].text, "Ready for liftoff. 🚀")
@@ -134,7 +139,7 @@ try {
   assert.equal((await find("liftoff"))[0].status, "offline")
   const sent = await fetch(`${stack.url}/v1/delivery/message`, { method: "POST",
     headers: { authorization: `Bearer ${source.token}`, "content-type": "application/json" },
-    body: JSON.stringify({ id: Bun.randomUUIDv7(), from: id, session: conversation, text: "Must not deliver" }) })
+    body: JSON.stringify({ id: Bun.randomUUIDv7(), from: id, session: captured.ref, text: "Must not deliver" }) })
   assert.equal(sent.status, 409)
   assert.deepEqual(await sent.json(), { error: { code: "session_offline" } })
   pass("Antigravity source backfills, updates sparsely, supports search and read, and rejects delivery")
@@ -159,7 +164,7 @@ try {
   await repairLog(branch, 200)
   assert.equal((await archived(agy, conversation))?.messages.length, 3)
   assert.equal((await find("Telemetry confirmed")).length, 0)
-  await waitFor("Antigravity rewind discovery", async () => (await find("Rescheduled"))[0]?.session === `lab-agy/${conversation}` ? true : undefined)
+  await waitFor("Antigravity rewind discovery", async () => (await find("Rescheduled"))[0]?.session === captured.ref ? true : undefined)
   pass("Antigravity retains the full archive across truncation and compaction, accepts an explicit rewind")
 
   const metadataStart = records.length
@@ -249,7 +254,7 @@ try {
   const undoHit = await waitFor("staged reply is still discoverable", async () => {
     const result = JSON.parse(await requestReader(archive, "find", { query: "Synthetic answer" }, { timeline: true }))
     return result.sessions?.find((session: { session: string; revision: string }) =>
-      session.session.endsWith(`/${idB}`) && session.revision === stagedUndo.revision)?.match
+      session.session === stagedUndo.ref && session.revision === stagedUndo.revision)?.match
   }, 15_000, stack.signal)
   const undoRead = () => requestReader(archive, "read", { cursor: undoHit.read_cursor }).then(JSON.parse)
   assert.match((await undoRead()).messages[0].text, /Synthetic answer/)
@@ -294,6 +299,7 @@ try {
   const oldEndpoint = stack.url
   await stack.compose("start", "--wait", "server")
   await stack.ready()
+  archive.url = stack.url
   console.log(`Container restart endpoint: ${oldEndpoint} → ${stack.url}`)
   await converged(host, source, id)
   pass("service outage retries converge after the container restarts")
@@ -341,6 +347,8 @@ try {
   await delay(2_500)
   const purged = await archived(source, id)
   assert(purged?.deleted && purged.info === null && purged.messages.length === 0)
+  assert.equal(purged.ref, before.ref)
+  assert.equal(JSON.parse(await requestReader(archive, "read", { session: purged.ref })).error.code, "not_found")
   await converged(secondHost, second, id)
   pass("operator purge erases bodies, blocks resurrection, and leaves the other source intact")
 

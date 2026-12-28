@@ -15,6 +15,11 @@ export type DeliveryResult = { request: string; state: string; session?: string;
 type Failure = { error: { code: string; candidates?: unknown } }
 type WireCommand = { id: string; session: string; kind: string }
 
+function nativeStart(receipt: DeliveryResult) {
+  assert.match(receipt.session!, /^0\/[1-9]\d*$/)
+  return `ses_spool_${receipt.request.replaceAll("-", "")}`
+}
+
 function assertAssistantModel(transcript: SessionTransferData, model: ModelRef) {
   const assistants = transcript.messages.filter((message) => message.type === "assistant")
   assert.ok(assistants.some((message) => message.finish === "stop"), JSON.stringify(assistants))
@@ -125,12 +130,12 @@ export class DeliveryFixture {
     const { text } = await runAgent()
     const { started, sent } = JSON.parse(text) as { started: DeliveryResult; sent: DeliveryResult }
     assert.equal(started.state, "accepted")
-    assert.match(started.session!, new RegExp(`^${secondary}/ses_spool_[a-f0-9]{32}$`))
+    const id = nativeStart(started)
     assert.equal(started.url, `${this.runtime.url}/sessions/${started.session}`)
     assert.equal(await this.runtime.sql(`SELECT text IS NULL AND directory IS NULL AND model IS NULL FROM deliveries WHERE id='${started.request}'`), "t")
     const foreignStatus = await execute<Failure>(second, "spool_delivery_status", { request: started.request })
     assert.equal(foreignStatus.error.code, "not_found")
-    const id = started.session!.split("/")[1]!
+    assert.equal(await this.runtime.sql(`SELECT session_ref(source_id,session_id) FROM deliveries WHERE id='${started.request}'`), started.session!)
     assert.equal(await this.runtime.sql(`SELECT count(*) FROM sessions WHERE session_id='${id}'`), "0", "follow-up must work before archive capture")
     await waitFor("immediate follow-up acknowledged", async () => (await status(sent.request)).state === "accepted" ? true : undefined, 30_000, this.runtime.signal)
     await second.client.experimental.session.wait({ sessionID: id })
@@ -147,7 +152,7 @@ export class DeliveryFixture {
 
     const defaultStart = await start({ machine: secondary, text: "Synthetic task in the destination home." })
     assert.equal(defaultStart.state, "accepted")
-    const defaultSession = defaultStart.session!.split("/")[1]!
+    const defaultSession = nativeStart(defaultStart)
     await second.client.experimental.session.wait({ sessionID: defaultSession })
     const defaultTranscript = await second.client.experimental.session.export({ sessionID: defaultSession })
     assert.equal(defaultTranscript.info.location.directory, home)
@@ -155,7 +160,7 @@ export class DeliveryFixture {
     for (const model of [`${providerID}/${remoteModelID}`, `${providerID}/${remoteModelID}#default`]) {
       const base = await start({ machine: secondary, directory: checkout, model, text: "Synthetic task with the model's default settings." })
       assert.equal(base.state, "accepted")
-      const sessionID = base.session!.split("/")[1]!
+      const sessionID = nativeStart(base)
       await second.client.experimental.session.wait({ sessionID })
       assertAssistantModel(await second.client.experimental.session.export({ sessionID }), {
         providerID, id: remoteModelID, variant: "default",
@@ -223,6 +228,7 @@ export class DeliveryFixture {
       await waitFor("durable accepted delivery after restart", async () => (await status(request)).state === "accepted" ? true : undefined, 30_000, this.runtime.signal)
     }
     assert.deepEqual(await start(replayArgs), await status(startRequest))
+    assert.equal((await status(started.request)).session, started.session)
     assert.deepEqual(await call<DeliveryResult>("send_message", messageArgs), await status(messageRequest))
     assert.equal((await call<Failure>("start_session", { ...replayArgs, text: "Different task" })).error.code, "request_conflict")
     assert.equal((await call<Failure>("start_session", { ...replayArgs, model: `${providerID}/${remoteModelID}` })).error.code, "request_conflict")

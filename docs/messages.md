@@ -18,7 +18,7 @@ It doesn't need a session or an open window in that checkout.
    With no directory, OpenCode starts in the destination user's home.
    If the machine advertises `start_with_model`, you can also specify
    `model` as `provider/model` or `provider/model#variant`.
-3. Once OpenCode accepts the task, Spool returns the qualified session reference
+3. Once OpenCode accepts the task, Spool returns the session reference
    and reader link. Use either with `spool_send_message` immediately. The
    reader and `spool_read_messages` can show the transcript once it is captured.
 
@@ -42,7 +42,10 @@ submission; provider errors can still occur during execution.
 
 Agents use `spool_send_message`; the owner can send a message from the reader.
 It arrives as a prompt, starting the agent if idle or steering it if running.
-Agent tasks and follow-ups start with `<spool>From agent machine/session, not the user.</spool>`.
+Agent tasks and follow-ups start with a line such as
+`<spool>From agent 0/39501 on home-m4, not the user.</spool>`.
+Use `0/39501` to reply. A sender that has yet to upload its first capture can
+only receive messages if it has a recent accepted start.
 The sender can read the receiving session once Spool archives it. The owner's text is unchanged.
 Any valid source token can message an online OpenCode session.
 
@@ -69,8 +72,9 @@ The daemon uses stable OpenCode session and prompt IDs when replaying a
 command after a transient failure or a lost acknowledgement. New commands are offered before retries,
 which wait at least five seconds between offers. Outcomes are available for
 about an hour; Spool clears prompt text when a delivery ends.
-Use the original `request` and identical arguments to retry an uncertain
-submission within an hour. A fresh request ID is a new prompt or task.
+To retry an uncertain submission within an hour, reuse the original `request`
+and identical arguments, including the same spelling of the session reference.
+A fresh request ID is a new prompt or task.
 
 The reader and CLI message commands confirm queuing only. If one loses the
 response, check the target before sending again.

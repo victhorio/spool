@@ -76,22 +76,30 @@ deadline. Transcript and artifact reads use the ordinary archive read pool.
 
 ## Session references
 
-Spool keeps OpenCode session IDs and Antigravity conversation UUIDs. When
-several live sources archive the same ID, qualify it with the source's
-alias or UUID, such as `work-m5/ses_…`. Evidence results qualify the source.
-A bare ID that
-matches several sources returns `ambiguous_session` with qualified candidates,
-never an arbitrary copy. A qualified reference or cursor keeps naming its source
-even if another copy of the ID is archived later.
+Use the `session` returned by Spool, for example `0/39501`. Copy both numbers
+and the slash. The reference identifies one source and native session ID in
+this archive, even if another machine archives the same ID. Discovery reports
+the machine alias or UUID separately as `machine`. A reference can exist
+before capture. Purging a session leaves its reference reserved.
 
-Discovery links qualify the source and carry the same opaque passage token as
+Existing links, OpenCode session IDs, Antigravity conversation UUIDs, and
+references prefixed by a machine alias or source UUID still work. A bare ID
+that matches several sources returns `ambiguous_session` with qualified
+candidates. Use one of those candidates to select the right copy.
+
+The plugin and CLI request compact references automatically. Direct HTTP
+clients can append `?refs=short` to `/v1/agent/discover`, `/v1/agent/search`
+and `/v1/agent/read`. Without it, responses use native IDs for compatibility.
+Both formats work as inputs.
+
+Discovery links carry the same opaque passage token as
 `read_cursor`. Ordinary entry links name `entry` and `revision`. A stale
 citation fails instead of reopening the same ordinal in a different revision.
 Older `{url}/sessions/{reference}#{index}` links still
 refer to the latest position. Tools also accept a reader link as `session`.
-When known, `parent_session` is a source-qualified
-reference to the parent, which may not have been archived. Discovery can also
-report a separate `fork_session` for the source of copied history.
+When known, `parent_session` refers to the parent, which may not have been
+archived. Discovery can also report a separate `fork_session` for the source
+of copied history.
 
 ## Save a transcript
 
@@ -108,7 +116,8 @@ when the record has no stored rendering. The save command verifies completeness,
 order, and the stream digest before publishing the file and reports how many
 renderings lack a capture digest. A revision change, a digest mismatch, or an
 interrupted download fails the save. Rebuilding the timeline does not change
-the exported bytes.
+the exported bytes. The manifest and save receipt identify the session by
+source UUID and native ID, regardless of which reference you used.
 
 The manifest identifies `spool.transcript.v2`. Small fields are inline. A
 large field is an object `{"chunks": N}` followed by `N` JSON strings or span

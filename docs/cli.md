@@ -26,20 +26,20 @@ bun run spool find <<'JSON'
 JSON
 
 bun run spool search <<'JSON'
-{"session":"work-laptop/ses_example","query":"rollback"}
+{"session":"0/39501","query":"rollback"}
 JSON
 
 bun run spool read <<'JSON'
-{"session":"https://spool.example.com/sessions/work-laptop/ses_example#12"}
+{"session":"https://spool.example.com/sessions/0/39501#12"}
 JSON
 
 bun run spool read <<'JSON'
-{"session":"work-laptop/ses_example","start":12,"include_details":true}
+{"session":"0/39501","start":12,"include_details":true}
 JSON
 ```
 
 - `find` discovers sessions by conversation, delegation, and compaction. It
-  returns source-qualified references and direct evidence links. All fields
+  returns session references, machine names and direct evidence links. All fields
   are optional: `query`, `repository`, and `limit` (default 10, maximum 50).
 - `search` finds matches within one session. It requires `session` and `query`.
   Optional fields are `include_tools`, `revision` and `limit` (default 20,
@@ -54,7 +54,7 @@ JSON
   message 1. Supply the string `revision` from a search result to read that
   version or receive `session_changed` if the archive has moved on.
 
-`session` accepts a native ID, a source-qualified reference, or a reader link
+`session` accepts a Spool reference, a native ID, a source-qualified ID, or a reader link
 from the configured URL. For an `ambiguous_session` error, choose the right
 reference from `error.candidates`. To continue any retrieval page, call the
 same command with only `{"cursor":"…"}` using the returned `next_cursor`.
@@ -67,7 +67,7 @@ See [Agent retrieval](retrieval.md) for matching and pagination rules.
 
 ```sh
 bun run spool save <<'JSON'
-{"session":"work-laptop/ses_example","revision":"12","path":"./transcript.ndjson"}
+{"session":"0/39501","revision":"12","path":"./transcript.ndjson"}
 JSON
 ```
 
@@ -82,13 +82,14 @@ archive keeps current revisions only.
 
 ```sh
 bun run spool send <<'JSON'
-{"session":"work-laptop/ses_target","text":"Please summarize the rollback plan.","from":"ses_sender"}
+{"session":"0/39501","text":"Please summarize the rollback plan.","from":"ses_sender"}
 JSON
 ```
 
-Supply `text` as a nonempty string of at most 64 KiB. Set `from` to the actual sending session's native ID on the source that owns
-the token. Spool uses the authenticated source's name and the supplied ID
-in the prompt attribution. It checks the ID's format and trusts the caller to
+Supply `text` as a nonempty string of at most 64 KiB. Set `from` to the
+sending session's native ID on the source that owns the token. Spool names
+the authenticated source and the sender's Spool reference in the prompt.
+It checks the ID's format and trusts the caller to
 supply the correct session. If you have no sending session, use the reader
 for a message from the owner.
 

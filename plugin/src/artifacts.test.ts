@@ -25,12 +25,12 @@ async function withServer(answer: (seen: Seen) => Response, run: (url: string, s
   try { await run(server.url.origin, seen) } finally { server.stop(true) }
 }
 
-test("create sends inline content with its media type and session, and returns a link", async () => {
-  await withServer(() => Response.json({ artifact }, { status: 201 }), async (url, seen) => {
+test("create sends native provenance and returns the compact session, machine, and link", async () => {
+  await withServer(() => Response.json({ artifact: { ...artifact, session_ref: "0/3950" } }, { status: 201 }), async (url, seen) => {
     const archive = testArchive(url, "spool_v1.synthetic")
     const result = JSON.parse(await runArtifact(archive, "create", { title: "Plan", type: "markdown", content: "# Plan" }, "ses_one"))
     expect(result.artifact).toEqual({
-      id: artifact.id, title: "Plan", type: "text/markdown", revision: "1", size: 6, source: "laptop", session: "laptop/ses_one",
+      id: artifact.id, title: "Plan", type: "text/markdown", revision: "1", size: 6, source: "laptop", session: "0/3950",
       created_at: artifact.created_at, updated_at: artifact.updated_at, url: `${url}/artifacts/${artifact.id}`,
       content_url: `${url}/artifacts/${artifact.id}/content`,
     })
