@@ -7,58 +7,62 @@ priv const AGENT_BODY_BYTES: u64 = 16 * 1024
 priv struct RetrievalSession {
     source: str,
     id: str,
-    qualifier: str,
+    name: str,
+    passage_name: str,
     revision: i64,
     captured: str,
     count: i64,
-    shared: bool,
-    indexed: bool,
     parent: Option<str>,
     fork: Option<str>,
 }
 
-priv fn retrieval_session(connection: u64, reference: Reference, revision: Option<i64>, legacy: bool)
+priv enum ReferenceFormat { Compact, Qualified, Legacy }
+
+priv fn retrieval_refs(row: str, qualifier: str, format: ReferenceFormat) -> str {
+    let name = match format {
+        .Compact => return compact_refs(row),
+        .Qualified => "$qualifier||'/'||$row.session_id",
+        .Legacy => legacy_session_name(row, qualifier),
+    }
+    "$name,$qualifier||'/'||$row.parent_id,$qualifier||'/'||$row.fork_id"
+}
+
+priv fn retrieval_session(connection: u64, reference: Reference, revision: Option<i64>, timeline: bool, format: ReferenceFormat)
     -> RetrievalSession needs { Native } fails { ArchiveError, std.Malformed, std.Overflow } {
+    let qualifier = "coalesce(m.alias,m.source_id::text)"
     let result = query_on(connection, """
         $SESSION_MATCHES
-        SELECT m.source_id::text,m.session_id,coalesce(m.alias,m.source_id::text),s.revision::text,
+        SELECT m.source_id::text,m.session_id,$qualifier,s.revision::text,
           ${timestamp_sql("s.captured_at")},
           (SELECT count(*)::text FROM messages WHERE source_id=s.source_id AND session_id=s.session_id),
-          EXISTS (SELECT 1 FROM sessions other WHERE other.session_id=s.session_id
-                  AND other.source_id<>s.source_id AND other.deleted_at IS NULL)::text,
-          (s.retrieval_title IS NOT NULL)::text,s.parent_id,s.fork_id
+          (s.retrieval_title IS NOT NULL)::text,${retrieval_refs("s", qualifier, format)}
         $MATCHED_SESSION ORDER BY m.source_id
         """, reference_parameters(reference))?
     defer Native.clear(result)
     require_session_match(result)?
     let current = std.num.parse_i64(required_text(result, 0, 3)?)?
     if revision is .Some(expected) && expected != current { fail ArchiveError.RevisionChanged("$current") }
-    let indexed = required_text(result, 0, 7)? == "true"
-    if legacy && !indexed { fail ArchiveError.NotIndexed }
+    if !timeline && required_text(result, 0, 6)? != "true" { fail ArchiveError.NotIndexed }
+    let id = required_text(result, 0, 1)?
+    let source = required_text(result, 0, 0)?
+    let name = required_text(result, 0, 7)?
+    let passage_name = if format is .Compact { name.clone() } else { "$source/$id" }
     RetrievalSession {
-        source: required_text(result, 0, 0)?, id: required_text(result, 0, 1)?,
-        qualifier: required_text(result, 0, 2)?, revision: current, captured: required_text(result, 0, 4)?,
-        count: std.num.parse_i64(required_text(result, 0, 5)?)?, shared: required_text(result, 0, 6)? == "true",
-        indexed, parent: read_text(result, 0, 8)?, fork: read_text(result, 0, 9)?,
+        source: move source, id: move id, name: move name, passage_name: move passage_name,
+        revision: current, captured: required_text(result, 0, 4)?,
+        count: std.num.parse_i64(required_text(result, 0, 5)?)?,
+        parent: read_text(result, 0, 8)?, fork: if timeline { read_text(result, 0, 9)? } else { .None },
     }
 }
 
-priv fn retrieval_name(session: RetrievalSession, typed: bool) -> str {
-    if typed || session.shared { "${session.qualifier}/${session.id}" } else { session.id.clone() }
-}
-
-priv fn write_retrieval_session(mut out: std.json.Writer, session: RetrievalSession, name: str, typed: bool, reader: Option<str>) {
-    out.field_str("session", name)
-    out.field("url", reader_link(reader, name, .None))
+priv fn write_retrieval_session(mut out: std.json.Writer, session: RetrievalSession, reader: Option<str>) {
+    out.field_str("session", session.name)
+    out.field("url", reader_link(reader, session.name, .None))
     out.field_str("revision", "${session.revision}")
     out.field_str("captured_at", session.captured)
     out.field_i64("message_count", session.count)
-    out.field("parent_session", related_session(session.qualifier, session.parent))
-    if typed { out.field_opt("fork_session", related_session(session.qualifier, session.fork)) }
-}
-
-priv fn related_session(qualifier: str, id: Option<str>) -> Option<str> {
-    if id is .Some(value) { .Some("$qualifier/$value") } else { .None }
+    out.field("parent_session", session.parent)
+    out.field_opt("fork_session", session.fork)
 }
 
 priv fn reader_url(req: http.Request) -> Option<str> fails { ArchiveError } {
@@ -83,8 +87,8 @@ priv fn entry_link(reader: Option<str>, name: str, entry: str, revision: i64) ->
     .Some("$link?entry=${encode_link(entry, false)}&revision=$revision")
 }
 
-priv fn passage_link(reader: Option<str>, passage: Passage, token: str) -> Option<str> {
-    let .Some(link) = reader_link(reader, "${passage.source}/${passage.session}", .None) else { return .None }
+priv fn passage_link(reader: Option<str>, name: str, passage: Passage, token: str) -> Option<str> {
+    let .Some(link) = reader_link(reader, name, .None) else { return .None }
     .Some("$link?revision=${passage.revision}&passage=$token")
 }
 
@@ -124,7 +128,7 @@ priv fn request_revision(value: Option<str>) -> Option<i64> fails { ArchiveError
     .Some(revision)
 }
 
-priv fn write_passage_hit(mut out: std.json.Writer, reader: Option<str>, passage: Passage, entry: str, excerpt: str)
+priv fn write_passage_hit(mut out: std.json.Writer, reader: Option<str>, name: str, passage: Passage, entry: str, excerpt: str)
     fails { std.Malformed } {
     let token = encode_passage(passage)?
     out.begin_object()
@@ -134,7 +138,7 @@ priv fn write_passage_hit(mut out: std.json.Writer, reader: Option<str>, passage
     out.field("part", passage.part)
     out.field_i64("offset", passage.offset)
     out.field_str("excerpt", excerpt)
-    out.field("url", passage_link(reader, passage, token))
+    out.field("url", passage_link(reader, name, passage, token))
     out.field_str("read_cursor", token)
     out.end_object()
 }

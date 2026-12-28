@@ -96,7 +96,7 @@ priv fn transcript(reference: Reference, request: TranscriptRequest) -> Vec<str>
     }
     let header = std.json.Writer.new()
     header.begin_object()
-    write_reader_session(mut header, session, false)?
+    write_reader_session(mut header, session)?
     header.field_i64("first_index", (first ?? 0) + 1)
     if !forward && page.more && first is .Some(position) {
         header.field_str("earlier_cursor", reader_page_cursor(session, position, false)?)
@@ -135,10 +135,8 @@ priv fn reader_page_cursor(session: ReaderSession, position: i64, forward: bool)
 priv fn transcript_anchor(connection: u64, session: ReaderSession, request: TranscriptRequest) -> Option<Anchor>
     needs { Native } fails { ArchiveError, std.Malformed, std.Overflow } {
     if request.passage is .Some(p) {
-        if p.source != session.source || p.session != session.id || request.revision != .Some(p.revision) {
-            fail ArchiveError.Malformed
-        }
-        if p.revision != session.revision { fail ArchiveError.RevisionChanged("${session.revision}") }
+        if request.revision != .Some(p.revision) { fail ArchiveError.Malformed }
+        require_passage_session(p, session.source, session.id, session.revision)?
         return .Some(Anchor { index: p.index, passage: .Some(p.clone()), excerpt: passage_excerpt(connection, p)? })
     }
     if request.entry is .Some(id) {
@@ -343,7 +341,8 @@ priv fn write_prose(mut out: std.json.Writer, text: str, spans: str) fails { Arc
 priv fn write_children(mut out: std.json.Writer, connection: u64, session: ReaderSession)
     needs { Native } fails { ArchiveError, std.Malformed } {
     let result = query_on(connection, """
-        SELECT session_id,retrieval_title, CASE WHEN nullif(btrim(retrieval_title),'') IS NULL THEN info::text END
+        SELECT session_id,retrieval_title, CASE WHEN nullif(btrim(retrieval_title),'') IS NULL THEN info::text END,
+          session_ref(source_id,session_id)
         FROM sessions WHERE source_id=$1::uuid AND parent_id=$2 AND deleted_at IS NULL AND session_id<>$2
         ORDER BY received_at DESC,session_id LIMIT 9
         """, [session.source.clone(), session.id.clone()])?
@@ -365,7 +364,7 @@ priv fn write_children(mut out: std.json.Writer, connection: u64, session: Reade
         }
         if title is .Some(value) && value.trim().is_empty() { title = .None }
         out.begin_object()
-        out.field_str("session", "${session.qualifier}/$id")
+        out.field_str("session", required_text(result, row, 3)?)
         out.field_str("title", title ?? id)
         out.end_object()
     }

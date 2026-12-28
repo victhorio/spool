@@ -64,7 +64,7 @@ priv fn put_optional_string(mut out: std.bytes.Bytes, text: Option<str>) {
     } else { out.push_byte(0) }
 }
 
-priv fn discover(request: DiscoverRequest, reader: Option<str>) -> str
+priv fn discover(request: DiscoverRequest, reader: Option<str>, format: ReferenceFormat) -> str
     needs { Native, Database } fails { ArchiveError, std.Malformed, std.Overflow } {
     let limit = request.input.limit ?? 10
     if limit == 0 || limit > 50 { fail ArchiveError.Malformed }
@@ -79,7 +79,7 @@ priv fn discover(request: DiscoverRequest, reader: Option<str>) -> str
     defer Database.release(connection)
     begin_search(connection)?
     let prefix = discover_header(connection)?
-    let result = discover_rows(connection, request, terms, limit)?
+    let result = discover_rows(connection, request, terms, limit, format)?
     defer Native.clear(result)
     execute_on(connection, "COMMIT")?
 
@@ -89,7 +89,7 @@ priv fn discover(request: DiscoverRequest, reader: Option<str>) -> str
     let next: Option<str> = .None
     for i in 0..Native.rows(result).to_u64() {
         if i == limit { next = move last; break }
-        let (fragment, key) = discovered_session(result, i.to_i32(), reader)?
+        let (fragment, key) = discovered_session(result, i.to_i32(), reader, format)?
         let cursor = discover_cursor(request.input, key)?
         if page_cost(prefix, size + fragment.len(), i + 1, .Some(cursor.clone())) > AGENT_PAGE_BYTES {
             next = move last
@@ -115,15 +115,15 @@ priv fn discover_header(connection: u64) -> str needs { Native } fails { Archive
     "{\"coverage\":{\"total_sessions\":$total,\"indexed_sessions\":$indexed,\"unassigned_repository_sessions\":$unknown},\"sessions\":["
 }
 
-priv fn discover_rows(connection: u64, request: DiscoverRequest, terms: Vec<str>, limit: u64) -> u64
+priv fn discover_rows(connection: u64, request: DiscoverRequest, terms: Vec<str>, limit: u64, format: ReferenceFormat) -> u64
     needs { Native } fails { ArchiveError, std.Malformed } {
     if only_short_terms(terms) {
         let size = std.num.min(3 * (limit + 1), 200)
-        let result = discover_query(connection, request, terms, limit, size)?
+        let result = discover_query(connection, request, terms, limit, size, format)?
         if Native.rows(result).to_u64() > limit { return result }
         Native.clear(result)
     }
-    discover_query(connection, request, terms, limit, 0)?
+    discover_query(connection, request, terms, limit, 0, format)?
 }
 
 priv fn only_short_terms(terms: [str]) -> bool {
@@ -139,7 +139,7 @@ priv fn only_short_terms(terms: [str]) -> bool {
 
 priv const DISCOVERY_ORDER: str = "score DESC,activity DESC,source_id DESC,session_id DESC"
 
-priv fn discover_query(connection: u64, request: DiscoverRequest, terms: Vec<str>, limit: u64, probe: u64)
+priv fn discover_query(connection: u64, request: DiscoverRequest, terms: Vec<str>, limit: u64, probe: u64, format: ReferenceFormat)
     -> u64 needs { Native } fails { ArchiveError, std.Malformed } {
     let repo = if request.input.repository is .Some(value) { value.clone() } else { "" }
     let params: Vec<str> = ["${limit + 1}", move repo]
@@ -165,7 +165,8 @@ priv fn discover_query(connection: u64, request: DiscoverRequest, terms: Vec<str
     let live = "s.deleted_at IS NULL AND (nullif($2,'') IS NULL OR s.repository=$2)"
     let after = "(nullif($5,'') IS NULL OR (score,activity,source_id,session_id)<($3::int,$4::bigint,nullif($5,'')::uuid,$6))"
     let columns = """
-        SELECT p.source_id::text,p.session_id,p.qualifier,p.parent_id,p.fork_id,p.revision::text,p.repository,
+        SELECT p.source_id::text,p.session_id,p.qualifier,${retrieval_refs("p", "p.qualifier", format)},
+          p.revision::text,p.repository,
           p.captured,p.title,p.activity::text,p.status,p.score::text,
           (SELECT count(*)::text FROM messages m WHERE m.source_id=p.source_id AND m.session_id=p.session_id)
         """
@@ -187,6 +188,11 @@ priv fn discover_query(connection: u64, request: DiscoverRequest, terms: Vec<str
         title_match.push(" AND s.archive_title ILIKE $slot")
         id_match.push(" AND s.session_id ILIKE $slot")
         text_match.push(" AND t.discovery_text ILIKE $slot")
+    }
+    if terms.len() == 1 && terms[0].contains("/") {
+        params.push(terms[0].clone())
+        let exact = matches_ref("$mark${params.len()}")
+        id_match = "($id_match) OR $exact"
     }
     let metadata = "(($title_match) OR ($id_match))"
     let score = "CASE WHEN $metadata THEN 2 ELSE 1 END AS score"
@@ -234,41 +240,43 @@ priv fn discover_query(connection: u64, request: DiscoverRequest, terms: Vec<str
         """, params)?
 }
 
-priv fn discovered_session(result: u64, row: i32, reader: Option<str>) -> (str, DiscoverKey)
+priv fn discovered_session(result: u64, row: i32, reader: Option<str>, format: ReferenceFormat) -> (str, DiscoverKey)
     needs { Native } fails { ArchiveError, std.Malformed, std.Overflow } {
     let source = required_text(result, row, 0)?
     let id = required_text(result, row, 1)?
     let qualifier = required_text(result, row, 2)?
-    let name = "$qualifier/$id"
-    let revision = required_text(result, row, 5)?
+    let name = required_text(result, row, 3)?
+    let revision = required_text(result, row, 6)?
     let out = std.json.Writer.new()
     out.begin_object()
     out.field_str("session", name)
+    if format is .Compact { out.field_str("machine", qualifier) }
     out.field("url", reader_link(reader, name, .None))
-    let title = required_text(result, row, 8)?
+    let title = required_text(result, row, 9)?
     let end: u64 = 0
     for _ in 0..512 {
         if end == title.len() { break }
         end += std.text.decode_char(title, end).len
     }
     out.field_str("title", title[0..end])
-    out.field("repository", read_text(result, row, 6)?)
+    out.field("repository", read_text(result, row, 7)?)
     out.field_str("revision", revision)
-    out.field("parent_session", related_session(qualifier, read_text(result, row, 3)?))
-    out.field_opt("fork_session", related_session(qualifier, read_text(result, row, 4)?))
-    out.field_str("captured_at", required_text(result, row, 7)?)
-    out.field_i64("message_count", std.num.parse_i64(required_text(result, row, 12)?)?)
-    out.field_str("status", required_text(result, row, 10)?)
+    out.field("parent_session", read_text(result, row, 4)?)
+    out.field_opt("fork_session", read_text(result, row, 5)?)
+    out.field_str("captured_at", required_text(result, row, 8)?)
+    out.field_i64("message_count", std.num.parse_i64(required_text(result, row, 13)?)?)
+    out.field_str("status", required_text(result, row, 11)?)
     out.key("match")
-    if read_text(result, row, 13)? is .Some(excerpt) && read_cell(result, row, 18) is .Some(hash) {
-        let part: Option<i64> = if read_text(result, row, 16)? is .Some(value) { .Some(std.num.parse_i64(value)?) } else { .None }
+    if read_text(result, row, 14)? is .Some(excerpt) && read_cell(result, row, 19) is .Some(hash) {
+        let part: Option<i64> = if read_text(result, row, 17)? is .Some(value) { .Some(std.num.parse_i64(value)?) } else { .None }
         let passage = Passage { source: source.clone(), session: id.clone(), revision: std.num.parse_i64(revision)?,
-            kind: required_text(result, row, 14)?, index: std.num.parse_i64(required_text(result, row, 15)?)?,
-            part, offset: std.num.parse_i64(required_text(result, row, 17)?)?, fingerprint: hash.clone() }
-        write_passage_hit(mut out, reader, passage, required_text(result, row, 19)?, excerpt)?
+            kind: required_text(result, row, 15)?, index: std.num.parse_i64(required_text(result, row, 16)?)?,
+            part, offset: std.num.parse_i64(required_text(result, row, 18)?)?, fingerprint: hash.clone() }
+        let passage_name = if format is .Compact { name.clone() } else { "$source/$id" }
+        write_passage_hit(mut out, reader, passage_name, passage, required_text(result, row, 20)?, excerpt)?
     } else { out.null() }
     out.end_object()
     (std.json.Writer.finish(move out), DiscoverKey { source: move source, id: move id,
-        score: std.num.parse_i64(required_text(result, row, 11)?)?,
-        activity: std.num.parse_i64(required_text(result, row, 9)?)? })
+        score: std.num.parse_i64(required_text(result, row, 12)?)?,
+        activity: std.num.parse_i64(required_text(result, row, 10)?)? })
 }

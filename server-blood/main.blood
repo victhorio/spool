@@ -37,11 +37,11 @@ pub fn main() -> u8 {
             usage()
             return 2
         }
-        if !valid_source(args[1]) || !valid_id(args[2]) || !valid_revision(args[3]) {
+        if !valid_source(args[1]) || !valid_id(args[2]) || !positive_decimal(args[3]) {
             std.sys.Stdio.eprintln("spool-archive: expected a source UUID, session ID, and positive revision")
             return 2
         }
-        let reference = Reference { source: args[1].clone(), id: args[2].clone() }
+        let reference = Reference.Source { source: args[1].clone(), id: args[2].clone() }
         run_export(url, reference, args[3]) catch {
             ArchiveError.Database => { std.sys.Stdio.eprintln("spool-archive: database unavailable"); 1 }
             ArchiveError.Missing => { std.sys.Stdio.eprintln("spool-archive: session not found"); 1 }

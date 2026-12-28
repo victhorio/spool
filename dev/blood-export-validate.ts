@@ -413,6 +413,11 @@ try {
   }
   const sessionRoute = `/api/sessions/${source.source_id}/${encodeURIComponent(session)}`
   const rawPage = await readJson(`${sessionRoute}?limit=3`)
+  const compact = rawPage.session
+  assert.match(compact, /^0\/[1-9]\d*$/)
+  const compactExport = await candidate.fetch(`/v1/transcript-export?${new URLSearchParams({ session: compact, revision })}`, {})
+  assert.equal(compactExport.status, 200)
+  assert.equal(await compactExport.text(), await Bun.file(download).text())
   assert(rawPage.earlier_cursor)
   assert.equal(rawPage.messages.at(-2).id, "packed")
   const previousPage = await readJson(`${sessionRoute}?limit=3&cursor=${rawPage.earlier_cursor}`)
@@ -431,6 +436,7 @@ try {
   const passage = listing.sessions[0].hit.passage
   const fromPassage = await readJson(`${sessionRoute}?view=timeline&revision=${revision}&passage=${passage}`)
   assert.equal(fromPassage.anchor_passage.excerpt, "Packed passage 雪")
+  assert.deepEqual(await readJson(`/api/sessions/${compact}?view=timeline&revision=${revision}&passage=${passage}`), fromPassage)
   console.log("PASS original, conversation and timeline reads preserve entry links, passage links and cursors")
 
   const laterSession = "reader-second-fixture"
@@ -465,19 +471,38 @@ try {
     return response.json()
   }
   await stack.sql(`UPDATE sessions SET retrieval_title='Verified export' WHERE session_id='${session}'`)
-  const legacySearch = await readAgent("search", { session: reference, revision, query: "packed rendering" })
+  // Reference spelling is independent of the content projection. The stored
+  // rendering and the timeline deliberately disagree on this message.
+  const renderingQuery = { session: reference, revision, query: packedText }
+  const legacySearch = await readAgent("search", renderingQuery)
+  assert.equal(legacySearch.session, session)
   assert.equal(legacySearch.matches[0].index, bodyOrder.length + 1)
+  const shortRendering = await readAgent("search?refs=short", renderingQuery)
+  assert.equal(shortRendering.session, compact)
+  assert.deepEqual(shortRendering.matches, [{
+    ...legacySearch.matches[0], url: `${readerUrl}/sessions/${compact}#${bodyOrder.length + 1}`,
+  }])
   await stack.sql(`UPDATE timeline_entries SET role='user', items='[{"kind":"speech","text":"Earlier packed passage 雪"}]',
     discovery_text='Earlier packed passage 雪' WHERE message_id='raw-38'`)
   const searchPage = await readAgent("search", { session: reference, revision, query: "packed 雪", timeline: true, limit: 1 })
   assert.equal(searchPage.matches[0].read_cursor, passage)
+  const shortSearch = await readAgent("search?refs=short", { session: compact, revision, query: "packed 雪", timeline: true, limit: 1 })
+  assert.equal(shortSearch.session, compact)
+  assert.equal(shortSearch.matches[0].url, searchPage.matches[0].url.replace(`/sessions/${reference}?`, `/sessions/${compact}?`))
+  assert.equal(shortSearch.matches[0].read_cursor, passage)
+  assert.equal(shortSearch.next_cursor, searchPage.next_cursor)
   assert(searchPage.next_cursor)
-  const searchNext = await readAgent("search", { cursor: searchPage.next_cursor })
+  const searchNext = await readAgent("search?refs=short", { cursor: searchPage.next_cursor })
+  assert.equal(searchNext.session, compact)
   assert.equal(searchNext.matches[0].entry, "raw-38")
   console.log("PASS scoped reader and agent searches preserve matches, coverage, links, and continuations")
 
   const packedRead = await readAgent("read", { cursor: legacySearch.matches[0].read_cursor })
   assert.equal(packedRead.messages[0].text, packedText)
+  const shortRead = await readAgent("read?refs=short", { cursor: legacySearch.matches[0].read_cursor })
+  assert.equal(shortRead.session, compact)
+  assert.equal(shortRead.messages[0].text, packedText)
+  assert.equal(shortRead.messages[0].url, shortRendering.matches[0].url)
   const hitRead = await readAgent("read", { cursor: passage })
   assert.equal(hitRead.messages[0].text, "Packed passage 雪")
   const typedRead = await readAgent("read", {
@@ -1127,7 +1152,7 @@ try {
       headers: { "cf-access-jwt-assertion": tlsAccess.assertion }, signal: stack.signal,
     })
     assert.equal(child.status, 200, await child.clone().text())
-    assert.equal((await child.json()).parent_session.split("/").at(-1), session)
+    assert.equal((await child.json()).parent_session, compact)
     const wrongIssuer = await fetch(`${imageUrl}/api/sessions`, { headers: readerHeaders, signal: stack.signal })
     assert.equal(wrongIssuer.status, 403)
     const homepage = await fetch(`${imageUrl}/`, { headers: { "cf-access-jwt-assertion": tlsAccess.assertion }, signal: stack.signal })

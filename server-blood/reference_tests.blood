@@ -1,0 +1,14 @@
+namespace spool_archive
+
+test "compact addresses are canonical and never shadow native keys" {
+    for value in ["0/11", "2147483647/9223372036854775807"] {
+        assert reference_parameters(parse_reference(value)?) == ["", "", "", value.clone()]
+    }
+    for value in ["00/11", "+1/11", "1/0", "1/011", "1/11/1", "1/11\n",
+                  "2147483648/11", "1/9223372036854775808"] {
+        let result: Option<Reference> = try parse_reference(value)
+        assert result.is_none()
+    }
+    assert reference_parameters(parse_reference("11")?) == ["11", "", "", ""]
+    assert reference_parameters(parse_reference("home/0/11")?) == ["0/11", "", "home", ""]
+}

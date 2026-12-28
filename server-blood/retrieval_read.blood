@@ -53,28 +53,31 @@ priv fn read_range(body: str) -> ReadRange fails { ArchiveError, std.Malformed }
 
 priv fn initial_range(input: ReadInput, details: Option<bool>) -> ReadRange fails { ArchiveError, std.Malformed } {
     let revision = request_revision(input.revision)?
+    let reference = parse_reference(input.session)?
     if input.passage is .Some(token) {
         let p = decode_passage(token)?
-        if input.session != "${p.source}/${p.session}" || revision != .Some(p.revision) || input.entry.is_some() ||
+        if revision != .Some(p.revision) || input.entry.is_some() ||
             input.start.is_some() || input.end.is_some() || details == .Some(true) { fail ArchiveError.Malformed }
-        return passage_range(p)
+        return passage_range(move reference, p)
     }
     if input.entry is .Some(id) && (!valid_id(id) || revision.is_none() || input.start.is_some() || input.end.is_some()) {
         fail ArchiveError.Malformed
     }
     let start = input.start ?? 1
-    ReadRange { reference: parse_reference(input.session)?, revision, start, end: input.end ?? start,
+    ReadRange { reference: move reference, revision, start, end: input.end ?? start,
         timeline: input.timeline || input.entry.is_some(), details: input.include_details, entry: input.entry.clone() }
 }
 
-priv fn passage_range(passage: Passage) -> ReadRange {
-    ReadRange { reference: Reference { source: passage.source.clone(), id: passage.session.clone() },
-        revision: .Some(passage.revision), start: passage.index, end: passage.index, offset: passage.offset,
+priv fn passage_range(move reference: Reference, passage: Passage) -> ReadRange {
+    ReadRange { reference: move reference, start: passage.index, end: passage.index, offset: passage.offset,
         timeline: true, passage: .Some(passage.clone()) }
 }
 
 priv fn continued_range(token: str) -> ReadRange fails { ArchiveError, std.Malformed } {
-    if token.starts_with("p.") { return passage_range(decode_passage(token)?) }
+    if token.starts_with("p.") {
+        let p = decode_passage(token)?
+        return passage_range(.Source { source: p.source.clone(), id: p.session.clone() }, p)
+    }
     let bytes = cursor_bytes(token)?
     let at: u64 = 1
     let kind = take_varint(bytes, mut at)?
@@ -97,7 +100,7 @@ priv fn continued_range(token: str) -> ReadRange fails { ArchiveError, std.Malfo
     }
     if at != bytes.len() { fail ArchiveError.Malformed }
     if kind == 5 && offset != 0 { fail ArchiveError.PassageChanged }
-    ReadRange { reference: Reference { source: move source, id: move id }, revision: .Some(pin),
+    ReadRange { reference: .Source { source: move source, id: move id }, revision: .Some(pin),
         start, end, offset, timeline: typed, details, fingerprint: move fingerprint }
 }
 
@@ -139,32 +142,32 @@ priv fn write_read_cursor(mut out: std.bytes.Bytes, session: RetrievalSession, k
     put_varint(mut out, bind.zigzag(offset))
 }
 
-priv fn read_messages(range: ReadRange, reader: Option<str>) -> str
+priv fn read_messages(range: ReadRange, reader: Option<str>, format: ReferenceFormat) -> str
     needs { Native, Database } fails { ArchiveError, std.Malformed, std.Overflow, std.json.Bad } {
     let connection = Database.acquire()?
     defer Database.release(connection)
     execute_on(connection, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")?
-    let session = retrieval_session(connection, range.reference, range.revision, !range.timeline)?
+    let session = retrieval_session(connection, range.reference, range.revision, range.timeline, format)?
     let selected = range.clone()
     if range.entry is .Some(id) {
         selected.start = entry_index(connection, session.source, session.id, id)?
         selected.end = selected.start
     }
     selected.end = std.num.min(selected.end, session.count)
-    let name = retrieval_name(session, range.timeline)
     let header = std.json.Writer.new()
     header.begin_object()
-    write_retrieval_session(mut header, session, name, range.timeline, reader)
+    write_retrieval_session(mut header, session, reader)
     header.end_object()
     let fields = std.json.Writer.finish(move header)
     let prefix = "${fields[0..fields.len() - 1]},\"messages\":["
     if range.passage is .Some(passage) {
+        require_passage_session(passage, session.source, session.id, session.revision)?
         let body = read_passage(connection, passage, AGENT_PAGE_BYTES)?
         execute_on(connection, "COMMIT")?
         let .Some(role) = body.role else { fail ArchiveError.NotIndexed }
         let chunk = ReadChunk { position: range.start - 1, id: body.entry.clone(), role: role.clone(),
             text: utf8_page(body.bytes)?, total: body.total, fingerprint: .None, activity: [] }
-        let .Some((entry, cursor, _)) = fit_read_chunk(prefix, 0, 0, session, name, selected, chunk, reader)?
+        let .Some((entry, cursor, _)) = fit_read_chunk(prefix, 0, 0, session, selected, chunk, reader)?
             else { fail ArchiveError.ResponseTooLarge }
         return finish_agent_page(prefix, [move entry], cursor)
     }
@@ -178,7 +181,7 @@ priv fn read_messages(range: ReadRange, reader: Option<str>) -> str
     let next: Option<str> = .None
     for i in 0..Native.rows(result).to_u64() {
         let .Some(chunk) = decode_read_row(result, i.to_i32(), selected, mut remaining)? else { break }
-        if fit_read_chunk(prefix, size, i, session, name, selected, chunk, reader)? is .Some((entry, cursor, partial)) {
+        if fit_read_chunk(prefix, size, i, session, selected, chunk, reader)? is .Some((entry, cursor, partial)) {
             size += entry.len()
             rows.push(entry.clone())
             next = cursor.clone()
@@ -311,7 +314,7 @@ priv fn decode_read_row(result: u64, row: i32, range: ReadRange, mut remaining: 
         text: move text, total, fingerprint: move fingerprint, activity: move activity })
 }
 
-priv fn fit_read_chunk(prefix: str, size: u64, count: u64, session: RetrievalSession, name: str, range: ReadRange,
+priv fn fit_read_chunk(prefix: str, size: u64, count: u64, session: RetrievalSession, range: ReadRange,
     chunk: ReadChunk, reader: Option<str>) -> Option<(str, Option<str>, bool)>
     fails { ArchiveError, std.Malformed, std.json.Bad } {
     let index = chunk.position + 1
@@ -320,10 +323,10 @@ priv fn fit_read_chunk(prefix: str, size: u64, count: u64, session: RetrievalSes
     fields.begin_object()
     fields.field_i64("index", index)
     let url = if range.passage is .Some(p) {
-        passage_link(reader, p, encode_passage(p)?)
+        passage_link(reader, session.passage_name, p, encode_passage(p)?)
     } else if range.timeline {
-        entry_link(reader, name, chunk.id, session.revision)
-    } else { reader_link(reader, name, .Some(index)) }
+        entry_link(reader, session.name, chunk.id, session.revision)
+    } else { reader_link(reader, session.name, .Some(index)) }
     fields.field("url", url)
     fields.field_str("id", chunk.id)
     fields.field_str("role", chunk.role)

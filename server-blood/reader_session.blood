@@ -3,14 +3,14 @@ namespace spool_archive
 priv struct ReaderSession {
     source: str,
     id: str,
-    qualifier: str,
+    reference: str,
     label: str,
     revision: i64,
     info: str,
     received: str,
     status: str,
-    shared: bool,
     parent: Option<str>,
+    fork: Option<str>,
 }
 
 priv const SESSION_STATUS: str = """
@@ -34,9 +34,7 @@ priv fn timestamp_sql(column: str) -> str {
 priv fn reader_columns() -> str {
     let received = timestamp_sql("s.received_at")
     """
-    src.label,s.revision::text,s.info::text,$received,$SESSION_STATUS,
-    EXISTS (SELECT 1 FROM sessions other WHERE other.session_id=s.session_id
-            AND other.source_id<>s.source_id AND other.deleted_at IS NULL)::text,s.parent_id
+    src.label,s.revision::text,s.info::text,$received,$SESSION_STATUS,${compact_refs("s")}
     """
 }
 
@@ -58,29 +56,24 @@ priv fn read_reader_session(result: u64, row: i32) -> ReaderSession
     ReaderSession {
         source: required_text(result, row, 0)?,
         id: required_text(result, row, 1)?,
-        qualifier: required_text(result, row, 2)?,
+        reference: required_text(result, row, 8)?,
         label: required_text(result, row, 3)?,
         revision: std.num.parse_i64(required_text(result, row, 4)?)?,
         info: required_text(result, row, 5)?,
         received: required_text(result, row, 6)?,
         status: required_text(result, row, 7)?,
-        shared: required_text(result, row, 8)? == "true",
         parent: read_text(result, row, 9)?,
+        fork: read_text(result, row, 10)?,
     }
 }
 
-priv fn write_reader_session(mut writer: std.json.Writer, session: ReaderSession, qualify: bool) fails { std.json.Bad } {
+priv fn write_reader_session(mut writer: std.json.Writer, session: ReaderSession) fails { std.json.Bad } {
     writer.field_str("source_id", session.source)
     writer.field_str("source_label", session.label)
     writer.field_str("session_id", session.id)
-    let name = if session.shared || qualify { "${session.qualifier}/${session.id}" } else { session.id.clone() }
-    writer.field_str("session", name)
-    if session.parent is .Some(id) {
-        writer.field_str("parent_session", "${session.qualifier}/$id")
-    }
-    if session_fork(session.info, session.id) is .Some(id) {
-        writer.field_str("fork_session", "${session.qualifier}/$id")
-    }
+    writer.field_str("session", session.reference)
+    writer.field_opt("parent_session", session.parent)
+    writer.field_opt("fork_session", session.fork)
     writer.field_str("revision", "${session.revision}")
     writer.field_raw("info", session.info)?
     writer.field_str("received_at", session.received)

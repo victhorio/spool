@@ -145,16 +145,16 @@ priv fn validate_start_options(directory: Option<str>, model: Option<str>) fails
 priv fn delivery_target(reference: Reference) -> (str, str, str)
     needs { Native, Database } fails { ArchiveError, std.Malformed } {
     let rows = query("""
-        WITH addresses AS (
-          SELECT source_id,session_id,format FROM sessions WHERE session_id=$1 AND deleted_at IS NULL
+        WITH $SESSION_ADDRESS
+        SELECT s.source_id::text,s.session_id,coalesce(src.alias,s.source_id::text),$SESSION_STATUS
+        FROM address a CROSS JOIN LATERAL (
+          SELECT source_id,session_id,format FROM sessions WHERE session_id=a.session_id AND deleted_at IS NULL
           UNION ALL
           SELECT d.source_id,d.session_id,'opencode.v2' FROM deliveries d
-          WHERE d.session_id=$1 AND d.kind='start' AND d.outcome='accepted' AND d.created_at>now()-$RECEIPT_AGE
-            AND NOT EXISTS (SELECT 1 FROM sessions a WHERE a.source_id=d.source_id AND a.session_id=d.session_id)
-        )
-        SELECT s.source_id::text,s.session_id,coalesce(src.alias,s.source_id::text),$SESSION_STATUS
-        FROM addresses s JOIN sources src ON src.id=s.source_id
-        WHERE (($2='' AND $3='') OR s.source_id=nullif($2,'')::uuid OR src.alias=nullif($3,''))
+          WHERE d.session_id=a.session_id AND d.kind='start' AND d.outcome='accepted' AND d.created_at>now()-$RECEIPT_AGE
+            AND NOT EXISTS (SELECT 1 FROM sessions existing WHERE (existing.source_id,existing.session_id)=(d.source_id,d.session_id))
+        ) s JOIN sources src ON src.id=s.source_id
+        WHERE (a.source_id IS NULL OR s.source_id=a.source_id) AND (a.alias IS NULL OR src.alias=a.alias)
         ORDER BY s.source_id LIMIT 11
         """, reference_parameters(reference))?
     defer Native.clear(rows)

@@ -390,15 +390,15 @@ priv fn archive_request(req: http.Request, meta: http.RequestMeta, epoch: u32, c
     }
     if meta.route_id == AGENT_SEARCH {
         let input = search_from_agent(agent_body(req)?)?
-        return .Reply(json_response(200, search_messages(input, reader_url(req)?, false)?))
+        return .Reply(json_response(200, search_messages(input, reader_url(req)?, agent_refs(req, input.timeline))?))
     }
     if meta.route_id == AGENT_READ {
         let range = read_range(agent_body(req)?)?
-        return .Reply(json_response(200, read_messages(range, reader_url(req)?)?))
+        return .Reply(json_response(200, read_messages(range, reader_url(req)?, agent_refs(req, range.timeline))?))
     }
     if meta.route_id == AGENT_DISCOVER {
         let input = discover_request(agent_body(req)?)?
-        return .Reply(json_response(200, discover(input, reader_url(req)?)?))
+        return .Reply(json_response(200, discover(input, reader_url(req)?, agent_refs(req))?))
     }
     let query = std.bytes.to_str(req.query()) catch { _ => fail ArchiveError.Malformed }
     let pairs = http.Form.parse(query)
@@ -421,7 +421,7 @@ priv fn archive_request(req: http.Request, meta: http.RequestMeta, epoch: u32, c
     if meta.route_id == SYNC_INVENTORY { return .Reply(json_response(200, sync_inventory(source, pairs)?)) }
     if meta.route_id == READER_SEARCH {
         let input = search_from_reader(pairs)?
-        return .Reply(json_response(200, search_messages(input, .Some(""), true)?))
+        return .Reply(json_response(200, search_messages(input, .Some(""), .Compact)?))
     }
     if meta.route_id == READER_ARTIFACT_CONTENT {
         return reader_artifact_response(req, meta, route_param(req, 0)?)?
@@ -478,6 +478,14 @@ priv fn route_param(req: http.Request, index: u64) -> str fails { ArchiveError, 
 
 priv fn agent_body(req: http.Request) -> str fails { ArchiveError, std.Malformed } {
     json_body(req, AGENT_BODY_BYTES)?
+}
+
+// Before compact references, discovery and timeline responses always
+// qualified native IDs. Older reads and searches qualified only ambiguous IDs.
+priv fn agent_refs(req: http.Request, timeline: bool = true) -> ReferenceFormat {
+    let query = std.bytes.to_str(req.query()) ?? ""
+    if query.split("&").contains("refs=short") { return .Compact }
+    if timeline { .Qualified } else { .Legacy }
 }
 
 priv fn json_body(req: http.Request, limit: u64) -> str fails { ArchiveError, std.Malformed } {

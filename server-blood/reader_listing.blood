@@ -89,10 +89,11 @@ priv fn rank_inventory(connection: u64, source: str, after: Option<SessionOrder>
         Native.clear(query_on(connection, """
         DECLARE reader_inventory NO SCROLL CURSOR FOR
         SELECT s.source_id::text,s.session_id,src.label,s.info::text,
-          coalesce(s.archive_activity,floor(extract(epoch FROM s.received_at)*1000)::bigint)::text
+          coalesce(s.archive_activity,floor(extract(epoch FROM s.received_at)*1000)::bigint)::text,
+          (${matches_ref("$2")})::text
         FROM sessions s JOIN sources src ON src.id=s.source_id
         WHERE s.deleted_at IS NULL AND (nullif($1,'') IS NULL OR s.source_id=nullif($1,'')::uuid)
-        """, [source.clone()])?)
+        """, [source.clone(), search.clone()])?)
     }
     let ranked: Vec<RankedSession> = []
     let recent = std.BinaryHeap.with_capacity<std.Reverse<SessionOrder>>(count)
@@ -113,7 +114,8 @@ priv fn rank_inventory(connection: u64, source: str, after: Option<SessionOrder>
                 id: move id,
             }
             if after is .Some(cursor) && key.cmp(cursor) != .Less { continue }
-            let matched = search.is_empty() || metadata_matches(info ?? "", key.id, required_text(rows, row, 2)?, search, folded)
+            let matched = search.is_empty() || read_text(rows, row, 5)? == .Some("true") ||
+                metadata_matches(info ?? "", key.id, required_text(rows, row, 2)?, search, folded)
             if !terms.is_empty() {
                 ranked.push(RankedSession { key: move key, metadata: matched })
             } else if matched {
@@ -163,17 +165,17 @@ priv fn listing_page(connection: u64, source: str, inventory: [RankedSession], t
     for i in 0..std.num.min(n, limit) {
         let row = i.to_i32()
         let session = read_reader_session(result, row)?
-        let excerpt = read_text(result, row, 11)?
+        let excerpt = read_text(result, row, 12)?
         let out = std.json.Writer.new()
         out.begin_object()
-        write_reader_session(mut out, session, excerpt.is_some())?
+        write_reader_session(mut out, session)?
         if excerpt is .Some(text) { write_list_hit(mut out, result, row, session, text)? }
         out.end_object()
         if i != 0 { fragments.push(",") }
         fragments.push(std.json.Writer.finish(move out))
         if n > limit && i + 1 == limit {
             cursor = .Some(encode_session_cursor(SessionOrder {
-                activity: std.num.parse_i64(required_text(result, row, 10)?)?,
+                activity: std.num.parse_i64(required_text(result, row, 11)?)?,
                 source: session.source.clone(), id: session.id.clone(),
             })?)
         }
@@ -204,13 +206,13 @@ priv fn listing_page(connection: u64, source: str, inventory: [RankedSession], t
 
 priv fn write_list_hit(mut out: std.json.Writer, result: u64, row: i32, session: ReaderSession, excerpt: str)
     needs { Native } fails { ArchiveError, std.Malformed, std.Overflow } {
-    let .Some(fingerprint) = read_cell(result, row, 16) else { fail ArchiveError.InvalidEvidence }
+    let .Some(fingerprint) = read_cell(result, row, 17) else { fail ArchiveError.InvalidEvidence }
     if fingerprint.len() != 32 { fail ArchiveError.InvalidEvidence }
-    let part: Option<i64> = if read_text(result, row, 14)? is .Some(value) { .Some(std.num.parse_i64(value)?) } else { .None }
+    let part: Option<i64> = if read_text(result, row, 15)? is .Some(value) { .Some(std.num.parse_i64(value)?) } else { .None }
     let passage = Passage {
         source: session.source.clone(), session: session.id.clone(), revision: session.revision,
-        kind: required_text(result, row, 12)?, index: std.num.parse_i64(required_text(result, row, 13)?)?,
-        part, offset: std.num.parse_i64(required_text(result, row, 15)?)?, fingerprint: move fingerprint,
+        kind: required_text(result, row, 13)?, index: std.num.parse_i64(required_text(result, row, 14)?)?,
+        part, offset: std.num.parse_i64(required_text(result, row, 16)?)?, fingerprint: move fingerprint,
     }
     out.key("hit")
     out.begin_object()

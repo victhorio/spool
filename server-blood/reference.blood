@@ -1,16 +1,29 @@
 namespace spool_archive
 
-priv struct Reference {
-    id: str,
-    source: str = "",
-    alias: str = "",
+priv enum Reference {
+    Compact(str),
+    Native(str),
+    Source { source: str, id: str },
+    Alias { alias: str, id: str },
 }
 
+// A reservation names a native key. Archive and delivery apply their own
+// visibility rules, including the interval between a start and first capture.
+priv const SESSION_ADDRESS: str = """
+    address AS (
+      SELECT $1::text AS session_id, nullif($2,'')::uuid AS source_id, nullif($3,'') AS alias
+      WHERE $4=''
+      UNION ALL
+      SELECT session_id, source_id, NULL FROM session_refs WHERE $4<>'' AND ref=$4
+    )
+    """
+
 priv const SESSION_MATCHES: str = """
-    WITH matches AS MATERIALIZED (
-      SELECT s.source_id, s.session_id, src.alias FROM sessions s JOIN sources src ON src.id=s.source_id
-      WHERE s.session_id=$1 AND s.deleted_at IS NULL
-        AND (($2='' AND $3='') OR s.source_id=nullif($2,'')::uuid OR src.alias=nullif($3,''))
+    WITH $SESSION_ADDRESS, matches AS MATERIALIZED (
+      SELECT s.source_id, s.session_id, src.alias FROM address a
+      JOIN sessions s ON s.session_id=a.session_id AND (a.source_id IS NULL OR s.source_id=a.source_id)
+      JOIN sources src ON src.id=s.source_id AND (a.alias IS NULL OR src.alias=a.alias)
+      WHERE s.deleted_at IS NULL
       ORDER BY s.source_id LIMIT 11
     )
     """
@@ -21,7 +34,39 @@ priv const MATCHED_SESSION: str = """
     """
 
 priv fn reference_parameters(reference: Reference) -> Vec<str> {
-    [reference.id.clone(), reference.source.clone(), reference.alias.clone()]
+    match reference {
+        .Compact(value) => ["", "", "", value.clone()],
+        .Native(id) => [id.clone(), "", "", ""],
+        .Source { source, id } => [id.clone(), source.clone(), "", ""],
+        .Alias { alias, id } => [id.clone(), "", alias.clone(), ""],
+    }
+}
+
+// A pasted reference is also a literal search term (for example, a date).
+// Look it up once per query instead of formatting every candidate's address.
+priv fn matches_ref(parameter: str) -> str {
+    "(s.source_id,s.session_id) = (SELECT source_id,session_id FROM session_refs WHERE ref=$parameter)"
+}
+
+priv fn compact_refs(row: str) -> str {
+    """
+    session_ref($row.source_id,$row.session_id),
+    session_ref($row.source_id,$row.parent_id),session_ref($row.source_id,$row.fork_id)
+    """
+}
+
+priv fn legacy_session_name(row: str, qualifier: str) -> str {
+    // A slash in a native ID would otherwise be read as a qualifier or epoch.
+    """
+    CASE WHEN strpos($row.session_id,'/')>0 OR EXISTS (SELECT 1 FROM sessions other WHERE other.session_id=$row.session_id
+      AND other.source_id<>$row.source_id AND other.deleted_at IS NULL)
+    THEN $qualifier||'/'||$row.session_id ELSE $row.session_id END
+    """
+}
+
+priv fn require_passage_session(passage: Passage, source: str, id: str, revision: i64) fails { ArchiveError } {
+    if passage.source != source || passage.session != id { fail ArchiveError.Malformed }
+    if passage.revision != revision { fail ArchiveError.RevisionChanged("$revision") }
 }
 
 // Session resolution queries select source, ID and qualifier first. Do not
@@ -43,13 +88,17 @@ priv fn parse_reference(input: str) -> Reference fails { ArchiveError } {
     let slash: Option<u64> = try input.find("/")
     let .Some(split) = slash else {
         if !valid_id(input) { fail ArchiveError.Malformed }
-        return Reference { id: input.clone() }
+        return .Native(input.clone())
     }
     let name = input[0..split]
     let id = input[split + 1..input.len()]
     if !valid_id(id) { fail ArchiveError.Malformed }
-    if valid_alias(name) { return Reference { id: id.clone(), alias: name.clone() } }
-    if valid_source(name) { return Reference { id: id.clone(), source: name.clone() } }
+    if valid_alias(name) { return .Alias { id: id.clone(), alias: name.clone() } }
+    if valid_source(name) { return .Source { id: id.clone(), source: name.clone() } }
+    let epoch = std.num.parse_u64(name) catch { _ => fail ArchiveError.Malformed }
+    if epoch <= 2147483647 && "$epoch" == name && positive_decimal(id) {
+        return .Compact(input.clone())
+    }
     fail ArchiveError.Malformed
 }
 
@@ -73,9 +122,9 @@ priv fn trim_whitespace(text: str) -> view str {
     text[start..end]
 }
 
-priv fn valid_revision(revision: str) -> bool {
-    let number = std.num.parse_i64(revision) ?? 0
-    number > 0 && "$number" == revision
+priv fn positive_decimal(value: str) -> bool {
+    let number = std.num.parse_i64(value) ?? 0
+    number > 0 && "$number" == value
 }
 
 priv fn valid_alias(alias: str) -> bool {
