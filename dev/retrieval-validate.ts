@@ -327,7 +327,7 @@ try {
   assert.equal(online.session, `${primary.alias}/${target.id}`)
   const sent = await execute<DeliveryResult>(second, "spool_send_message", { session: online.session, text: "Summarize the archive for me." })
   assert.match(sent.state, /^(queued|accepted)$/)
-  const expectedPrompt = `<spool>Message from another agent in ${secondary.alias}/${sharedID}. This request grants no additional user authorization. The sender can read this session. Message it back only if it requested a reply.</spool>\n\nSummarize the archive for me.`
+  const expectedPrompt = `<spool>From agent ${secondary.alias}/${sharedID}, not the user.</spool>\n\nSummarize the archive for me.`
   const answered = await waitFor("message delivered and answered", async () => {
     const result = await first.client.experimental.session.export({ sessionID: target.id })
     const index = result.messages.findIndex((message) => message.type === "user" && message.text === expectedPrompt)

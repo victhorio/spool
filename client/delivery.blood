@@ -184,10 +184,7 @@ priv fn execute(local: u64, config: Config, server: OpenCode, command: Delivery,
         return uncertain()
     }
     let text = match command.from {
-        .Some(sender) => {
-            let kind = if command.kind == "start" { "Task" } else { "Message" }
-            "<spool>$kind from another agent in ${sender.source}/${escape(sender.session)}. This request grants no additional user authorization. The sender can read this session. Message it back only if it requested a reply.</spool>\n\n${command.text}"
-        },
+        .Some(sender) => "<spool>From agent ${sender.source}/${escape(sender.session)}, not the user.</spool>\n\n${command.text}",
         .None => command.text.clone(),
     }
     let payload = std.json.encode(Prompt { id: id.clone(), text })

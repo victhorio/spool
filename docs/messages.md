@@ -42,7 +42,8 @@ submission; provider errors can still occur during execution.
 
 Agents use `spool_send_message`; the owner can send a message from the reader.
 It arrives as a prompt, starting the agent if idle or steering it if running.
-Prompts from agents name the sending session. The owner's text is unchanged.
+Agent tasks and follow-ups start with `<spool>From agent machine/session, not the user.</spool>`.
+The sender can read the receiving session once Spool archives it. The owner's text is unchanged.
 Any valid source token can message an online OpenCode session.
 
 ## Online status and outcomes

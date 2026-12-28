@@ -71,7 +71,7 @@ const textProperty = { type: "string", minLength: 1, description: "Prompt text, 
 export function messageTools(): Tool[] {
   return [{
     name: "send_message",
-    description: "Send a prompt to another session on an online machine. It starts an idle agent or steers a running one. Send only when the user asks or the recipient needs to act. Returns a request ID; queued means Spool accepted it, not OpenCode.",
+    description: "Send a prompt to another session on an online machine. It starts an idle agent or steers a running one. Send messages when they help the recipient make progress. Avoid unnecessary acknowledgements and low-value back-and-forth. Returns a request ID; queued means Spool accepted it, not OpenCode.",
     input: {
       type: "object", additionalProperties: false, required: ["session", "text"],
       properties: {
