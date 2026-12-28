@@ -23,10 +23,8 @@ function selectedID(pathname: string): string | null {
 }
 
 const dateTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" })
-const lastFavorite = "spool.lastFavorite"
 
 function currentView({ url, state }: ReaderRoute, id: string | null): LibraryView {
-  if (url.pathname === "/" || url.pathname === "/index.html") return "favorites"
   const view = id ? state?.view : url.searchParams.get("view")
   return view === "shared" || view === "favorites" ? view : "recent"
 }
@@ -38,6 +36,7 @@ type ArtifactPage<T> = { artifacts: T[]; next_cursor: string | null }
 
 /** Writes and read ordering belong to the reader because a write can outlive the library pane. */
 export function useArtifactLibrary() {
+  const [filter, setFilter] = useState<string>()
   const [favorites, setFavorites] = useState<Record<string, { value: boolean; sequence: number }>>({})
   const requests = useRef(0)
   const [saving, setSaving] = useState<Record<string, boolean>>({})
@@ -97,25 +96,30 @@ export function useArtifactLibrary() {
     }
   }
 
-  return { favorites, saving, favoriteError, loadPage, loadDetail, membership, invalidate, toggleFavorite }
+  return { filter, setFilter, favorites, saving, favoriteError, loadPage, loadDetail, membership, invalidate, toggleFavorite }
 }
 
 /** Published artifacts beside the selected one. */
 export function Artifacts({ library }: { library: ReturnType<typeof useArtifactLibrary> }) {
-  const { route, target, navigate } = useContext(ReaderSection)
+  const { route, navigate } = useContext(ReaderSection)
   const { favorites, saving, favoriteError, loadPage, loadDetail, membership, invalidate, toggleFavorite } = library
   const [query, setQuery] = useState("")
-  const [contentType, setContentType] = useState("")
   const id = selectedID(route.url.pathname)
   const view = currentView(route, id)
-  const selection = id ?? route.state?.preview ?? null
+  const { filter, setFilter } = library
+  const [defaultFilter, setDefaultFilter] = useState(id ? undefined : "html")
+  const contentType = filter ?? (id ? defaultFilter : "html")
+  const resolveFilter = useCallback((type?: string) => {
+    if (type) setDefaultFilter(type === "text/html" ? "html" : "")
+    else setDefaultFilter(current => current ?? "html")
+  }, [])
   const sidebar = useSidebar(!id, id)
   const filtered = !!(query.trim() || contentType)
   const params = new URLSearchParams({ view, limit: "50" })
   if (query.trim()) params.set("q", query.trim())
   if (contentType) params.set("kind", contentType)
   const list = usePagedList<ArtifactPage<Artifact>, Artifact>({
-    path: `/api/artifacts?${params}`,
+    path: contentType === undefined ? null : `/api/artifacts?${params}`,
     delay: query.trim() ? 180 : 0,
     load: loadPage,
     revision: view === "recent" && filtered ? 0 : membership[view],
@@ -125,32 +129,9 @@ export function Artifacts({ library }: { library: ReturnType<typeof useArtifactL
     next: (cursor) => `/api/artifacts?${new URLSearchParams({ cursor })}`,
   })
 
-  const firstFavorite = list.items[0]?.id
-  useEffect(() => {
-    if (selection || sidebar.mobile || view !== "favorites" || filtered || list.pending ||
-        !firstFavorite || target !== "artifacts") return
-    let previous: string | null = null
-    try { previous = localStorage.getItem(lastFavorite) } catch { /* Storage is optional. */ }
-    const controller = new AbortController()
-    const { signal } = controller
-    function open(preview: string) {
-      if (signal.aborted || location.href !== route.url.href || history.state?.preview) return
-      navigate(route.url.href, { state: { preview }, replace: true })
-    }
-    if (!previous || !/^art_[a-z0-9]{12}$/.test(previous)) open(firstFavorite)
-    else if (list.items.some(item => item.id === previous)) open(previous)
-    else void loadDetail(previous, signal).then(({ artifact }) => {
-      open("favorite" in artifact && artifact.favorite ? artifact.id : firstFavorite)
-    }).catch((error: unknown) => {
-      // Keep the saved choice on a temporary failure so the reader can retry.
-      open(error instanceof ArchiveError && error.status === 404 ? firstFavorite : previous)
-    })
-    return () => controller.abort()
-  }, [selection, sidebar.mobile, view, filtered, list.pending, list.items, firstFavorite, loadDetail, route, navigate, target])
-
   function changeView(next: LibraryView) {
     if (id) navigate(route.url.href, { state: { view: next }, replace: true })
-    else if (view !== next) navigate(libraryURL[next], { state: { preview: selection } })
+    else if (view !== next) navigate(libraryURL[next])
     sidebar.show()
   }
 
@@ -181,8 +162,8 @@ export function Artifacts({ library }: { library: ReturnType<typeof useArtifactL
       filter={{
         label: "Filter by content type",
         options: [["", "All types"], ...Object.entries(kinds)],
-        value: contentType,
-        onChange: setContentType,
+        value: contentType ?? "html",
+        onChange: setFilter,
       }}
       list={{
         ...list,
@@ -191,10 +172,10 @@ export function Artifacts({ library }: { library: ReturnType<typeof useArtifactL
           {list.items.map((artifact, index) => (
             <div className="artifact-entry" data-view={view} key={artifact.id}>
               <a
-                className={`session-row artifact-row ${artifact.id === selection ? "selected" : ""}`}
+                className={`session-row artifact-row ${artifact.id === id ? "selected" : ""}`}
                 href={`/artifacts/${artifact.id}`}
                 data-tip={`${artifact.title}\n${kind(artifact.type)} · ${artifact.source_label}`}
-                aria-current={artifact.id === selection ? "page" : undefined}
+                aria-current={artifact.id === id ? "page" : undefined}
                 onClick={(event) => {
                   if (!plainClick(event)) return
                   event.preventDefault()
@@ -221,20 +202,20 @@ export function Artifacts({ library }: { library: ReturnType<typeof useArtifactL
             shared: "Artifacts with public links appear here.",
           }[view]}</p>
           {filtered && (
-            <button className="text-button" onClick={() => { setQuery(""); setContentType("") }}>
+            <button className="text-button" onClick={() => { setQuery(""); setFilter("") }}>
               Clear filters
             </button>
           )}
         </>
       }
     >
-      {selection && (
+      {id && (
         <ArtifactView
-          key={selection}
-          id={selection}
-          favorite={!!favorites[selection]?.value}
+          key={id}
+          id={id}
           sidebar={sidebar}
           load={loadDetail}
+          onType={resolveFilter}
           actions={(artifact, sharing) => (
             <>
               <div className="artifact-actions">
@@ -265,14 +246,9 @@ export function Artifacts({ library }: { library: ReturnType<typeof useArtifactL
 
 const visitRetryDelays = [250, 1000, 2500]
 
-function useArtifactVisit(id: string, ready: boolean, visible: boolean, favorite: boolean) {
+function useArtifactVisit(id: string, ready: boolean, visible: boolean) {
   const syncVisibility = useRef<() => void>(undefined)
   const isVisible = useEffectEvent(() => visible && document.visibilityState === "visible")
-  const remember = useEffectEvent(() => {
-    if (favorite && isVisible()) {
-      try { localStorage.setItem(lastFavorite, id) } catch { /* Storage is optional. */ }
-    }
-  })
 
   useEffect(() => {
     if (!ready || window.top !== window) return
@@ -313,31 +289,27 @@ function useArtifactVisit(id: string, ready: boolean, visible: boolean, favorite
       }
     }
 
-    function onVisibility() {
-      remember()
-      synchronize()
-    }
-    syncVisibility.current = onVisibility
-    document.addEventListener("visibilitychange", onVisibility)
-    onVisibility()
+    syncVisibility.current = synchronize
+    document.addEventListener("visibilitychange", synchronize)
+    synchronize()
     return () => {
       controller.abort()
       window.clearTimeout(timer)
-      document.removeEventListener("visibilitychange", onVisibility)
+      document.removeEventListener("visibilitychange", synchronize)
       syncVisibility.current = undefined
     }
   }, [id, ready])
 
   useEffect(() => {
     syncVisibility.current?.()
-  }, [visible, favorite])
+  }, [visible])
 }
 
-function ArtifactView({ id, favorite, sidebar, load, actions }: {
+function ArtifactView({ id, sidebar, load, onType, actions }: {
   id: string
-  favorite: boolean
   sidebar: ReturnType<typeof useSidebar>
   load: (id: string, signal: AbortSignal) => Promise<ArtifactDetail>
+  onType: (type?: string) => void
   actions: (artifact: Artifact, sharing: boolean) => React.ReactNode
 }) {
   const [detail, setDetail] = useState<ArtifactDetail>()
@@ -360,7 +332,9 @@ function ArtifactView({ id, favorite, sidebar, load, actions }: {
     setError("")
     void (async () => {
       const detail = await load(id, controller.signal)
+      if (controller.signal.aborted) return
       const { artifact } = detail
+      onType(artifact.type)
       if (!artifact.expired_at && (artifact.type === "text/markdown" || artifact.type === "text/plain") && artifact.size <= renderLimit) {
         const body = await readText(content, controller.signal)
         if (!controller.signal.aborted) setText(body)
@@ -376,15 +350,16 @@ function ArtifactView({ id, favorite, sidebar, load, actions }: {
         }
       }
     })().catch((error: unknown) => {
-      if (!controller.signal.aborted)
-        setError(
-          error instanceof ArchiveError && error.status === 404
-            ? "This artifact is no longer in the archive."
-            : "Couldn’t load the archive. Please try again.",
-        )
+      if (controller.signal.aborted) return
+      onType()
+      setError(
+        error instanceof ArchiveError && error.status === 404
+          ? "This artifact is no longer in the archive."
+          : "Couldn’t load the archive. Please try again.",
+      )
     })
     return () => controller.abort()
-  }, [id, content, attempt, load])
+  }, [id, content, attempt, load, onType])
 
   useLayoutEffect(() => {
     if (!preview) return
@@ -403,7 +378,7 @@ function ArtifactView({ id, favorite, sidebar, load, actions }: {
   const shown = useSectionReady((!sidebar.mobile || !sidebar.open) &&
     (ready || !!error || previewError || !!detail?.artifact.expired_at))
   const visible = shown && (!sidebar.mobile || !sidebar.open)
-  useArtifactVisit(id, ready, visible, favorite)
+  useArtifactVisit(id, ready, visible)
 
   if (!detail) {
     return (

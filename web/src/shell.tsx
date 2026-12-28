@@ -1,7 +1,7 @@
 import { useContext, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from "react"
 import { read } from "./api"
 import { Icon, SpoolMark } from "./icons"
-import { sessionsURL, useNavigation, viewKeys, views, type LibraryView } from "./navigation"
+import { libraryURL, sessionsURL, useNavigation, viewKeys, views, type LibraryView } from "./navigation"
 import { Tooltips } from "./tooltips"
 import { ListPicker, choiceLabel, type ListChoice } from "./ListPicker"
 import { ReaderSection, useSectionReady, type Section } from "./sections"
@@ -102,7 +102,7 @@ export function usePagedList<Page extends { next_cursor: string | null }, Item>(
   load = read<Page>,
   revision,
 }: {
-  path: string
+  path: string | null
   delay: number
   items: (page: Page) => Item[]
   key: (item: Item) => string
@@ -123,6 +123,7 @@ export function usePagedList<Page extends { next_cursor: string | null }, Item>(
   const error = failure?.path === path ? failure.text : ""
 
   useEffect(() => {
+    if (path === null) return
     const controller = new AbortController()
     lifetime.current = controller
     setRequestedPath(path)
@@ -230,7 +231,7 @@ export function Layout({ section, sidebar, library, search, sort, filter, list, 
   const root = useRef<HTMLDivElement>(null)
   const { target, route, navigate } = useContext(ReaderSection)
   const visible = useSectionReady(!list.loading && ((sidebar.mobile && sidebar.open) ||
-    (!children && (!list.items.length || (!!library && library.view !== "favorites")))))
+    (!children && (!list.items.length || !!library))))
   const active = target === section
   useLayoutEffect(() => {
     if (rows.current) rows.current.scrollTop = 0
@@ -243,7 +244,7 @@ export function Layout({ section, sidebar, library, search, sort, filter, list, 
     if (!plainClick(event)) return
     event.preventDefault()
     if (event.currentTarget.hasAttribute("aria-current")) {
-      library?.change("favorites")
+      library?.change("recent")
     } else navigate(event.currentTarget.href)
   }
   const [picker, setPicker] = useState<"filter" | "sort">()
@@ -319,7 +320,7 @@ export function Layout({ section, sidebar, library, search, sort, filter, list, 
           </button>
         </div>
         <nav className="modes" aria-label="Archive section">
-          <a href="/" onClick={switchSection} aria-current={target === "artifacts" ? "page" : undefined}>
+          <a href={libraryURL.recent} onClick={switchSection} aria-current={target === "artifacts" ? "page" : undefined}>
             <Icon name="artifacts" />Artifacts
           </a>
           <a href={sessionsURL} onClick={switchSection} aria-current={target === "sessions" ? "page" : undefined}>

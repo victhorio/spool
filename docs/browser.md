@@ -1,6 +1,8 @@
 # Reader
 
-The reader opens to **Favorites** in the [artifact library](artifacts.md#personal-library).
+The reader opens to recent HTML artifacts in the [artifact library](artifacts.md#personal-library).
+Choose an artifact to open it. Direct links open the requested artifact and
+start with **All types** if the artifact is not HTML.
 Choose **Sessions** to browse conversations. Sessions are listed recent-first, with
 optional project grouping. You can filter by source and search the archive timeline,
 titles, directories and source labels. A session opens at

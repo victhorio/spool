@@ -7,7 +7,7 @@ import "./navigation.css"
 export const views = { recent: "Recent", favorites: "Favorites", shared: "Shared" } as const
 export type LibraryView = keyof typeof views
 export const sessionsURL = "/?section=sessions"
-export const libraryURL = { recent: "/artifacts", favorites: "/", shared: "/artifacts?view=shared" }
+export const libraryURL = { recent: "/", favorites: "/artifacts?view=favorites", shared: "/artifacts?view=shared" }
 export const viewKeys = { recent: "R", favorites: "A", shared: "H" }
 
 type Action = {
@@ -37,7 +37,6 @@ export function useNavigation({ library, search, toggle, show, escape, choose, f
   const [digits, setDigits] = useState(false)
   const open = () => { setDigits(false); setPaletteRoute(route) }
   const sessions = () => library ? navigate(sessionsURL) : show()
-  const artifacts = () => navigate(libraryURL.favorites)
   function change(view: LibraryView) {
     if (library) library.change(view)
     else navigate(libraryURL[view])
@@ -102,7 +101,7 @@ export function useNavigation({ library, search, toggle, show, escape, choose, f
   const actions: Action[] = [
     library
       ? { icon: "sessions", label: "Sessions", hint: "S", run: sessions }
-      : { icon: "artifacts", label: "Artifacts", hint: "A", run: artifacts },
+      : { icon: "artifacts", label: "Artifacts", run: () => change("recent") },
     ...(Object.keys(views) as LibraryView[]).map(view => ({
       icon: view, label: views[view], hint: viewKeys[view], run: () => change(view),
     })),
