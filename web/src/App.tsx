@@ -1,11 +1,10 @@
 import { Fragment, useCallback, useContext, useEffect, useState } from "react"
 import {
   linkedSession,
-  sessionHref,
+  sameSessionReference,
   sessionLink,
   sessionKey,
   title,
-  type Citation,
   type Session,
   type SessionPage,
   type Transcript,
@@ -26,9 +25,8 @@ export function App() {
     try { return localStorage.getItem(groupPreference) === "project" } catch { return false }
   })
   // The source and session the selected reference resolved to, once loaded.
-  const [opened, setOpened] = useState<{ reference: string; key: string; session: string }>()
-  const requested = linkedSession(route.url.pathname) ?? route.state?.preview ?? null
-  const selection = opened && (requested === opened.key || requested === opened.session) ? opened.reference : requested
+  const [opened, setOpened] = useState<{ reference: string; key: string }>()
+  const selection = linkedSession(route.url.pathname) ?? route.state?.preview ?? null
   const citationQuery = route.state?.preview ? "" : route.url.search
   const sidebar = useSidebar()
   const listPath = `/api/sessions?${new URLSearchParams({ limit: "50", q: query.trim(), ...(source ? { source } : {}) })}`
@@ -50,25 +48,17 @@ export function App() {
   const selected =
     opened?.reference === selection
       ? list.items.find((session) => sessionKey(session) === opened.key)
-      : list.items.find((session) => session.session === selection)
-
-  const openSession = useCallback((reference: string, citation?: Citation) => {
-    navigate(sessionHref(reference, undefined, citation))
-  }, [navigate])
+      : list.items.find((session) => sameSessionReference(selection, session))
 
   const open = useCallback((reference: string, transcript: Transcript) => {
     const key = sessionKey(transcript)
-    const { session } = transcript
-    setOpened(current => current?.reference === reference && current.key === key && current.session === session
-      ? current : { reference, key, session })
+    setOpened(current => current?.reference === reference && current.key === key ? current : { reference, key })
   }, [])
 
   // The server orders the whole archive by activity, or by relevance for a search.
   const order = query.trim() ? "Best match" : "Most recent"
   let position = 0
   function row(session: Session) {
-    const reference = session.hit ? sessionKey(session) : session.session
-    const citation = session.hit && { ...session.hit, revision: session.revision }
     const index = position++
     return (
       <a
@@ -80,7 +70,7 @@ export function App() {
         onClick={(event) => {
           if (!plainClick(event)) return
           event.preventDefault()
-          openSession(reference, citation)
+          navigate(event.currentTarget.href)
           sidebar.chose()
         }}
         data-tip={`${title(session)}\n${project(session)} · ${session.source_label}${session.hit ? `\n${session.hit.excerpt}` : ""}`}
@@ -141,8 +131,8 @@ export function App() {
       }
     >
       {selection && (
-        <Conversation key={selection} reference={selection} sidebar={sidebar}
-          citationQuery={citationQuery} hash={route.url.hash} onOpen={open} onNavigate={openSession} />
+        <Conversation reference={selection} sidebar={sidebar}
+          citationQuery={citationQuery} hash={route.url.hash} onOpen={open} onNavigate={navigate} />
       )}
     </Layout>
   )

@@ -6,13 +6,13 @@ import {
   useMemo,
   useRef,
   useState,
+  type MouseEvent,
   type ReactNode,
 } from "react"
 import DOMPurify from "dompurify"
 import { Marked } from "marked"
 import { conversation, fileMarker, type Conversation, type Marker, type Outline } from "../../transcript/outline"
 import { ArchiveError, messageDetailPath, object, read, sessionHref, type ConversationMessage, type Document, type Transcript } from "./api"
-import { plainClick } from "./shell"
 import { Icon } from "./icons"
 import { ActivitySummary } from "./activity"
 
@@ -268,7 +268,7 @@ const Details = createContext<{
   reload: () => void
   source: string
   citation: (entry: string) => string
-  followCitation: (entry: string) => void
+  follow: (event: MouseEvent<HTMLAnchorElement>) => void
 } | null>(null)
 
 function OriginalMessageLink({ index, label = "Open original message", icon = false }: {
@@ -446,7 +446,7 @@ function MessageFrame({
   children: ReactNode
 }) {
   const { index, id } = message
-  const { citation, followCitation } = useContext(Details)!
+  const { citation, follow } = useContext(Details)!
   return (
     <article
       id={String(index)}
@@ -456,11 +456,7 @@ function MessageFrame({
       data-part-index={part}
       aria-label={message.role === "user" ? "User" : undefined}
     >
-      <a className="message-link" href={citation(id)} aria-label={`Link to message ${index}`} onClick={event => {
-        if (!plainClick(event)) return
-        event.preventDefault()
-        followCitation(id)
-      }}>
+      <a className="message-link" href={citation(id)} aria-label={`Link to message ${index}`} onClick={follow}>
         #{index}
       </a>
       <div className="message-actions">
@@ -531,7 +527,7 @@ function PartDetail({ part, children }: { part: DetailPart; children: ReactNode 
 }
 
 function MessagePart({ message, part }: { message: MessageView; part: Part }) {
-  const { source } = useContext(Details)!
+  const { source, follow } = useContext(Details)!
   if (part.kind === "file") return <Attachment message={message} part={part} />
   if (part.kind === "text") return message.role === "user"
     ? <div className="user-text">{part.text}</div>
@@ -543,7 +539,7 @@ function MessagePart({ message, part }: { message: MessageView; part: Part }) {
     return (
       <Disclosure label={label} className={delegation ? "delegation" : message.role === "compaction" ? "compaction" : ""}>
         {part.kind === "event" && part.child && (
-          <p><a href={sessionHref(`${source}/${part.child}`)}>Referenced session</a></p>
+          <p><a href={sessionHref(`${source}/${part.child}`)} onClick={follow}>Referenced session</a></p>
         )}
         <Evidence message={message} render={({ raw }) => {
           const selected = Array.isArray(raw.content) && raw.content[part.position]
@@ -703,23 +699,23 @@ export const TranscriptMessages = memo(function TranscriptMessages({
   target,
   signal,
   reload,
-  onCitation,
+  onFollow,
 }: {
   transcript: Transcript
   target: number | null
   signal: AbortSignal
   reload: () => void
-  onCitation: (citation: { entry: string; revision: string }) => void
+  onFollow: (event: MouseEvent<HTMLAnchorElement>) => void
 }) {
-  const { source_id, session_id, revision, messages } = transcript
+  const { source_id, session_id, session, revision, messages } = transcript
   const details = useMemo(() => {
     const path = (index: number) => messageDetailPath({ source_id, session_id, revision }, index)
     const requests = new Map<number, Promise<OriginalMessage>>()
     return {
       path,
       source: source_id,
-      citation: (entry: string) => sessionHref(`${source_id}/${session_id}`, undefined, { entry, revision }),
-      followCitation: (entry: string) => onCitation({ entry, revision }),
+      citation: (entry: string) => sessionHref(session, undefined, { entry, revision }),
+      follow: onFollow,
       reload,
       load(index: number) {
         let request = requests.get(index)
@@ -733,7 +729,7 @@ export const TranscriptMessages = memo(function TranscriptMessages({
         return request
       },
     }
-  }, [source_id, session_id, revision, signal, reload, onCitation])
+  }, [source_id, session_id, session, revision, signal, reload, onFollow])
   const views = useMemo(() => messages.map(message => "timeline" in message ? timelineView(message) :
     messageView(message, "raw" in message ? originalMessage(message.raw) : message)), [messages])
   const passage = target === transcript.anchor_index ? transcript.anchor_passage : undefined

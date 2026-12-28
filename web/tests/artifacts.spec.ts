@@ -1,5 +1,6 @@
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test"
 import path from "node:path"
+import { compactSession } from "./session"
 
 const sources: Record<string, { source_id: string; token: string }> = JSON.parse(process.env.SPOOL_WEB_FIXTURES!)
 const screenshots = path.resolve(import.meta.dirname, "../../.local/web-artifacts")
@@ -75,8 +76,11 @@ test("artifacts are listed, searched and shown by type, with links to their sess
   await expect(page.locator(".artifact-text")).toHaveText("line one\n<b>not markup</b>")
   await page.goBack()
   await expect(page).toHaveURL(`/artifacts/${plan}`)
-  await page.getByRole("link", { name: "Open session" }).click()
-  await expect(page).toHaveURL("/sessions/ses_paged")
+  const session = await compactSession(request, sources.laptop!.source_id, "ses_paged")
+  const openSession = page.getByRole("link", { name: "Open session" })
+  await expect(openSession).toHaveAttribute("href", `/sessions/${session}`)
+  await openSession.click()
+  await expect(page).toHaveURL(`/sessions/${session}`)
   await expect(page.getByRole("heading", { name: /^A long conversation/ })).toBeVisible()
 })
 
@@ -434,7 +438,8 @@ test("private reader records a successful visible visit and ignores raw, missing
   await expect(article.getByRole("heading", { name: "Expired planning notes" })).toBeVisible()
   await expect(article.getByRole("heading", { name: "This artifact expired." })).toBeVisible()
   await expect(article.getByText("laptop", { exact: true })).toBeVisible()
-  await expect(article.getByRole("link", { name: "Open session" })).toHaveAttribute("href", "/sessions/ses_paged")
+  const session = await compactSession(request, sources.laptop!.source_id, "ses_paged")
+  await expect(article.getByRole("link", { name: "Open session" })).toHaveAttribute("href", `/sessions/${session}`)
   await expect(article.getByRole("link", { name: "Open in new tab" })).toHaveCount(0)
   await expect(article.getByRole("button")).toHaveCount(0)
   await expect(article.getByText("Removed payload")).toHaveCount(0)

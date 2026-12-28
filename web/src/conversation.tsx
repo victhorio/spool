@@ -2,6 +2,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useRef,
   useState,
@@ -12,12 +13,12 @@ import {
   ArchiveError,
   object,
   read,
+  sameSessionReference,
   sendMessage,
   sessionHref,
   sessionKey,
   sessionPath,
   title,
-  type Citation,
   type Session,
   type Transcript,
 } from "./api"
@@ -75,9 +76,13 @@ export const Conversation = memo(function Conversation({
   citationQuery: string
   hash: string
   onOpen: (reference: string, transcript: Transcript) => void
-  onNavigate: (reference: string, citation?: Citation) => void
+  onNavigate: (href: string) => void
 }) {
-  const [transcript, setTranscript] = useState<Transcript>()
+  const [loaded, setLoaded] = useState<{ reference: string; citationQuery: string; transcript: Transcript }>()
+  const [failed, setFailed] = useState(false)
+  const current = loaded && (loaded.reference === reference || sameSessionReference(reference, loaded.transcript))
+    ? loaded.transcript : undefined
+  const transcript = failed ? undefined : current
   const [loading, setLoading] = useState(true)
   useSectionReady(!loading && (!sidebar.mobile || !sidebar.open))
   const [error, setError] = useState("")
@@ -85,26 +90,31 @@ export const Conversation = memo(function Conversation({
   const [attempt, setAttempt] = useState(0)
   const [loadingMore, setLoadingMore] = useState<"earlier" | "later">()
   const [stale, setStale] = useState(false)
-  const target = transcript?.anchor_index ?? linkedIndex(hash)
+  // The old page can stay visible while another citation loads, but its highlight cannot.
+  const target = loaded?.citationQuery === citationQuery ? transcript?.anchor_index ?? linkedIndex(hash) : null
   const reached = useRef<HTMLElement | null>(null)
   const pageDirection = useRef<"earlier" | "later" | undefined>(undefined)
   const lifetime = useRef<AbortController | null>(null)
   const column = useRef<HTMLDivElement>(null)
   // Distance from the bottom to keep while earlier messages are added above; null opens at the end.
   const fromBottom = useRef<number | null>(null)
-  // A reference can become ambiguous while this view is open. After the first
-  // resolution, paging, reloads and the draft all stay on the same source.
-  const resolved = useRef(reference)
+  // A legacy name can become ambiguous while open. Once resolved, keep requests on that source.
+  const requestReference = useEffectEvent(() => current?.session ?? reference)
   const reload = useCallback(() => {
-    if (new URLSearchParams(citationQuery).has("revision")) onNavigate(resolved.current)
+    if (new URLSearchParams(citationQuery).has("revision")) onNavigate(sessionHref(current?.session ?? reference))
     else setAttempt((attempt) => attempt + 1)
-  }, [onNavigate, citationQuery])
-  const cite = useCallback((citation: Citation) => onNavigate(resolved.current, citation), [onNavigate])
+  }, [onNavigate, citationQuery, current?.session, reference])
+  const follow = useCallback((event: MouseEvent<HTMLAnchorElement>) => {
+    if (!plainClick(event)) return
+    event.preventDefault()
+    onNavigate(event.currentTarget.href)
+  }, [onNavigate])
   useEffect(() => {
     const controller = new AbortController()
     lifetime.current = controller
     setError("")
     setCandidates(undefined)
+    setFailed(false)
     setStale(false)
     setLoading(true)
     setLoadingMore(undefined)
@@ -113,16 +123,15 @@ export const Conversation = memo(function Conversation({
     fromBottom.current = 0
     const citation = new URLSearchParams(citationQuery)
     citation.set("view", "timeline")
-    void read<Transcript>(`${sessionPath(resolved.current)}?${citation}`, controller.signal)
+    void read<Transcript>(`${sessionPath(requestReference())}?${citation}`, controller.signal)
       .then((transcript) => {
         if (controller.signal.aborted) return
-        resolved.current = sessionKey(transcript)
-        setTranscript(transcript)
+        setLoaded({ reference, citationQuery, transcript })
         onOpen(reference, transcript)
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return
-        setTranscript(undefined)
+        setFailed(true)
         setError(errorText(error))
         if (error instanceof ArchiveError) {
           setCandidates(error.candidates)
@@ -171,7 +180,8 @@ export const Conversation = memo(function Conversation({
   }, [transcript, target, error, loading])
 
   async function more(direction: "earlier" | "later") {
-    const cursor = direction === "earlier" ? transcript?.earlier_cursor : transcript?.later_cursor
+    if (!transcript) return
+    const cursor = direction === "earlier" ? transcript.earlier_cursor : transcript.later_cursor
     if (!cursor || loadingMore || stale || loading) return
     setLoadingMore(direction)
     pageDirection.current = direction
@@ -179,7 +189,7 @@ export const Conversation = memo(function Conversation({
     const signal = lifetime.current!.signal
     try {
       const page = await read<Transcript>(
-        `${sessionPath(resolved.current)}?view=timeline&cursor=${encodeURIComponent(cursor)}`,
+        `${sessionPath(transcript.session)}?view=timeline&cursor=${encodeURIComponent(cursor)}`,
         signal,
       )
       if (signal.aborted) return
@@ -187,11 +197,11 @@ export const Conversation = memo(function Conversation({
         const element = column.current!
         fromBottom.current = element.scrollHeight - element.clientHeight - element.scrollTop
       }
-      setTranscript(current => {
-        if (!current) return current
-        return direction === "earlier"
-          ? { ...current, first_index: page.first_index, earlier_cursor: page.earlier_cursor, messages: [...page.messages, ...current.messages] }
-          : { ...current, later_cursor: page.later_cursor, messages: [...current.messages, ...page.messages] }
+      setLoaded({
+        reference, citationQuery,
+        transcript: direction === "earlier"
+          ? { ...transcript, first_index: page.first_index, earlier_cursor: page.earlier_cursor, messages: [...page.messages, ...transcript.messages] }
+          : { ...transcript, later_cursor: page.later_cursor, messages: [...transcript.messages, ...page.messages] },
       })
     } catch (error) {
       if (!signal.aborted) {
@@ -203,22 +213,17 @@ export const Conversation = memo(function Conversation({
     }
   }
 
-  function follow(event: MouseEvent<HTMLAnchorElement>, reference: string) {
-    if (!plainClick(event)) return
-    event.preventDefault()
-    onNavigate(reference)
-  }
-
   const related = !!(transcript?.parent_session || transcript?.fork_session || transcript?.children)
+  const transcriptKey = transcript && `${sessionKey(transcript)}/${transcript.revision}`
   return <>
     <Topbar sidebar={sidebar} section="sessions" title={transcript && title(transcript)}>
       {transcript && <>
         {transcript.status !== "offline" && (
           <span className="session-status">{statusLabels[transcript.status]}</span>
         )}
-        {transcript.anchor_index && (
+        {transcript.anchor_index && target && (
           <a className="icon-button" aria-label="Latest conversation" data-tip="Latest conversation"
-            href={sessionHref(sessionKey(transcript))} onClick={(event) => follow(event, sessionKey(transcript))}>
+            href={sessionHref(transcript.session)} onClick={follow}>
             <Icon name="latest" />
           </a>
         )}
@@ -236,13 +241,13 @@ export const Conversation = memo(function Conversation({
               {transcript.parent_session && (
                 <a
                   href={sessionHref(transcript.parent_session)}
-                  onClick={(event) => follow(event, transcript.parent_session!)}
+                  onClick={follow}
                 >
                   <span aria-hidden="true">↖</span> Parent session
                 </a>
               )}
               {transcript.fork_session && (
-                <a href={sessionHref(transcript.fork_session)} onClick={(event) => follow(event, transcript.fork_session!)}>
+                <a href={sessionHref(transcript.fork_session)} onClick={follow}>
                   <span aria-hidden="true">↖</span> Forked from
                 </a>
               )}
@@ -251,7 +256,7 @@ export const Conversation = memo(function Conversation({
                   <ul>
                     {transcript.children.sessions.map(({ session, title }) => (
                       <li key={session}>
-                        <a href={sessionHref(session)} onClick={(event) => follow(event, session)}>
+                        <a href={sessionHref(session)} onClick={follow}>
                           {title}
                         </a>
                       </li>
@@ -265,8 +270,8 @@ export const Conversation = memo(function Conversation({
             </nav>
           )}
         </HeaderInfo>
-        <EvidenceSearch key={`search-${transcript.revision}`} transcript={transcript} onCitation={cite} />
-        <TranscriptDownload key={transcript.revision} transcript={transcript} />
+        <EvidenceSearch key={`search-${transcriptKey}`} transcript={transcript} onFollow={follow} />
+        <TranscriptDownload key={transcriptKey} transcript={transcript} />
       </>}
     </Topbar>
     <div className="conversation-scroll" ref={column}>
@@ -283,7 +288,7 @@ export const Conversation = memo(function Conversation({
               <ul className="candidates">
                 {candidates.map((candidate) => (
                   <li key={candidate}>
-                    <a href={sessionHref(candidate) + hash}>{candidate}</a>
+                    <a href={sessionHref(candidate) + citationQuery + hash} onClick={follow}>{candidate}</a>
                   </li>
                 ))}
               </ul>
@@ -314,12 +319,12 @@ export const Conversation = memo(function Conversation({
         )}
         {transcript && (
           <TranscriptMessages
-            key={`${sessionKey(transcript)}/${transcript.revision}`}
+            key={transcriptKey}
             transcript={transcript}
             target={target}
             signal={lifetime.current!.signal}
             reload={reload}
-            onCitation={cite}
+            onFollow={follow}
           />
         )}
         {transcript?.later_cursor && !stale && !error && (
@@ -331,7 +336,9 @@ export const Conversation = memo(function Conversation({
         {transcript?.messages.length === 0 && (
           <p className="loading-note">No settled messages in this session yet.</p>
         )}
-        <Composer session={transcript && transcript.status !== "offline" ? sessionKey(transcript) : undefined} />
+        {/* Keep the draft while a different reference resolves to the same session. */}
+        <Composer key={loaded && sessionKey(loaded.transcript)}
+          session={transcript && transcript.status !== "offline" ? transcript.session : undefined} />
       </div>
     </div>
   </>

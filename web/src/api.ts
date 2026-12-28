@@ -11,7 +11,7 @@ export interface Session {
   source_id: string
   source_label: string
   session_id: string
-  /** The session's reference, as the agent tools use it: its ID, qualified only when needed. */
+  /** The archive's public session reference, such as `0/39501`. */
   session: string
   parent_session?: string
   fork_session?: string
@@ -34,9 +34,7 @@ export function title(session: Session): string {
 }
 
 export function sessionLink(session: Session) {
-  return session.hit
-    ? sessionHref(sessionKey(session), undefined, { ...session.hit, revision: session.revision })
-    : sessionHref(session.session)
+  return sessionHref(session.session, undefined, session.hit && { ...session.hit, revision: session.revision })
 }
 
 export interface Transcript extends Session {
@@ -58,7 +56,7 @@ export class ArchiveError extends Error {
   constructor(
     readonly status: number,
     readonly code?: string,
-    /** Qualified references when a bare session ID is archived by several sources. */
+    /** Source-qualified native IDs when a bare ID is archived by several sources. */
     readonly candidates?: string[],
   ) {
     super(code ?? `HTTP ${status}`)
@@ -168,4 +166,8 @@ export function messageDetailPath(
 
 export function sessionKey(session: Pick<Session, "source_id" | "session_id">): string {
   return `${session.source_id}/${session.session_id}`
+}
+
+export function sameSessionReference(reference: string | null, session: Session): boolean {
+  return reference === session.session || reference === sessionKey(session)
 }

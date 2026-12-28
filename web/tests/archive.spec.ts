@@ -6,6 +6,7 @@ import { decodeExport, largeTranscript } from "../../dev/transcript-fixture"
 import { projectMessage } from "../../transcript/projection"
 import type { Transcript } from "../src/api"
 import { envelope, fixtures, primaryMessages } from "./fixtures"
+import { compactSession } from "./session"
 
 const sources: Record<string, { source_id: string; token: string }> = JSON.parse(
   process.env.SPOOL_WEB_FIXTURES!,
@@ -53,11 +54,12 @@ test("browse, filter independent stores, deep-link and return with browser histo
   ).toBeVisible()
 })
 
-test("links name sessions by ID, open a linked message and resolve shared IDs", async ({
+test("compact citations open a linked message and legacy links resolve shared IDs", async ({
   page,
+  request,
 }) => {
-  // Source-qualified links keep their source even when the ID is currently unique.
-  // Message 50 is before the latest page, so the reader loads back to it.
+  const paged = await compactSession(request, sources.laptop!.source_id, "ses_paged")
+  // A legacy link to a message before the latest page still loads back to it.
   await page.goto(`${selection("laptop", "ses_paged")}#50`)
   await expect(page).toHaveURL(`${selection("laptop", "ses_paged")}#50`)
   const linked = page.locator('[id="50"]')
@@ -68,22 +70,39 @@ test("links name sessions by ID, open a linked message and resolve shared IDs", 
   await page.screenshot({ path: path.join(artifacts, "spool-linked-message.png") })
   await page.locator('[id="48"]').hover()
   const citation = page.getByRole("link", { name: "Link to message 48" })
-  await expect(citation).toHaveAttribute("href", /\/ses_paged\?entry=.+&revision=1$/)
+  const cited = `/sessions/${paged}?entry=long-47&revision=1`
+  await expect(citation).toHaveAttribute("href", cited)
   await citation.click()
-  await expect(page).toHaveURL(/\/ses_paged\?entry=.+&revision=1$/)
+  await expect(page).toHaveURL(cited)
   await expect(page.locator('[id="48"]')).toContainClass("linked")
   await expect(linked).toHaveCount(1)
   await page.getByRole("button", { name: "Show later messages" }).click()
   await expect(page.locator('[id="100"]')).toHaveCount(1)
 
-  // An ID that several sources archived asks which one.
-  await page.goto("/sessions/ses_reader")
+  // A legacy bare ID offers source-qualified choices and keeps its citation.
+  const suffix = "?entry=other-answer&revision=1#4"
+  await page.goto(`/sessions/ses_reader${suffix}`)
   await expect(page.getByRole("alert")).toContainText("More than one source")
-  await page.getByRole("link", { name: `${sources.laptop!.source_id}/ses_reader` }).click()
+  const candidates = page.getByRole("alert").getByRole("link")
+  await expect(candidates).toHaveCount(2)
+  const candidate = page.getByRole("link", { name: `${sources.laptop!.source_id}/ses_reader` })
+  await expect(candidate).toHaveAttribute("href", selection("laptop", "ses_reader") + suffix)
+  const origin = await page.evaluate(() => performance.timeOrigin)
+  await candidate.click()
+  await expect(page).toHaveURL(selection("laptop", "ses_reader") + suffix)
   await expect(
     page.getByText("This conversation belongs to the laptop source.", { exact: true }),
   ).toBeVisible()
   const message = page.locator('[data-message-id="other-answer"]')
+  await expect(message).toHaveClass(/linked/)
+  const list = page.getByRole("navigation", { name: "Sessions" })
+  await expect(list.getByRole("link", { name: "The same ID, another machine" })).toHaveAttribute("aria-current", "page")
+  await expect(list.getByRole("link", { name: "A quieter session browser" })).not.toHaveAttribute("aria-current")
+  await page.goBack()
+  await expect(candidate).toBeVisible()
+  await page.goForward()
+  await expect(message).toHaveClass(/linked/)
+  expect(await page.evaluate(() => performance.timeOrigin)).toBe(origin)
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"])
   await message.hover()
   await message.getByRole("button", { name: /Copy text of message/ }).click()
@@ -95,7 +114,7 @@ test("links name sessions by ID, open a linked message and resolve shared IDs", 
   await expect(second.getByText("second result")).toBeVisible()
 })
 
-test("discover mid-turn speech, find scoped tool evidence and download its pinned transcript", async ({ page }) => {
+test("discover mid-turn speech, find scoped tool evidence and download its pinned transcript", async ({ page, request }) => {
   // With no pending deliveries, the presence poll holds the request for 25 seconds.
   test.setTimeout(60_000)
   const online = await page.request.post("/v1/delivery/poll", {
@@ -103,7 +122,13 @@ test("discover mid-turn speech, find scoped tool evidence and download its pinne
     data: { running: ["ses_reader"], starts_enabled: false, model_selection: true, outcomes: [] },
   })
   expect(online.ok()).toBe(true)
-  await page.goto("/?section=sessions")
+  const ref = await compactSession(request, sources.studio!.source_id, "ses_reader")
+  const sessionPath = `/sessions/${ref}`
+  const legacy = `${selection("studio", "ses_reader")}#5`
+  await page.goto(legacy)
+  const origin = await page.evaluate(() => performance.timeOrigin)
+  const draft = page.getByRole("textbox", { name: "Message" })
+  await draft.fill("Keep this draft while investigating.")
   const global = page.getByRole("textbox", { name: "Find a session" })
   await global.fill("Working tree clean")
   await expect(page.getByText("No matching sessions.")).toBeVisible()
@@ -111,7 +136,7 @@ test("discover mid-turn speech, find scoped tool evidence and download its pinne
   await expect(page.getByRole("link", { name: /A quieter session browser/ })).toBeVisible()
   await global.fill("Café 東京")
   const hit = page.getByRole("link", { name: /A quieter session browser/ })
-  await expect(hit).toHaveAttribute("href", /\/ses_reader\?revision=1&passage=p\./)
+  await expect(hit).toHaveAttribute("href", new RegExp(`^${sessionPath}\\?revision=1&passage=p\\.`))
   await hit.click()
   const cited = page.getByLabel("Cited passage")
   await expect(cited).toContainText("Café 東京")
@@ -119,19 +144,44 @@ test("discover mid-turn speech, find scoped tool evidence and download its pinne
   expect(short.ok()).toBe(true)
   const shortHit = (await short.json()).sessions.find((session: { session_id: string }) => session.session_id === "ses_reader")
   expect(shortHit).toMatchObject({
+    session: ref,
     hit: { passage: new URL(page.url()).searchParams.get("passage") },
   })
   await expect(page.locator(".linked").filter({ has: cited })).toBeVisible()
   await expect(page.locator('[data-message-id="message-response"]')).not.toHaveClass(/linked/)
-  const draft = page.getByRole("textbox", { name: "Message" })
-  await draft.fill("Keep this draft while investigating.")
+  await expect(draft).toHaveValue("Keep this draft while investigating.")
+  await page.goBack()
+  await expect(page).toHaveURL(legacy)
+  await expect(page.locator('[id="5"]')).toHaveClass(/linked/)
+  await expect(draft).toHaveValue("Keep this draft while investigating.")
+  await page.goForward()
+  await expect(cited).toContainText("Café 東京")
+  await expect(page.getByRole("link", { name: "Latest conversation" })).toHaveAttribute("href", sessionPath)
+  expect(await page.evaluate(() => performance.timeOrigin)).toBe(origin)
   await page.getByRole("button", { name: "Search this transcript" }).click()
   await page.getByRole("searchbox", { name: "Search text and tool evidence" }).fill("Working tree clean")
+  const searchRequest = page.waitForRequest(request => new URL(request.url()).pathname === "/api/session-evidence")
   await page.getByRole("button", { name: "Find", exact: true }).click()
+  expect(Object.fromEntries(new URL((await searchRequest).url()).searchParams)).toEqual({
+    session: ref, revision: "1", q: "Working tree clean",
+  })
   const evidence = page.getByRole("link", { name: /#3 .*Working tree clean/s })
   await expect(evidence).not.toContainText("state:")
-  await expect(evidence).toHaveAttribute("href", /\/ses_reader\?revision=1&passage=p\./)
+  await expect(evidence).toHaveAttribute("href", new RegExp(`^${sessionPath}\\?revision=1&passage=p\\.`))
+  const gate = Promise.withResolvers<void>()
+  await page.route(`**/api/sessions/${ref}?**`, async route => {
+    await gate.promise
+    await route.continue()
+  }, { times: 1 })
   await evidence.click()
+  try {
+    await expect(page.getByText("Opening conversation…")).toBeVisible()
+    await expect(cited).toHaveCount(0)
+    await expect(page.locator(".linked")).toHaveCount(0)
+    await expect(draft).toHaveValue("Keep this draft while investigating.")
+  } finally {
+    gate.resolve()
+  }
   const linked = page.locator('[data-message-id="message-preflight-1"]')
   await expect(linked).toHaveClass(/linked/)
   const tool = linked.locator("details.tool")
@@ -177,6 +227,17 @@ test("discover mid-turn speech, find scoped tool evidence and download its pinne
   }))
   await page.getByRole("button", { name: "Download transcript" }).click()
   await expect(page.getByRole("alert")).toContainText("Couldn’t verify the transcript")
+  // Make both copies writable without changing machine presence in other tests.
+  const other = await compactSession(request, sources.laptop!.source_id, "ses_reader")
+  await page.route(`**/api/sessions/${other}?**`, async route => {
+    const response = await route.fetch()
+    await route.fulfill({ response, json: { ...await response.json(), status: "idle" } })
+  })
+  await global.fill(other)
+  await page.getByRole("link", { name: "The same ID, another machine" }).click()
+  await expect(page.getByRole("heading", { name: "The same ID, another machine" })).toBeVisible()
+  await expect(draft).toHaveValue("")
+  expect(await page.evaluate(() => performance.timeOrigin)).toBe(origin)
   await page.goto(`${selection("studio", "ses_reader")}?entry=message-response&revision=99`)
   await expect(page.getByRole("alert")).toContainText("This session changed")
   await expect(page.locator("[data-message-id]")).toHaveCount(0)
@@ -184,13 +245,14 @@ test("discover mid-turn speech, find scoped tool evidence and download its pinne
   await expect(page.getByRole("heading", { name: "A quieter session browser" })).toBeVisible()
 })
 
-test("a partless shell hit opens its archived output", async ({ page }) => {
+test("a partless shell hit opens its archived output", async ({ page, request }) => {
+  const ref = await compactSession(request, sources.laptop!.source_id, "ses_errors")
   await page.goto(selection("laptop", "ses_errors"))
   await page.getByRole("button", { name: "Search this transcript" }).click()
   await page.getByRole("searchbox", { name: "Search text and tool evidence" }).fill("truncated")
   await page.getByRole("button", { name: "Find", exact: true }).click()
   const hit = page.getByRole("link", { name: /#3 .*truncated/s })
-  await expect(hit).toHaveAttribute("href", /\/ses_errors\?revision=1&passage=p\./)
+  await expect(hit).toHaveAttribute("href", new RegExp(`^/sessions/${ref}\\?revision=1&passage=p\\.`))
   await hit.click()
   const evidence = page.locator('[data-message-id="shell"] details')
   await expect(evidence).toHaveAttribute("open", "")
@@ -279,10 +341,20 @@ test("read replies and expand grouped activity, tool results and compaction", as
   await expect(activity).toHaveAttribute("open", "")
 })
 
-test("parent and child links keep sessions on their source", async ({ page }) => {
-  const child = selection("studio", "ses_empty")
-  const parent = selection("studio", "ses_reader")
-  await page.goto(child)
+test("compact parent, fork and child links keep sessions on their source", async ({ page, request }) => {
+  const studio = sources.studio!.source_id
+  const [parentRef, childRef, otherRef] = await Promise.all([
+    compactSession(request, studio, "ses_reader"),
+    compactSession(request, studio, "ses_empty"),
+    compactSession(request, sources.laptop!.source_id, "ses_reader"),
+  ])
+  expect(parentRef).not.toBe(otherRef)
+  const parent = `/sessions/${parentRef}`
+  const child = `/sessions/${childRef}`
+  await page.goto(selection("studio", "ses_empty"))
+  const list = page.getByRole("navigation", { name: "Sessions" })
+  await expect(list.getByRole("link", { name: "A quieter session browser" })).toHaveAttribute("href", parent)
+  await expect(list.getByRole("link", { name: "The same ID, another machine" })).toHaveAttribute("href", `/sessions/${otherRef}`)
   const info = page.getByRole("button", { name: "Session details" })
   await info.hover()
   const link = page.getByRole("link", { name: "Parent session" })
@@ -298,8 +370,21 @@ test("parent and child links keep sessions on their source", async ({ page }) =>
   await expect(childLink).toHaveAttribute("href", child)
   await page.screenshot({ path: path.join(artifacts, "spool-children.png") })
   await childLink.click()
+  await expect(page).toHaveURL(child)
   await expect(page.getByRole("heading", { name: "An empty session" })).toBeVisible()
-  await page.goto(selection("laptop", "ses_reader"))
+  await page.goto(selection("studio", "ses_security"))
+  await info.hover()
+  const fork = page.getByRole("link", { name: "Forked from" })
+  await expect(fork).toHaveAttribute("href", parent)
+  await fork.click()
+  await expect(page).toHaveURL(parent)
+  await expect(page.getByRole("heading", { name: "A quieter session browser" })).toBeVisible()
+
+  await page.goto(selection("laptop", "ses_errors"))
+  await page.locator("summary").filter({ hasText: "Delegation reported completed" }).click()
+  const recorded = page.getByRole("link", { name: "Referenced session" })
+  await expect(recorded).toHaveAttribute("href", selection("laptop", "ses_reader"))
+  await recorded.click()
   await expect(page.getByRole("heading", { name: "The same ID, another machine" })).toBeVisible()
   await expect(children).toHaveCount(0)
 })

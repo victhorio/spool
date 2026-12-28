@@ -115,6 +115,7 @@ export const fixtures = [
   {
     source: "studio",
     id: "ses_security",
+    fork: "ses_reader",
     title: "Untrusted content stays inert",
     project: "spool",
     updated: now + 60,
@@ -214,6 +215,12 @@ export const fixtures = [
         time: time(5),
         preserved: "Future message fields remain readable.",
       },
+      {
+        id: "delegation",
+        type: "synthetic",
+        time: time(6),
+        metadata: { source: "subagent", childID: "ses_reader", state: "completed" },
+      },
     ],
   },
 ]
@@ -223,6 +230,7 @@ export function envelope(fixture: (typeof fixtures)[number], base_revision: stri
     id: fixture.id,
     title: fixture.title,
     ...("parentID" in fixture && fixture.parentID ? { parentID: fixture.parentID } : {}),
+    ...("fork" in fixture && fixture.fork ? { fork: { sessionID: fixture.fork } } : {}),
     location: { directory: `/synthetic/projects/${fixture.project}` },
     time: { created: now, updated: fixture.updated },
   }
