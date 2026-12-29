@@ -75,6 +75,13 @@ export async function validatePackagedArtifactShare(stack: LocalStack, address: 
     assert.equal(response.status, 404, path)
     await response.body?.cancel()
   }
+  for (const headers of [publicHeaders, previewHeaders]) {
+    const response = await fetch(`${ingress}/v1/artifacts/${artifact}/attachments`, {
+      method: "POST", headers: { ...headers, authorization: `Bearer ${source.token}` }, signal: stack.signal,
+    })
+    assert.equal(response.status, 404)
+    await response.body?.cancel()
+  }
 
   // Only the share lookup blocks on this policy. A table lock would also
   // block private previews before the request reached its separate worker.
@@ -130,6 +137,13 @@ export async function validatePackagedArtifactShare(stack: LocalStack, address: 
   assert.match(await revised.text(), /Revised share/)
   assert.equal((await get(publicImage, publicHeaders)).status, 404)
   assert.equal((await get(preview.pathname, previewHeaders)).status, 404)
+  const expiring = await reader(`${controls}/preview?revision=${edited.revision}`, "POST")
+  assert.equal(expiring.status, 201, await expiring.clone().text())
+  const expiringPath = new URL((await expiring.json()).url).pathname
+  await stack.sql(`UPDATE artifact_previews SET expires_at=now() WHERE page_id='${page.page_id}' AND revision=${edited.revision}`)
+  for (const path of [expiringPath, expiringPath.replace(/\/frame$/, `/attachments/${image.attachmentId}`)]) {
+    assert.equal((await get(path, previewHeaders)).status, 404)
+  }
   const revisedImage = `${sharedPath}/attachments/${edited.revision}/${image.attachmentId}`
   assert.equal((await get(revisedImage, publicHeaders)).status, 200)
   assert.equal((await reader(`${controls}/share`, "DELETE", { token })).status, 200)

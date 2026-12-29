@@ -113,8 +113,13 @@ x86-64-v3 build host. `spool-archive serve PORT` runs the service directly on
 loopback for local tests. Run `spool-archive migrate` first. Both commands
 read `server-blood/migrations/` from the repository root unless you set
 `SPOOL_MIGRATIONS_DIR`. Direct `serve` needs `SELECT` on `_sqlx_migrations`
-to verify the applied versions and checksums. To exercise ingress and the
-packaged workers, validate the image:
+to verify the applied versions and checksums.
+
+The artifact worker extracts references when pages are written and renders
+previews and shares. A native server started from the repository root runs
+`scripts/artifact-worker.ts` with Bun. To run from another directory, set
+`SPOOL_ARTIFACT_WORKER` to the compiled worker's path. To exercise ingress and
+the packaged workers, validate the image:
 
 ```sh
 docker build -f server-blood/Dockerfile -t spool-blood:local .

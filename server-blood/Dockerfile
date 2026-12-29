@@ -6,12 +6,12 @@ COPY web/package.json ./web/package.json
 RUN bun install --frozen-lockfile
 COPY plugin/src/transcript-stream.ts ./plugin/src/
 COPY transcript ./transcript
-COPY scripts/spool-worker.ts scripts/timeline-worker.ts scripts/share-rewrite.ts scripts/artifact-references.ts ./scripts/
+COPY scripts/spool-worker.ts scripts/timeline-worker.ts scripts/artifact-worker.ts scripts/artifact-references.ts ./scripts/
 COPY web ./web
 RUN bun run web:build \
     && mkdir /build/workers \
     && bun build --compile --aot ./scripts/spool-worker.ts --outfile=/build/workers/spool-worker \
-    && for worker in timeline-worker share-rewrite; do \
+    && for worker in timeline-worker artifact-worker; do \
          printf '#!/bin/sh\nexec /opt/spool/workers/spool-worker %s\n' "$worker" >"/build/workers/$worker"; \
          chmod 755 "/build/workers/$worker"; \
        done
@@ -52,6 +52,6 @@ WORKDIR /opt/spool
 RUN ln -s spool-archive /usr/local/bin/spool-server
 USER 10001:10001
 ENV PORT=8080 SPOOL_INTERNAL_PORT=8081 ASSETS_DIR=/opt/spool/web SPOOL_MIGRATIONS_DIR=/opt/spool/migrations \
-    SPOOL_TIMELINE_WORKER=/opt/spool/workers/timeline-worker SPOOL_SHARE_REWRITER=/opt/spool/workers/share-rewrite
+    SPOOL_TIMELINE_WORKER=/opt/spool/workers/timeline-worker SPOOL_ARTIFACT_WORKER=/opt/spool/workers/artifact-worker
 EXPOSE 8080
 ENTRYPOINT ["/opt/spool/entrypoint"]

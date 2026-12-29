@@ -7,6 +7,7 @@ type Request =
   | { operation: "render_markdown"; attachments: AttachmentLinks }
 
 try {
+  // Each request has a JSON header line followed by the original page text.
   const input = await Bun.stdin.text()
   const separator = input.indexOf("\n")
   const header = JSON.parse(input.slice(0, separator)) as Request

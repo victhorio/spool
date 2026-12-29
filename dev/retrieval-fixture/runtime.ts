@@ -48,7 +48,7 @@ export class RetrievalRuntime {
     const results = await Promise.allSettled([
       buildArchiveServer(this.repository, this.binary),
       command([process.execPath, "build", "--compile", "scripts/timeline-worker.ts", "--outfile", path.join(this.root, "spool-timeline")], this.repository),
-      command([process.execPath, "build", "--compile", "scripts/share-rewrite.ts", "--outfile", path.join(this.root, "spool-share-rewrite")], this.repository),
+      command([process.execPath, "build", "--compile", "scripts/artifact-worker.ts", "--outfile", path.join(this.root, "spool-artifact-worker")], this.repository),
       this.postgresBin ? this.startNative(this.postgresBin) : command(["docker", "run", "--detach", "--name", this.container,
         "--publish", "127.0.0.1::5432", "--tmpfs", "/var/lib/postgresql/data:rw,nosuid",
         "--memory", "512m", "-e", "POSTGRES_USER=spool", "-e", "POSTGRES_DB=spool",
@@ -113,7 +113,7 @@ export class RetrievalRuntime {
 
   private archiveEnv() {
     return { ...this.env, DATABASE_URL: this.database, SPOOL_MIGRATIONS_DIR: path.join(this.repository, "server-blood/migrations"),
-      SPOOL_SHARE_REWRITER: path.join(this.root, "spool-share-rewrite") }
+      SPOOL_ARTIFACT_WORKER: path.join(this.root, "spool-artifact-worker") }
   }
 
   sql(query: string) {

@@ -1,7 +1,7 @@
 // The packaged server selects one worker per process.
 switch (process.argv[2]) {
-  case "share-rewrite":
-    await import("./share-rewrite")
+  case "artifact-worker":
+    await import("./artifact-worker")
     break
   case "timeline-worker":
     await import("./timeline-worker")

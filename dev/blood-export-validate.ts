@@ -1104,7 +1104,7 @@ try {
         "--mount", `type=bind,src=${root},dst=${root},readonly`,
         "--mount", `type=bind,src=${certificate},dst=/etc/ssl/certs/ca-certificates.crt,readonly`,
         ...Object.entries({
-          PORT: `${port}`, SPOOL_INTERNAL_PORT: `${freePort()}`, DATABASE_URL: handoffDb.href, SPOOL_TIMELINE_WORKER: "", ...env,
+          PORT: `127.0.0.1:${port}`, SPOOL_INTERNAL_PORT: `${freePort()}`, DATABASE_URL: handoffDb.href, SPOOL_TIMELINE_WORKER: "", ...env,
         }).flatMap(([key, value]) => ["--env", `${key}=${value}`]),
         image])
       const url = `http://127.0.0.1:${port}`

@@ -34,7 +34,7 @@ async function expectJson(res: Promise<Response>, status: number) {
 }
 
 async function render(header: object, text: string) {
-  const worker = Bun.spawn([path.join(root, "spool-share-rewrite")], { stdin: "pipe", stdout: "pipe", env: {} })
+  const worker = Bun.spawn([path.join(root, "spool-artifact-worker")], { stdin: "pipe", stdout: "pipe", env: {} })
   worker.stdin.write(`${JSON.stringify(header)}\n${text}`)
   worker.stdin.end()
   const markup = await new Response(worker.stdout).text()

@@ -40,14 +40,14 @@ priv fn render_artifact(command: Option<std.sys.Command>, header: str, text: str
 }
 
 priv fn artifact_worker() -> Option<std.sys.Command> needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var("SPOOL_SHARE_REWRITER") is .Some(path) {
+    if std.sys.Env.var("SPOOL_ARTIFACT_WORKER") is .Some(path) {
         if path.is_empty() { return .None }
         return .Some(std.sys.command(path))
     }
-    if !(std.sys.Fs.exists("scripts/share-rewrite.ts") ?? false) { return .None }
+    if !(std.sys.Fs.exists("scripts/artifact-worker.ts") ?? false) { return .None }
     let command = std.sys.command("bun")
     std.sys.arg(mut command, "--no-env-file")
-    std.sys.arg(mut command, "scripts/share-rewrite.ts")
+    std.sys.arg(mut command, "scripts/artifact-worker.ts")
     .Some(move command)
 }
 

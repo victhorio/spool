@@ -16,7 +16,7 @@ const protectedArtifacts = ["art_bbbbbbbbbbbb", "art_cccccccccccc", "art_ddddddd
 
 async function seed() {
   // Exercise the persistence seam without coupling this suite to the parser's syntax rules.
-  const worker = path.join(root, "spool-share-rewrite")
+  const worker = path.join(root, "spool-artifact-worker")
   await writeFile(worker, `#!/bin/sh
 IFS= read -r header
 IFS= read -r names
