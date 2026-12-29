@@ -18,7 +18,7 @@ export class RetrievalRuntime {
   private readonly binary: string
   private native: Awaited<ReturnType<typeof startNativePostgres>> | undefined
 
-  constructor(readonly root: string, readonly repository: string, private readonly postgresBin?: string) {
+  constructor(readonly root: string, readonly repository: string, private readonly postgresBin = process.env.SPOOL_TEST_POSTGRES_BIN) {
     this.container = `spool-${path.basename(root)}`.toLowerCase()
     this.binary = path.join(root, "spool-archive")
     this.env = {

@@ -61,7 +61,9 @@ const expand = (file: string) => (file.startsWith("~/") ? path.join(homedir(), f
 // The installed commit must be fetchable, and must be what this checkout contains.
 const remote = await git("remote", "get-url", "origin")
 const slug = /github\.com[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?$/.exec(remote)?.[1] ?? fail(`origin is not a GitHub repository: ${remote}`)
-if (await git("status", "--porcelain", "--", "plugin", "client", "scripts")) fail("commit the plugin and daemon changes before installing")
+if (await git("status", "--porcelain", "--", "plugin", "client", "scripts/spool-agy-mcp.ts", "scripts/build-agy-mcp.ts")) {
+  fail("commit changes to the plugin, daemon and Antigravity MCP server before installing")
+}
 const commit = await git("rev-parse", "HEAD")
 await git("fetch", "--quiet", "origin")
 if (!(await git("branch", "--remotes", "--contains", commit, "--list", "origin/*"))) fail(`commit ${commit.slice(0, 12)} is not on GitHub; push it first`)

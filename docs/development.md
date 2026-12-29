@@ -46,7 +46,7 @@ then checks reference stability after capture and opt-out during a turn. It
 requires `agy` on `PATH`, with the ACP features from 1.6.5, on Apple Silicon
 macOS. It does not need Antigravity credentials. Set `SPOOL_TEST_POSTGRES_BIN`
 to a PostgreSQL 17 `bin` directory to use a disposable native PostgreSQL
-instead of Docker for this check.
+instead of Docker for this check and `retrieval:validate`.
 
 `bun run validate` builds a fresh sandbox and drives the daemon and packaged
 server through capture scenarios such as undo, conflicts, lost acknowledgements,

@@ -23,7 +23,7 @@ interface Delivery {
 
 const repository = path.resolve(import.meta.dir, "..")
 const root = await realpath(await mkdtemp(path.join(tmpdir(), "sa-")))
-const stack = new RetrievalRuntime(root, repository, process.env.SPOOL_TEST_POSTGRES_BIN)
+const stack = new RetrievalRuntime(root, repository)
 const stopSignals = stack.handleSignals()
 const ocRoot = path.join(root, "oc")
 const project = path.join(ocRoot, "project-a")
@@ -246,6 +246,9 @@ try {
   assert.equal((await send(second, "This must be rejected after disable.")).error?.code, "session_offline")
   const reconciled = await settled(held, "in-flight prompt reconciled after disable")
   assert.ok(["accepted", "uncertain"].includes(reconciled.state ?? ""), JSON.stringify(reconciled))
+  const withdrawn = await settled(queued, "queued follow-up reconciled after disable")
+  assert.equal(withdrawn.state, "failed", JSON.stringify(withdrawn))
+  assert.equal(withdrawn.code, "session_offline", JSON.stringify(withdrawn))
   await within(activeGemini.heldConnectionClosed, "held provider connection closed", 15_000)
   assert.ok(!activeGemini.observations.some(item => item.marker === "DO-NOT-RUN"))
   assert.equal((await execute("spool_read_messages", { session: second })).session, second)

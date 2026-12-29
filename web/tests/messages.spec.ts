@@ -145,7 +145,7 @@ test("only live managed Antigravity sessions can receive messages", async ({ pag
     return (await response.json()).commands as Delivery[]
   }
   const ocPresence = post("/v1/delivery/poll", oc, {
-    running: [], starts_enabled: false, model_selection: true, outcomes: [], wait_ms: 0,
+    running: [], starts_enabled: false, model_selection: true, outcomes: [],
   })
   await expect.poll(async () => {
     const response = await post("/v1/delivery/machines", agy, { machine: oc.source_id })
