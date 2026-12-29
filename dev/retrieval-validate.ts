@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { chmod, mkdtemp, realpath, rm } from "node:fs/promises"
+import { chmod, mkdtemp, readFile, realpath, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { isDeepStrictEqual } from "node:util"
@@ -11,6 +11,7 @@ import { agentQuery, evidence, longText, needle, seed, location, type Host } fro
 import { RetrievalRuntime } from "./retrieval-fixture/runtime"
 import { DeliveryFixture, type DeliveryResult } from "./retrieval-fixture/delivery"
 import { providerID } from "./retrieval-fixture/models"
+import { artifactContent, artifactImage, artifactNames, imageReference } from "./retrieval-fixture/artifact-agent"
 
 interface Source { source_id: string; token: string; alias?: string }
 interface FoundSession { session: string; machine: string; parent_session: string | null; repository: string | null; revision: string; captured_at: string; message_count: number; status: string; match: { index: number; excerpt: string; read_cursor: string } | null }
@@ -27,7 +28,6 @@ const hosts: Host[] = []
 const cases: string[] = []
 const delivery = new DeliveryFixture(root, runtime)
 const names = { find: "spool_find_sessions", search: "spool_search_messages", read: "spool_read_messages" }
-const artifactNames = ["spool_create_artifact", "spool_update_artifact", "spool_edit_artifact", "spool_find_artifacts", "spool_read_artifact"]
 const repoKey = "github.com/synthetic-spool/retrieval-fixture"
 const sharedID = "ses_retrieval_shared"
 const worktreeID = "ses_retrieval_worktree"
@@ -45,6 +45,7 @@ async function host(label: string, source: Source, proxy?: string, registerRemot
   const hostRoot = path.join(root, label)
   const value = await startOpenCode(hostRoot, await plugin, socketPath(hostRoot), runtime.signal, [{ package: path.join(repository, "dev", "retrieval-fixture"),
     options: { query: agentQuery, expectedText: evidence,
+      artifactFile: path.join(root, artifactImage),
       ...(registerRemoteModel ? { remoteModelDirectory: path.join(hostRoot, "project-b") } : {}) } }],
   { model: `${providerID}/availability` })
   await attachDaemon(value, { url: proxy ?? runtime.url, tokenFile, sourceAlias: source.alias })
@@ -304,25 +305,33 @@ try {
   assert.deepEqual(await tool<Read>(first, "read", { cursor: toolHit.matches[0]!.read_cursor }), rawTool)
   pass("tool evidence cursors and verified exports use the original-only capture")
 
-  interface Published { artifact: { id: string; revision: string; type: string; title: string; session: string | null; url: string } }
-  assert.ok((await first.client.skill.list({ location: location(first) })).data.some((skill) => skill.id === "spool.publishing-artifacts"))
-  const markdownFile = path.join(root, "synthetic-findings.md")
-  await Bun.write(markdownFile, "# Findings\n\nThe quartz cache misses on cold start.\n")
-  const published = await execute<Published>(first, "spool_create_artifact", { title: "Synthetic findings", path: markdownFile })
-  assert.equal(published.artifact.type, "text/markdown")
-  assert.equal(published.artifact.session, reference)
-  assert.equal(published.artifact.url, `${runtime.url}/artifacts/${published.artifact.id}`)
-  const edited = await execute<Published>(first, "spool_edit_artifact", { id: published.artifact.id, revision: "1", edits: [{ old: "cold start", new: "a cold start" }] })
-  assert.equal(edited.artifact.revision, "2")
-  const conflict = await execute<{ error: { code: string; current_revision: string } }>(first, "spool_update_artifact", { id: published.artifact.id, revision: "1", title: "Stale" })
-  assert.deepEqual(conflict.error, { code: "revision_conflict", current_revision: "2" })
-  const retitled = await execute<Published>(second, "spool_update_artifact", { id: published.artifact.id, revision: "2", title: "Synthetic findings, revised" })
-  assert.equal(retitled.artifact.title, "Synthetic findings, revised")
-  const readBack = await execute<{ text: string; next_offset: number | null }>(second, "spool_read_artifact", { id: published.artifact.id })
-  assert.deepEqual(readBack, { ...readBack, text: "# Findings\n\nThe quartz cache misses on a cold start.\n", next_offset: null })
-  const listedArtifacts = await execute<{ artifacts: { id: string }[] }>(second, "spool_find_artifacts", { query: "QUARTZ cache" })
-  assert.deepEqual(listedArtifacts.artifacts.map((item) => item.id), [published.artifact.id])
-  pass("real plugin publishes a file as an artifact with its session, edits it on the server, rejects a stale revision, and another source updates, reads and finds it")
+  const image = Buffer.alloc(1024 * 1024 + 4096, 255)
+  image.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0])
+  await Bun.write(path.join(root, artifactImage), image)
+  const publication = await agent(first, "general", "artifacts")
+  const { artifact_id, page_id, attachment_id, revision, url } = JSON.parse(publication.text)
+  const artifactCalls = publication.result.messages.flatMap(message => message.type === "assistant"
+    ? message.content.filter(part => part.type === "tool") : [])
+  assert.ok(artifactCalls.every(part => part.state.status === "completed"), JSON.stringify(artifactCalls))
+  assert.deepEqual(artifactCalls.map(part => part.name).sort(), ["skill", "read", ...artifactNames].sort())
+  assert.equal(url, `${runtime.url}/artifacts/${artifact_id}/pages/${page_id}`)
+  const indexed = await execute<{ session: string; title: string }>(first, "spool_read_artifact", { artifact_id })
+  assert.equal(indexed.session, await runtime.sql(`SELECT session_ref('${primary.source_id}', '${publication.result.info.id}')`))
+  assert.equal(indexed.title, "Synthetic report, revised")
+  const stale = await execute<{ error: { code: string; current_revision: string } }>(second, "spool_update_page", {
+    page_id, expected_revision: "1", delete: true,
+  })
+  assert.deepEqual(stale.error, { code: "revision_conflict", current_revision: revision })
+  const received = await execute<{ path: string; revision: string }>(second, "spool_read_page", { page_id })
+  assert.equal(received.revision, revision)
+  assert.equal(await readFile(received.path, "utf8"), artifactContent.replace("cold start", "a cold start") + imageReference)
+  assert.deepEqual(await readFile(path.join(path.dirname(received.path), artifactImage)), image)
+  const deleted = await execute(first, "spool_update_page", { page_id, expected_revision: revision, delete: true })
+  assert.deepEqual(deleted, { page_id })
+  const empty = await execute<{ pages: unknown[]; attachments: { attachment_id: string }[] }>(first, "spool_read_artifact", { artifact_id })
+  assert.deepEqual(empty.pages, [])
+  assert.deepEqual(empty.attachments.map(attachment => attachment.attachment_id), [attachment_id])
+  pass("scripted General agent loads the packaged publishing skill and exercises all nine tools with a byte-exact >1 MiB attachment; a second machine reads the revised page bundle and cannot delete a stale revision")
 
   // A session on the first machine, using the fixture model so delivery runs a real agent loop without a live model.
   const target = await first.client.session.create({ title: "Synthetic message target", agent: "general",

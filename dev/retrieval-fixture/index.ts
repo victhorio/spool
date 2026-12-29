@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { artifactAgent, artifactNames } from "./artifact-agent"
 import { providerID, remoteModelID, remoteModelRef, remoteVariant } from "./models"
 // The host supplies this public module; only its types use the production plugin's pinned SDK.
 const sdk = "@opencode/plugin"
@@ -6,7 +7,7 @@ const { Model, Plugin, Provider } = await import(sdk) as typeof import("../../pl
 
 export const toolNames = ["spool_find_sessions", "spool_search_messages", "spool_read_messages",
   "spool_save_transcript",
-  "spool_create_artifact", "spool_update_artifact", "spool_edit_artifact", "spool_find_artifacts", "spool_read_artifact",
+  ...artifactNames,
   "spool_send_message", "spool_list_machines", "spool_start_session", "spool_delivery_status"]
 export const remoteTask = "Perform the synthetic remote delivery task."
 export const remoteFollowUp = "Continue the synthetic task with this follow-up."
@@ -17,7 +18,7 @@ export default Plugin.define({
     if (typeof ctx.options.modelDelayMs === "number") await new Promise(resolve => setTimeout(resolve, Number(ctx.options.modelDelayMs)))
     const provider = Provider.ID.make(providerID)
     await ctx.provider.transform((providers) => {
-      const models = ["scripted", "availability", "delivery"].map((id) => Model.Info.default(provider, Model.ID.make(id)))
+      const models = ["scripted", "availability", "delivery", "artifacts"].map((id) => Model.Info.default(provider, Model.ID.make(id)))
       const remote = {
         ...Model.Info.default(provider, Model.ID.make(remoteModelID)),
         variants: [{ id: Model.VariantID.make(remoteVariant), settings: { temperature: 0.25 } }],
@@ -69,6 +70,7 @@ export default Plugin.define({
           const events = (() => {
             if (event.model.id === "availability") return text(JSON.stringify({ tools: available }))
             if (event.model.id === remoteModelID) return text("The synthetic remote task was delivered.")
+            if (event.model.id === "artifacts") return artifactAgent(results.length, resultText, call, text, String(ctx.options.artifactFile))
             if (event.model.id === "delivery") {
               if (!results.length) return call("spool_list_machines", {})
               const found = JSON.parse(resultText("spool_list_machines"))
