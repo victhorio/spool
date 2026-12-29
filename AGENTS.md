@@ -4,7 +4,7 @@ Spool archives coding-agent sessions across machines, starting with OpenCode.
 The archive preserves sessions even when their machines disappear. The artifact
 library keeps documents according to owner activity, favorites, shares and
 embedded images. Delivery reaches online Spool daemons to message existing
-sessions or start new ones on machines that allow remote starts.
+sessions or start new ones on online machines.
 Built-in reader-agent orchestration and session resume remain out of scope.
 
 ## Architecture
