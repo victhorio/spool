@@ -680,6 +680,13 @@ test("a Markdown share reads signed out, with an SVG and downloadable attachment
   }
 })
 
+test("Markdown made only of link definitions can render an empty body", async ({ request }) => {
+  const { path: direct } = await publishPage("Link definitions", "text/markdown", "[link]: https://example.invalid/\n")
+  const rendered = await request.get(`/api${direct}/render?revision=1`)
+  expect(rendered.status()).toBe(200)
+  expect(await rendered.text()).toBe("")
+})
+
 test("direct links load pages beyond the first index slice", async ({ page }) => {
   const id = await fixtures.create("Bounded page navigation")
   const first = await fixtures.page(id, "Front page", "text/plain", "The first page")

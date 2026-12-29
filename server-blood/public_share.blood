@@ -232,6 +232,5 @@ priv fn run_artifact_worker(program: std.sys.Command, header: str, text: str, li
         if count == 0 { break }
     }
     let .Some(.Code { code: 0 }) = child.wait_within(timeout)? else { fail ArchiveError.InvalidEvidence }
-    if output.is_empty() && !text.is_empty() { fail ArchiveError.InvalidEvidence }
     std.Vec.into_str(std.bytes.Bytes.into_vec(move output))?
 }
