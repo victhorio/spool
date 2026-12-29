@@ -39,7 +39,7 @@ export function scriptedGemini(opencode: { machine: string; directory: string })
       if (marker) observations.push({ marker, tools: scoped, response: response?.response })
       if (marker && tools.length) {
         if (!response && (marker === "FIRST-A" || marker === "FIRST-B")) {
-          const address = /<spool>From agent (\S+)(?: on [^,]+)?, not the user\.<\/spool>/.exec(promptText)?.[1]
+          const address = /<spool(?: delivery="[0-9a-f-]{36}")?>From agent (\S+)(?: on [^,]+)?, not the user\.<\/spool>/.exec(promptText)?.[1]
           assert.ok(address, "The starting prompt must carry a return address")
           assert.ok(scoped.includes("mcp_spool_send_message"), "Managed session is missing its reply tool")
           output = {

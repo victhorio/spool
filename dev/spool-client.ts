@@ -37,7 +37,7 @@ export async function attachDaemon(host: Awaited<ReturnType<typeof startOpenCode
   const daemon = Bun.spawn([binary, "daemon", directory], { cwd: path.join(host.root, "home"), env: host.env, stdout: "ignore", stderr: file })
   const stopOpenCode = host.stop
   host.stop = async () => {
-    if (daemon.exitCode === null) {
+    if (daemon.exitCode === null && daemon.signalCode === null) {
       daemon.kill()
       await daemon.exited
     }
@@ -52,7 +52,7 @@ export async function attachDaemon(host: Awaited<ReturnType<typeof startOpenCode
     await host.stop()
     throw error
   }
-  return host
+  return { ...host, daemon }
 }
 
 export function daemonDirectory(root: string) { return path.join(root, "spool") }

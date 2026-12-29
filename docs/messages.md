@@ -47,6 +47,7 @@ Antigravity handles follow-ups in order on the same connection, after the
 current turn finishes.
 Agent tasks and follow-ups start with a line such as
 `<spool>From agent 0/39501 on home-m4, not the user.</spool>`.
+Antigravity's opening tag also includes the delivery request ID.
 Use `0/39501` to reply. When the address has a live return route, replies can
 arrive before its first capture. An Antigravity start reserves its reply
 address before submitting the first prompt. The owner’s message text is unchanged.
