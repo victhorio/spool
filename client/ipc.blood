@@ -25,7 +25,7 @@ priv const HEADER_BUDGET: u64 = 750000000
 priv const DELIVERY_BODY: u64 = 6 * (65536 + 4096 + 2048)
 
 @derive(Copy)
-priv enum ArchiveRoute { Relay, DeliveryRead, Message, Start }
+priv enum ArchiveRoute { Relay, DeliveryRead, Message, Start, UnboundDelivery }
 
 priv fn read_request(fd: std.os.Fd, deadline: u64) -> LocalRequest
     needs { Native, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Unavailable } {
@@ -109,8 +109,9 @@ priv fn archive_route(route: str, method: str) -> Option<ArchiveRoute> {
     let end = route.find("?") ?? route.len()
     let path = route[0..end]
     if method == "POST" {
-        if path == "/v1/delivery/message" { return .Some(.Message) }
-        if path == "/v1/delivery/start" { return .Some(.Start) }
+        if path == "/local/delivery/message" { return .Some(.Message) }
+        if path == "/local/delivery/start" { return .Some(.Start) }
+        if path == "/v1/delivery/message" || path == "/v1/delivery/start" { return .Some(.UnboundDelivery) }
         if path == "/v1/delivery/machines" { return .Some(.DeliveryRead) }
         if path == "/v1/agent/discover" || path == "/v1/agent/search" || path == "/v1/agent/read" ||
             path == "/v1/artifacts" { return .Some(.Relay) }
@@ -131,13 +132,13 @@ priv fn archive_route(route: str, method: str) -> Option<ArchiveRoute> {
     .None
 }
 
-priv fn relay(http: u64, endpoint: Endpoint, fd: std.os.Fd, input: LocalRequest, body: [u8]) -> bool
+priv fn relay(http: u64, endpoint: Endpoint, fd: std.os.Fd, input: LocalRequest, path: str, body: [u8]) -> bool
     needs { Native } fails { std.Malformed } {
-    let export = input.route.starts_with("/v1/transcript-export")
+    let export = path.starts_with("/v1/transcript-export")
     let limit: u64 = if export { 0 } else { 1024 * 1024 }
     let timeout: u64 = if export { 180000 } else { 120000 }
     provide { std.mem.Arena } {
-        let url = std.ffi.CStr.from_str("${endpoint.base}${input.route}")?
+        let url = std.ffi.CStr.from_str("${endpoint.base}$path")?
         let verb = std.ffi.CStr.from_str(input.method)?
         let auth = std.ffi.CStr.from_str(endpoint.auth)?
         let type = std.ffi.CStr.from_str(if input.media.is_empty() { "" } else { "Content-Type: ${input.media}" })?
@@ -232,7 +233,12 @@ priv fn serve(http: u64, config: Config, conn: std.os.Fd, input: LocalRequest, r
         start.verified_sender = proof
         canonical = std.json.encode(start)
     }
-    if !relay(http, endpoint, conn, input, if canonical.is_empty() { body.view_of() } else { canonical })? {
+    let path = match route {
+        .Message => "/v1/delivery/message",
+        .Start => "/v1/delivery/start",
+        _ => input.route.clone(),
+    }
+    if !relay(http, endpoint, conn, input, path, if canonical.is_empty() { body.view_of() } else { canonical })? {
         reply(conn, 502, r#"{"error":{"code":"archive_unavailable"}}"#)?
     }
 }
@@ -292,6 +298,10 @@ priv fn route_clients(config: Config, ingress: std.sync.Channel<LocalConnection>
         }
         let .Some(route) = archive_route(input.route, input.method) else {
             finish(move conn, 404, r#"{"error":{"code":"not_found"}}"#)
+            continue
+        }
+        if route is .UnboundDelivery {
+            finish(move conn, 403, r#"{"error":{"code":"sender_unverified"}}"#)
             continue
         }
         if (route is .Message || route is .Start) && input.size > DELIVERY_BODY {
@@ -355,8 +365,10 @@ priv fn discard_job(move job: LocalJob) needs { std.sys.Net } {
 test "IPC exposes current tool operations, not a generic archive proxy" {
     assert archive_route("/v1/delivery/01234567-0000-0000-0000-000000000001", "GET") is .Some(.DeliveryRead)
     assert archive_route("/v1/artifacts/art_123456789abc?offset=42", "GET") is .Some(.Relay)
-    assert archive_route("/v1/delivery/message", "POST") is .Some(.Message)
-    assert archive_route("/v1/delivery/start", "POST") is .Some(.Start)
+    assert archive_route("/local/delivery/message", "POST") is .Some(.Message)
+    assert archive_route("/local/delivery/start", "POST") is .Some(.Start)
+    assert archive_route("/v1/delivery/message", "POST") is .Some(.UnboundDelivery)
+    assert archive_route("/v1/delivery/start", "POST") is .Some(.UnboundDelivery)
     assert archive_route("/v1/agent/find", "POST").is_none()
     assert archive_route("/v1/artifacts/../../delivery/poll", "PUT").is_none()
 }

@@ -47,7 +47,8 @@ before activating a new epoch. Use the new migrator for recovery.
 Deploy the server and reader first. Existing OpenCode polls and Antigravity
 sync continue to work. Upgrade the daemon and plugin together before resuming
 OpenCode agent delivery. The new daemon requires a verified sender and rejects
-standalone `spool send` calls.
+standalone `spool send` calls. A mixed daemon and plugin pair still supports
+archive reads, but rejects agent messages and starts until both are current.
 
 Enable [managed Antigravity delivery](client-setup.md#allow-managed-antigravity-delivery)
 for one destination with its existing alias and trusted workspaces. Check

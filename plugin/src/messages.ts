@@ -38,7 +38,8 @@ async function tracked(
 ): Promise<string> {
   const unknown = request ? toolError("delivery_outcome_unknown", { request }) : toolError("delivery_unavailable")
   try {
-    const response = await archiveFetch(archive, `/v1/delivery/${route}`, {
+    const submit = route === "message" || route === "start"
+    const response = await archiveFetch(archive, `/${submit ? "local" : "v1"}/delivery/${route}`, {
       method: body ? "POST" : "GET", headers: { "content-type": "application/json", accept: "application/json" },
       body: body ? JSON.stringify(body) : undefined, timeout: route === "start" ? 20_000 : 8_000, signal,
     })
@@ -47,6 +48,7 @@ async function tracked(
     const result = JSON.parse(raw)
     if (!response.ok) {
       const code = result.error?.code
+      if (submit && response.status === 404 && !response.headers.has("spool-reader-url")) return toolError("daemon_upgrade_required")
       if (code === "ambiguous_session") return ambiguous(response.status, result.error, "delivery_outcome_unknown")
       return trackedErrors.includes(code) ? toolError(code) : unknown
     }

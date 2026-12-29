@@ -95,6 +95,13 @@ try {
       managedDelivery: { executable: isolated.executable, mcpExecutable, workspaces: [project] },
     },
   })
+  await waitFor("OpenCode Spool and fixture plugins", async () => {
+    const { data } = await client.plugin.list({ location: { directory: project } })
+    const failed = data.find(plugin => plugin.state.status === "failed")
+    assert.equal(failed, undefined, JSON.stringify(failed))
+    return ["spool", "spool-retrieval-fixture"].every(id =>
+      data.some(plugin => plugin.id === id && plugin.state.status === "active")) || undefined
+  }, 30_000, stack.signal)
   const activeGemini = gemini
   const independent = await command([
     isolated.executable, "--no-server", "--print", "[SPOOL-INDEPENDENT]",
@@ -166,10 +173,12 @@ try {
   assert.equal(forgedRemote.status, 409)
   assert.equal((await forgedRemote.json()).error.code, "session_unmanaged")
   const local = await openArchive(socket)
-  const forgedLocal = await local.fetch("/v1/delivery/message", {
-    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...forged, from: origin.id }),
-  })
-  assert.equal((await forgedLocal.json()).error.code, "sender_unverified")
+  for (const prefix of ["/local", "/v1"]) {
+    const forgedLocal = await local.fetch(`${prefix}/delivery/message`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...forged, from: origin.id }),
+    })
+    assert.equal((await forgedLocal.json()).error.code, "sender_unverified")
+  }
   const cli = Bun.spawn([process.execPath, "scripts/spool.ts", "send"], {
     cwd: repository, env,
     stdin: new Blob([JSON.stringify({ from: origin.id, session: first, text: "This must be rejected." })]),
@@ -252,8 +261,7 @@ try {
 } finally {
   gemini?.releaseHold()
   try {
-    await host?.stop()
-    await stack.down()
+    try { await host?.stop() } finally { await stack.down() }
   } finally {
     gemini?.server.stop(true)
     proxy.stop(true)
