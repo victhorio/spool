@@ -1,0 +1,211 @@
+namespace spool_archive
+
+priv const ARTIFACT_LIST_CURSOR: u64 = 65
+priv const ARTIFACT_MATCH_LIMIT: u64 = 3
+priv const ARTIFACT_MACHINE_LIST_BYTES: u64 = 20 * 1024
+
+priv struct ArtifactListKey {
+    updated: str,
+    id: str,
+}
+
+priv struct ArtifactListRequest {
+    query: str,
+    view: str,
+    kind: str,
+    limit: u64,
+    after: Option<ArtifactListKey>,
+}
+
+priv fn parse_artifact_list(pairs: [(str, str)], reader: bool) -> ArtifactListRequest
+    fails { ArchiveError, std.Malformed } {
+    let name = if reader { "q" } else { "query" }
+    for (key, _) in pairs {
+        if key != "limit" && key != "cursor" && key != name && !(reader && (key == "view" || key == "kind")) {
+            fail ArchiveError.Malformed
+        }
+    }
+    if optional_param(pairs, "cursor")? is .Some(token) {
+        if pairs.len != 1 { fail ArchiveError.Malformed }
+        let bytes = cursor_bytes(token)?
+        let at: u64 = 1
+        if take_varint(bytes, mut at)? != ARTIFACT_LIST_CURSOR || take_flag(bytes, mut at)? != reader {
+            fail ArchiveError.Malformed
+        }
+        let query = take_string(bytes, mut at)?
+        let view = take_string(bytes, mut at)?
+        let kind = take_string(bytes, mut at)?
+        let limit = take_varint(bytes, mut at)?
+        let updated = take_string(bytes, mut at)?
+        let id = take_string(bytes, mut at)?
+        if at != bytes.len() || !valid_artifact_id(id) || !updated.ends_with("Z") ||
+            !(try std.time.parse_rfc3339(updated)).is_ok() {
+            fail ArchiveError.Malformed
+        }
+        return ArtifactListRequest { query: move query, view: move view, kind: move kind, limit,
+            after: .Some(ArtifactListKey { updated: move updated, id: move id }) }
+    }
+    let search = optional_param(pairs, name)?
+    let supplied = search.is_some()
+    let raw = search ?? ""
+    if raw.len() > 512 || raw.contains("\0") { fail ArchiveError.Malformed }
+    let query = trim_whitespace(raw)
+    if !reader && supplied && query.is_empty() { fail ArchiveError.Malformed }
+    let view = optional_param(pairs, "view")? ?? "recent"
+    let kind = if optional_param(pairs, "kind")? is .Some(value) {
+        if value.is_empty() { fail ArchiveError.Malformed }
+        value.clone()
+    } else { "" }
+    let limit = if optional_param(pairs, "limit")? is .Some(text) { std.num.parse_u64(text) ?? 0 } else { 20 }
+    ArtifactListRequest { query: query.to_owned(), view: move view, kind: move kind, limit, after: .None }
+}
+
+priv fn encode_artifact_list(request: ArtifactListRequest, reader: bool, key: ArtifactListKey) -> str {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(2)
+    put_varint(mut bytes, ARTIFACT_LIST_CURSOR)
+    bytes.push_byte(if reader { 1 } else { 0 })
+    put_string(mut bytes, request.query)
+    put_string(mut bytes, request.view)
+    put_string(mut bytes, request.kind)
+    put_varint(mut bytes, request.limit)
+    put_string(mut bytes, key.updated)
+    put_string(mut bytes, key.id)
+    std.enc.base64_str(bytes.view_of(), .UrlNoPad)
+}
+
+priv fn artifact_list(pairs: [(str, str)], reader: bool) -> str
+    needs { Native, Database } fails { ArchiveError, std.Malformed } {
+    let request = parse_artifact_list(pairs, reader)?
+    let max: u64 = if reader { 100 } else { 50 }
+    if request.limit == 0 || request.limit > max || (!reader && (request.view != "recent" || !request.kind.is_empty())) {
+        fail ArchiveError.Malformed
+    }
+    let terms = search_terms(request.query)
+    if !request.query.is_empty() && terms.is_empty() { fail ArchiveError.Malformed }
+    let result = artifact_list_rows(request, terms, reader)?
+    defer Native.clear(result)
+
+    let out = "{\"artifacts\":["
+    let count = Native.rows(result).to_u64()
+    let written: u64 = 0
+    for i in 0..std.num.min(count, request.limit) {
+        let item = required_text(result, i.to_i32(), 2)?
+        if !reader && written > 0 && out.len() + item.len() + 1 > ARTIFACT_MACHINE_LIST_BYTES { break }
+        if written > 0 { out.push(",") }
+        out.push(item)
+        written += 1
+    }
+    let next: Option<str> = if written < count {
+        let row = (written - 1).to_i32()
+        .Some(encode_artifact_list(request, reader, ArtifactListKey {
+            id: required_text(result, row, 0)?, updated: required_text(result, row, 1)? }))
+    } else { .None }
+    out.push("],\"next_cursor\":${std.json.encode(next)}}")
+    move out
+}
+
+priv fn artifact_list_rows(request: ArtifactListRequest, terms: [str], reader: bool) -> u64
+    needs { Native, Database } fails { ArchiveError, std.Malformed } {
+    let shared = "EXISTS (SELECT 1 FROM artifact_pages s WHERE s.artifact_id=a.id AND s.share_token IS NOT NULL)"
+    let view = match request.view {
+        "recent" => "",
+        "favorites" => " AND EXISTS (SELECT 1 FROM artifact_owner o WHERE o.artifact_id=a.id AND o.favorite)",
+        "shared" => " AND $shared",
+        _ => fail ArchiveError.Malformed,
+    }
+    let kind = match request.kind {
+        "" => "",
+        "html" => " AND p.media_type='text/html'",
+        "markdown" => " AND p.media_type='text/markdown'",
+        "text" => " AND p.media_type='text/plain'",
+        "image" => " AND p.media_type LIKE 'image/%'",
+        _ => fail ArchiveError.Malformed,
+    }
+    let has_kind = if kind.is_empty() { "" } else {
+        " AND EXISTS (SELECT 1 FROM artifact_pages p WHERE p.artifact_id=a.id$kind)"
+    }
+    let updated = if request.after is .Some(key) { key.updated.clone() } else { "infinity" }
+    let id = if request.after is .Some(key) { key.id.clone() } else { "" }
+    let params: Vec<str> = ["${request.limit + 1}", move updated, move id]
+
+    let candidates = ""
+    let refs = ""
+    let summaries = "'matching_pages','[]'::jsonb,'matching_attachments','[]'::jsonb"
+    if !terms.is_empty() {
+        let titles = ""
+        let pages = ""
+        let files = ""
+        let marker = "$"
+        for term in terms {
+            params.push(like_pattern(term))
+            let pattern = "lower($marker${params.len()}::text COLLATE pg_c_utf8)"
+            titles.push(" AND lower(title COLLATE pg_c_utf8) LIKE $pattern")
+            pages.push(" AND lower((p.title || ' ' || coalesce(p.text_content,'')) COLLATE pg_c_utf8) LIKE $pattern")
+            files.push(" AND lower(f.name COLLATE pg_c_utf8) LIKE $pattern")
+        }
+        candidates = """
+            JOIN (
+                SELECT id FROM artifacts WHERE published_at IS NOT NULL$titles
+                UNION
+                SELECT p.artifact_id FROM artifact_pages p WHERE true$kind$pages
+                UNION
+                SELECT f.artifact_id FROM artifact_attachments f WHERE true$files
+            ) matches ON matches.id=a.id
+            """
+        let cap = ARTIFACT_MATCH_LIMIT
+        refs = """
+            CROSS JOIN LATERAL (
+                SELECT jsonb_agg(jsonb_build_object('page_id',id,'title',title) ORDER BY position)
+                    FILTER (WHERE n<=$cap) AS items, count(*)>$cap AS more
+                FROM (
+                    SELECT p.id,p.title,p.position,row_number() OVER (ORDER BY p.position) AS n
+                    FROM artifact_pages p WHERE p.artifact_id=a.id$kind$pages
+                    ORDER BY p.position LIMIT ${cap + 1}
+                ) found
+            ) pages
+            CROSS JOIN LATERAL (
+                SELECT jsonb_agg(jsonb_build_object('attachment_id',id,'name',name) ORDER BY name)
+                    FILTER (WHERE n<=$cap) AS items, count(*)>$cap AS more
+                FROM (
+                    SELECT f.id,f.name,row_number() OVER (ORDER BY f.name) AS n
+                    FROM artifact_attachments f WHERE f.artifact_id=a.id$files
+                    ORDER BY f.name LIMIT ${cap + 1}
+                ) found
+            ) files
+            """
+        summaries = """
+            'matching_pages',coalesce(pages.items,'[]'::jsonb),
+            'matching_attachments',coalesce(files.items,'[]'::jsonb),
+            'more_matching_pages',nullif(pages.more,false),
+            'more_matching_attachments',nullif(files.more,false)
+            """
+    }
+    let owner_columns = if reader { """
+        , 'source_label',src.label, 'favorite',coalesce(owner.favorite,false), 'has_public_link',$shared,
+        'default_page',jsonb_build_object('page_id',entry.id,'type',entry.media_type)
+        """ } else { "" }
+    let owner_joins = if reader { """
+        JOIN sources src ON src.id=a.source_id
+        LEFT JOIN artifact_owner owner ON owner.artifact_id=a.id
+        CROSS JOIN LATERAL (
+            SELECT id,media_type FROM artifact_pages p WHERE p.artifact_id=a.id ORDER BY position LIMIT 1
+        ) entry
+        """ } else { "" }
+    let timestamp = timestamp_sql("a.updated_at")
+    query("""
+        WITH selected AS (
+            SELECT a.id,a.title,a.source_id,a.created_at,a.updated_at
+            FROM artifacts a $candidates
+            WHERE a.published_at IS NOT NULL AND (a.updated_at,a.id)<($2::timestamptz,$3)$view$has_kind
+            ORDER BY a.updated_at DESC,a.id DESC LIMIT $1::int
+        )
+        SELECT a.id,$timestamp,jsonb_strip_nulls(jsonb_build_object(
+            'artifact_id',a.id, 'title',a.title,
+            'created_at',${timestamp_sql("a.created_at")}, 'updated_at',$timestamp,
+            $summaries $owner_columns
+        ))::text
+        FROM selected a $owner_joins $refs
+        ORDER BY a.updated_at DESC,a.id DESC
+        """, params)?
+}
