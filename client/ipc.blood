@@ -141,8 +141,10 @@ priv struct Status { url: str }
 
 priv fn serve(http: u64, config: Config, conn: std.os.Fd, input: LocalRequest)
     needs { Native, std.sys.Net } fails { std.sys.IoError, std.Malformed, Unavailable } {
-    let endpoint = if input.antigravity && input.route.starts_with("/v1/delivery/") {
+    let artifact = input.route.starts_with("/v1/artifacts")
+    let endpoint = if input.antigravity && (artifact || input.route.starts_with("/v1/delivery/")) {
         let .Some(antigravity) = config.antigravity else {
+            if artifact { return reply(conn, 401, r#"{"error":{"code":"unauthorized"}}"#)? }
             return reply(conn, 409, r#"{"error":{"code":"session_offline"}}"#)?
         }
         antigravity.archive.clone()

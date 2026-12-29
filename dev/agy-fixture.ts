@@ -4,6 +4,7 @@ import path from "node:path"
 import { command } from "./command"
 
 const mark = /\[SPOOL-([A-Z-]+)\]/g
+const deliveryServer = "spool_delivery"
 const spoolTools = ["send_message", "start_session", "list_machines", "delivery_status"]
 export const deniedMarker = "requires-permission"
 export const allowedMarker = "allowed-without-approval"
@@ -55,7 +56,7 @@ export function scriptedGemini(opencode: { machine: string; directory: string })
       const marker = promptText.match(mark)?.at(-1)?.slice(7, -1)
       const response = parts.slice(prompt + 1).findLast(part => part.functionResponse)?.functionResponse
       let output: object = { text: tools.length ? `Scripted Antigravity response: ${marker}` : "Synthetic Antigravity" }
-      const scoped = tools.map(tool => tool.name).filter(name => spoolTools.some(tool => name === `mcp_spool_${tool}`))
+      const scoped = tools.map(tool => tool.name).filter(name => spoolTools.some(tool => name === `mcp_${deliveryServer}_${tool}`))
       if (marker) observations.push({ marker, tools: scoped, response: response?.response })
       if (marker && tools.length) {
         if ((marker === "NATIVE-ASK" || marker === "NATIVE-ALLOW") && !response) {
@@ -75,10 +76,11 @@ export function scriptedGemini(opencode: { machine: string; directory: string })
         } else if (!response && marker.startsWith("FIRST-")) {
           const address = /<spool(?: delivery="[0-9a-f-]{36}")?>From agent (\S+)(?: on [^,]+)?, not the user\.<\/spool>/.exec(promptText)?.[1]
           assert.ok(address, "The starting prompt must carry a return address")
-          assert.ok(scoped.includes("mcp_spool_send_message"), "Managed session is missing its reply tool")
+          const name = `mcp_${deliveryServer}_send_message`
+          assert.ok(scoped.includes(name), "Managed session is missing its reply tool")
           output = {
             functionCall: {
-              name: "mcp_spool_send_message",
+              name,
               args: {
                 session: address,
                 text: `[SPOOL-REPLY-${marker.slice("FIRST-".length)}]`,
@@ -87,10 +89,11 @@ export function scriptedGemini(opencode: { machine: string; directory: string })
             },
           }
         } else if (!response && marker === "REVERSE") {
-          assert.ok(scoped.includes("mcp_spool_start_session"), "Managed session is missing its start tool")
+          const name = `mcp_${deliveryServer}_start_session`
+          assert.ok(scoped.includes(name), "Managed session is missing its start tool")
           output = {
             functionCall: {
-              name: "mcp_spool_start_session",
+              name,
               args: { ...opencode, text: "[SPOOL-REVERSE-START]", toolSummary: "Start an isolated OpenCode session." },
             },
           }
@@ -126,7 +129,7 @@ export async function isolateAgy(root: string, home: string, provider: string) {
     modelProvider: "gemini",
     auth: { type: "gemini-api-key" },
     permissions: {
-      allow: [...spoolTools.map(tool => `mcp(spool/${tool})`), "command(/bin/mkdir)"],
+      allow: [...spoolTools.map(tool => `mcp(${deliveryServer}/${tool})`), "command(/bin/mkdir)"],
       ask: ["command(/usr/bin/touch)"],
     },
   }), { mode: 0o600 })

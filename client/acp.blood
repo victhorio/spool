@@ -62,15 +62,16 @@ priv fn acp_initialize(handle: u64) -> bool needs { Acp } {
 }
 
 priv fn acp_new(handle: u64, config: Config, cwd: str) -> bool needs { Acp } {
+    let name = "spool_delivery"
     let server = McpServer {
-        name: "spool",
+        name: name.clone(),
         command: "${config.directory}/spool-agy-mcp",
         args: ["${config.directory}/spool.sock"],
     }
     acp_request(handle, 2, "session/new", std.json.encode(AcpNew {
         cwd: cwd.clone(),
         mcpServers: [server],
-        _meta: r#"{"antigravity":{"eagerMcpServers":["spool"]}}"#,
+        _meta: "{\"antigravity\":{\"eagerMcpServers\":[\"$name\"]}}",
     })) == 1
 }
 

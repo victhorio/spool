@@ -61,6 +61,10 @@ Messages to them return `session_unmanaged`. A managed session becomes read-only
 when its connection closes and returns `session_offline`. Spool doesn't resume
 these sessions or save messages for a later launch.
 
+Managed sessions receive messaging tools from the session-scoped
+`spool_delivery` MCP server. It can coexist with a global `spool` MCP
+server that provides artifact tools.
+
 ## Online status and outcomes
 
 A machine is online for one minute after its last delivery poll. An

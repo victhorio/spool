@@ -55,7 +55,9 @@ test("scoped MCP uses the Antigravity source and can cancel while resolving a re
 
   try {
     send("initialize", 1, { protocolVersion: "2025-03-26" })
-    expect((await next()).result.protocolVersion).toBe("2025-03-26")
+    expect((await next()).result).toMatchObject({
+      protocolVersion: "2025-03-26", serverInfo: { name: "spool_delivery" },
+    })
     message(2, "loopback/ses_target", childConversation)
     expect(JSON.parse((await next()).result.content[0].text)).toEqual({ error: { code: "session_unmanaged" } })
     expect(submissions).toEqual([])

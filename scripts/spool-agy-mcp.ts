@@ -70,7 +70,7 @@ for await (const line of input) {
       respond(id, { result: {
         protocolVersion: protocolVersions.includes(version) ? version : protocolVersions[0],
         capabilities: { tools: {} },
-        serverInfo: { name: "spool", version: "1" },
+        serverInfo: { name: "spool_delivery", version: "1" },
       } })
       break
     }

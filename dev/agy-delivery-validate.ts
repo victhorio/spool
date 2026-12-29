@@ -245,6 +245,16 @@ try {
   const nativeID = await managedNativeID(first)
   const history = nativeLog(nativeID)
   assert.deepEqual(await nativeInputs(history), [agentPrompt(firstRequest, firstTask)])
+  const artifactQuery = new URLSearchParams({ title: "Linked Antigravity artifact", session: nativeID })
+  const artifactResponse = await fetch(`http://spool/v1/artifacts?${artifactQuery}`, {
+    unix: socket, method: "POST", body: "Synthetic Antigravity artifact",
+    headers: { "content-type": "text/plain", "spool-runtime": "antigravity" },
+    signal: stack.signal,
+  })
+  const artifact = (await artifactResponse.json()).artifact
+  assert.equal(artifactResponse.status, 201, JSON.stringify(artifact))
+  assert.equal(artifact.source_id, agy.source_id)
+  assert.equal(artifact.session_ref, first)
   assert.equal((await send(`${agy.alias}/${independentID}`, "This must be rejected.")).error?.code, "session_unmanaged")
   const independentSend = await archive(agy, "/v1/delivery/message", {
     id: Bun.randomUUIDv7(), from: independentID, session: first, text: "This must be rejected.",
