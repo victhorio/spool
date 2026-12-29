@@ -130,7 +130,7 @@ error text.
 
 ### Antigravity CLI
 
-The [opt-in collector](client-setup.md#optional-antigravity-cli-sync) scans
+The [Antigravity integration](client-setup.md#optional-antigravity-cli-integration) scans
 `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript_full.jsonl`
 on startup and checks for changes every two minutes. The compact log shortens
 tool output. `history.jsonl` supplies a workspace when its entries for that

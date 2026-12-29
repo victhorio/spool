@@ -42,19 +42,14 @@ missing that migration will refuse to start. Use an older binary only at the
 already active epoch. It cannot resolve compact links and may repair lineage
 before activating a new epoch. Use the new migrator for recovery.
 
-### Roll out managed Antigravity delivery
+### Roll out the Antigravity integration
 
-Deploy the server and reader first. Existing OpenCode polls and Antigravity
-sync continue to work. Upgrade the daemon and plugin to enable managed
-Antigravity delivery. The updated CLI's `spool send` requires an updated
-daemon and server. Remove `from` from existing scripts; messages are sent as
-the owner.
-
-Enable [managed Antigravity delivery](client-setup.md#allow-managed-antigravity-delivery)
-for one destination with its existing alias and trusted workspaces. Check
-OpenCode and Antigravity round trips, the reader's composer and archive capture
-before enabling other destinations. Remove the local Antigravity delivery
-marker if the destination should return to sync-only mode.
+Deploy the server and reader first. Then upgrade the daemon and plugin.
+OpenCode starts are available by default, and machines with existing
+Antigravity sync also accept Antigravity starts under the same alias.
+Check starts and replies for both runtimes on one machine before upgrading
+the others. Follow-ups already queued during the upgrade keep their original
+expiry.
 
 ### Switch database writers
 

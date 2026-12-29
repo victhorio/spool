@@ -152,7 +152,6 @@ priv fn execute(local: u64, config: Config, server: OpenCode, command: Delivery,
     let prior: PromptState = if command.replayed { prompt_state(local, server, path, id, deadline)? } else { .NoSession }
     if prior is .Accepted { return accepted() }
     if command.kind == "start" {
-        if !starts_enabled(config) { return refused(command, "start_disabled") }
         let .Some(directory) = resolve_directory(config, command.directory) else { return refused(command, "directory_unavailable") }
         let model: Option<Model> = match command.model {
             .None => .None,
@@ -171,7 +170,6 @@ priv fn execute(local: u64, config: Config, server: OpenCode, command: Delivery,
             },
         }
         if resolve_directory(config, command.directory) != .Some(directory.clone()) { return refused(command, "directory_changed") }
-        if !starts_enabled(config) { return refused(command, "start_disabled") }
         let create = Start { id: command.session.clone(), location: Location { directory: directory.clone() }, model }
         let body = std.json.encode(create)
         let reply = request(local, server.endpoint, "POST", "/api/session", body, remaining(deadline)?, 2 * 1024 * 1024)?
@@ -187,7 +185,6 @@ priv fn execute(local: u64, config: Config, server: OpenCode, command: Delivery,
             if selected.field("providerID")?.as_str()? != wanted.providerID || selected.field("id")?.as_str()? != wanted.id ||
                 (wanted.variant.is_some() && selected.opt_str("variant")? != wanted.variant) { return uncertain() }
         }
-        if !starts_enabled(config) { return refused(command, "start_disabled") }
     } else if command.kind != "message" {
         return uncertain()
     }
@@ -216,7 +213,7 @@ priv fn poll_delivery(local: u64, remote: u64, config: Config, server: OpenCode,
     needs { Native, std.sys.Fs, std.sys.Clock } fails { Unavailable, std.Malformed, std.json.Bad } {
     let poll = Poll {
         running: runnable(local, server)?,
-        starts_enabled: starts_enabled(config),
+        starts_enabled: true,
         model_selection: true,
         outcomes: pending.clone(),
     }

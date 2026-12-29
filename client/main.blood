@@ -26,7 +26,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
             std.sys.Stdio.eprintln("Spool: could not lock the daemon directory")
             return 1
         }
-        if config.managed_agy.is_some() && Acp.install_shutdown() == 0 { return 1 }
+        if config.antigravity.is_some() && Acp.install_shutdown() == 0 { return 1 }
         provide { std.tasks.PoolTasks } { run(config) }
     }
 }
@@ -57,8 +57,8 @@ priv fn run(config: Config) -> u8
             }
         }
         let agy_delivery = fork {
-            if config.antigravity is .Some(source) && config.managed_agy is .Some(settings) {
-                managed_agy_worker(config, source, settings)
+            if config.antigravity is .Some(source) {
+                managed_agy_worker(config, source)
             }
         }
         let first = fork { ipc_worker(config, jobs) ?? std.sys.Process.exit(1) }

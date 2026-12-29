@@ -29,60 +29,30 @@ token-file paths, and capture settings are in `~/.config/spool/config.json`.
 The default OpenCode token file is `~/.config/spool/source.token`. Use the
 machine's existing alias on upgrades; aliases are permanent.
 
-## Optional Antigravity CLI sync
+Online OpenCode sources support remote starts. Any valid source on your
+archive can start a session in a directory accessible to the destination user.
 
-Use a separate alias for the Antigravity source:
+<a id="optional-antigravity-cli-sync"></a>
+
+## Optional Antigravity CLI integration
+
+Install `agy` on `PATH`, sign in locally, and use a separate alias for the
+Antigravity source:
 
 ```sh
 bun run install-plugin --antigravity work-laptop-agy
 ```
 
-After device approval, Spool captures existing and future `agy` conversations,
-including tool arguments and output. The Antigravity token lives in
-`~/.config/spool/antigravity.token`. Capture works even if OpenCode is down, and
-sessions opened outside Spool are read-only. `--no-antigravity` stops capture and
-managed delivery while keeping the token and archive.
+After device approval, Spool archives existing and future conversations,
+including tool arguments and output. It also accepts remote starts at this
+alias and provides messaging tools in sessions it starts. Capture works when
+OpenCode is down. Independently opened Antigravity sessions are read-only.
 
-## Allow managed Antigravity delivery
-
-Install `agy` on `PATH` and sign in locally. The ACP integration was tested
-with Antigravity CLI 1.6.5. Enable this on a destination only after updating
-the Spool server and enabling Antigravity sync:
-
-```sh
-bun run install-plugin --allow-antigravity-delivery \
-  --antigravity-workspace /absolute/path/to/project
-```
-
-Repeat `--antigravity-workspace` for each directory to allow. Spool checks the
-exact resolved directory; a parent directory does not allow its subdirectories
-or other worktrees. Antigravity's ACP mode can run repository hooks without a
-trust prompt. List only workspaces you trust. Updating the workspace list
-replaces the previous list.
-The destination uses the Antigravity alias from sync setup. OpenCode remote
-starts are a separate setting.
-
-Spool starts Antigravity with its configured default model and permission rules.
-It cancels permission requests that require an operator. It installs the
-messaging tools only in sessions it starts and controls. Each daemon can keep
-four Antigravity sessions live. A session becomes read-only after 30 minutes
-idle, or if the daemon loses its connection.
-
-Remove `~/.config/spool/allow-antigravity-delivery` to stop managed delivery
-without restarting the daemon. This disconnects managed sessions and leaves
-capture running. `bun run install-plugin --no-antigravity-delivery` also clears
-the installation's managed-delivery configuration.
-
-## Allow remote OpenCode starts
-
-```sh
-bun run install-plugin --allow-remote-starts
-```
-
-On first install, also supply the URL and source alias. Enabling remote starts
-lets any valid Spool source start a session in a directory accessible to the
-OpenCode user, using that project's agent, permissions, and model catalog.
-Remove `~/.config/spool/allow-remote-starts` to disable starts.
+Upgrades reuse the Antigravity alias and token and enable delivery for existing
+sync installations. Former opt-in markers and workspace lists have no effect.
+Run `bun run install-plugin --no-antigravity` to stop capture and delivery
+while keeping the alias, token, and archive. Use `--antigravity` with the same
+alias to re-enable the integration.
 
 ## Check the service
 

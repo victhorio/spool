@@ -1,4 +1,4 @@
-import { readFile, realpath, stat } from "node:fs/promises"
+import { readFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import path from "node:path"
 import { validSourceAlias, validUUID } from "../plugin/src/reference"
@@ -9,6 +9,12 @@ export interface SourceConfig {
   sourceID: string
   repositoryRemote?: string
   sourceAlias?: string
+}
+
+interface AntigravityOptions {
+  sourceAlias: string
+  tokenFile: string
+  enabled?: false
 }
 
 function filename(value: unknown, name: string): string {
@@ -30,35 +36,23 @@ export function archiveUrl(value: unknown): string {
   return parsed.toString().replace(/\/$/, "")
 }
 
-export function antigravityOptions(value: unknown, primary: { sourceAlias?: unknown; tokenFile?: unknown }) {
+export function antigravityOptions(value: unknown, primary: { sourceAlias?: unknown; tokenFile?: unknown }): AntigravityOptions {
+  // Earlier installers wrote managedDelivery alongside the source identity.
   if (!value || typeof value !== "object" || !("sourceAlias" in value) || !validSourceAlias(value.sourceAlias) ||
-      !("tokenFile" in value) || Object.keys(value).some(key => key !== "tokenFile" && key !== "sourceAlias" && key !== "managedDelivery")) {
+      !("tokenFile" in value) || Object.keys(value).some(key =>
+        key !== "tokenFile" && key !== "sourceAlias" && key !== "enabled" && key !== "managedDelivery")) {
     throw new Error("Spool antigravity requires sourceAlias and tokenFile")
   }
+  if ("enabled" in value && value.enabled !== false) throw new Error("Spool antigravity enabled must be false or omitted")
   const tokenFile = filename(value.tokenFile, "antigravity.tokenFile")
   if (value.sourceAlias === primary.sourceAlias || (primary.tokenFile && tokenFile === filename(primary.tokenFile, "tokenFile"))) {
     throw new Error("Antigravity needs a separate source alias and token file")
   }
-  return { sourceAlias: value.sourceAlias, tokenFile }
+  return { sourceAlias: value.sourceAlias, tokenFile, enabled: "enabled" in value ? false : undefined }
 }
 
-export async function antigravityWorkspaces(paths: readonly string[]): Promise<string[]> {
-  if (paths.length === 0) {
-    throw new Error("Antigravity delivery needs at least one --antigravity-workspace")
-  }
-  const workspaces = new Set<string>()
-  for (const item of paths) {
-    const file = filename(item, "antigravity workspace")
-    const resolved = await realpath(file)
-    if (!(await stat(resolved)).isDirectory()) throw new Error(`Antigravity workspace is not a directory: ${file}`)
-    workspaces.add(resolved)
-  }
-  return [...workspaces]
-}
-
-export async function configureAntigravity(primary: SourceConfig, value: unknown): Promise<SourceConfig> {
-  const options = antigravityOptions(value, primary)
-  const source = await configure({ ...options, url: primary.url, repositoryRemote: primary.repositoryRemote })
+export async function configureAntigravity(primary: SourceConfig, { sourceAlias, tokenFile }: AntigravityOptions): Promise<SourceConfig> {
+  const source = await configure({ sourceAlias, tokenFile, url: primary.url })
   if (source.sourceID === primary.sourceID) throw new Error("Antigravity needs a separate Spool source")
   return source
 }

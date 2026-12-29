@@ -16,9 +16,7 @@
 Agent sessions pile up on whichever laptop they ran on, then vanish. Spool
 captures them from [OpenCode](https://opencode.ai) as they happen and keeps
 them on a server you run. The same background service can
-[archive Antigravity CLI conversations](docs/client-setup.md#optional-antigravity-cli-sync)
-and [deliver messages](docs/client-setup.md#allow-managed-antigravity-delivery)
-to Antigravity sessions it starts.
+[archive Antigravity CLI conversations and deliver tasks](docs/client-setup.md#optional-antigravity-cli-integration).
 
 - **Archive.** Sessions from all your machines, grouped by repository, kept
   even after they're deleted locally.

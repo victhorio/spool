@@ -9,14 +9,6 @@ priv struct Source {
     alias: str,
 }
 
-@derive(std.Json)
-@std.Json(deny_unknown_fields)
-priv struct ManagedAgy {
-    executable: str,
-    mcpExecutable: str,
-    workspaces: Vec<str>,
-}
-
 priv struct Config {
     home: str,
     directory: str,
@@ -24,20 +16,7 @@ priv struct Config {
     opencode: str,
     source: Source,
     antigravity: Option<Source>,
-    managed_agy: Option<ManagedAgy>,
     repository_remote: str,
-}
-
-priv fn parse_managed_agy(source: std.json.Cursor) -> Option<ManagedAgy> fails { std.json.Bad, InvalidConfig } {
-    let .Some(raw) = source.opt_field("managedDelivery")? else { return .None }
-    let settings = raw.decode<ManagedAgy>()?
-    if !settings.executable.starts_with("/") || settings.executable.contains("\0") ||
-        !settings.mcpExecutable.starts_with("/") || settings.mcpExecutable.contains("\0") ||
-        settings.workspaces.is_empty() || settings.workspaces.len() > 100 { fail InvalidConfig {} }
-    for directory in settings.workspaces {
-        if !directory.starts_with("/") || directory.contains("\0") { fail InvalidConfig {} }
-    }
-    .Some(settings)
 }
 
 priv fn uuid(value: str) -> bool {
@@ -81,9 +60,14 @@ priv fn load_config(directory: str, file: str) -> Config needs { std.sys.Env, st
     let url = settings.field("url")?.as_str()?
     let base = if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() }
     let primary = source(base, settings)?
-    let agy_settings = settings.opt_field("antigravity")?
-    let agy: Option<Source> = match agy_settings {
-        .Some(cursor) => .Some(source(base, cursor)?),
+    let agy: Option<Source> = match settings.opt_field("antigravity")? {
+        .Some(cursor) => {
+            let active = match cursor.opt_field("enabled")? {
+                .Some(flag) => flag.as_bool()?,
+                .None => true,
+            }
+            if active { .Some(source(base, cursor)?) } else { .None }
+        },
         .None => .None,
     }
     if agy is .Some(other) && other.id == primary.id { fail InvalidConfig {} }
@@ -96,26 +80,6 @@ priv fn load_config(directory: str, file: str) -> Config needs { std.sys.Env, st
         opencode,
         source: primary,
         antigravity: agy,
-        managed_agy: match agy_settings {
-            .Some(cursor) => parse_managed_agy(cursor)?,
-            .None => .None,
-        },
         repository_remote: settings.str_or("repositoryRemote", "")?,
-    }
-}
-
-priv fn starts_enabled(config: Config) -> bool needs { std.sys.Fs } {
-    config_marker(config, "allow-remote-starts")
-}
-
-priv fn agy_delivery_marker(config: Config) -> bool needs { std.sys.Fs } {
-    config_marker(config, "allow-antigravity-delivery")
-}
-
-priv fn config_marker(config: Config, name: str) -> bool needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.lstat("${config.directory}/$name")?.kind == .File
-    } catch {
-        std.sys.IoError { .. } => false,
     }
 }

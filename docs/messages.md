@@ -2,36 +2,36 @@
 
 Spool delivers prompts to reachable OpenCode sessions and Antigravity CLI
 sessions Spool starts and controls. An agent with a return route can start a
-session on a machine that allows remote starts, or message an existing reachable
-session. The recipient can reply using the sender's address in the prompt.
+remote session or message an existing reachable session. The recipient can reply
+using the sender's address in the prompt.
 
 ## Start a remote session
 
-The destination must be online and allow [OpenCode remote
-starts](client-setup.md#allow-remote-opencode-starts) or [managed Antigravity
-delivery](client-setup.md#allow-managed-antigravity-delivery). It does not need an
-open terminal or an existing session.
+The destination must be online. Use the machine alias for OpenCode or its
+[Antigravity alias](client-setup.md#optional-antigravity-cli-integration)
+for Antigravity.
 
 1. `spool_list_machines` shows other machines, whether they are online, and
    their delivery capabilities.
 2. Call `spool_start_session` with `machine` and the task as `text`. Optionally
    supply an existing absolute `directory` or `~/path` on the destination.
-   With no directory, OpenCode starts in the destination user's home.
+   With no directory, the session starts in the destination user's home.
    If the machine advertises `start_with_model`, you can also specify
    `model` as `provider/model` or `provider/model#variant`.
 3. Once the destination accepts the task, Spool returns the session reference
    and reader link. Use either with `spool_send_message` immediately. The
    reader and `spool_read_messages` can show the transcript once it is captured.
 
-An opted-in OpenCode source can start in any directory accessible to the
-OpenCode user. An opted-in Antigravity source needs an explicit allowed
-workspace and uses the destination's default model. It rejects `model` with
-`model_selection_unsupported`. Each runtime checks consent and directory locally,
-and uses its normal permissions.
+Both runtimes use the requested directory and the destination's permissions.
+Antigravity uses the ACP default model, which can differ from the interactive
+CLI selection. Antigravity starts do not accept `model`. ACP can run repository
+hooks without a trust prompt, so use directories you trust. Spool denies
+interactive permission requests. When an agent starts an Antigravity session,
+Spool instructs it to report blockers to the originating Spool session.
 
 For example, `{"machine":"home","model":"openai/gpt-6.2-sol#low","text":"Run ls ~ and send back the output."}`
-starts one session directly on `home`. Omitting `model` uses the destination's
-default. An older destination returns `model_selection_unsupported` for an
+starts one OpenCode session directly on `home`. Omitting `model` uses the
+destination's default. An older destination returns `model_selection_unsupported` for an
 explicit selection. The destination checks its chat models in the requested
 directory. A start can stay `queued` while the Location's catalog loads.
 If the selection is still missing after the catalog has had time to load,
@@ -44,9 +44,10 @@ submission; provider errors can still occur during execution.
 Agents use `spool_send_message`. The owner can send from the reader or
 [the CLI](cli.md#send-a-message).
 OpenCode admits the message as a prompt or as steering for a running turn.
-Antigravity handles follow-ups in order on the same connection, after the
-current turn finishes. Spool can offer a message to a managed Antigravity
-session for up to 40 minutes after queueing it. Other requests have ten minutes.
+Spool queues Antigravity follow-ups in order while the same managed session
+stays connected. It stops waiting if the session closes or its presence lease
+expires. After the first offer, the follow-up has up to 40 minutes; retries do
+not extend that window. Other requests have ten minutes.
 Agent tasks and follow-ups start with a line such as
 `<spool>From agent 0/39501 on home-m4, not the user.</spool>`.
 Antigravity's opening tag also includes the delivery request ID.
