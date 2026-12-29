@@ -22,7 +22,8 @@ export function buildDaemon(): Promise<string> {
   })()
 }
 
-export async function attachDaemon(host: Awaited<ReturnType<typeof startOpenCode>>, options: Record<string, unknown>) {
+export async function attachDaemon(host: Awaited<ReturnType<typeof startOpenCode>>, options: Record<string, unknown>,
+  env: Record<string, string> = {}) {
   const opencode = Bun.which("opencode")
   if (!opencode) throw new Error("OpenCode must be on PATH")
   const directory = daemonDirectory(host.root)
@@ -34,7 +35,9 @@ export async function attachDaemon(host: Awaited<ReturnType<typeof startOpenCode
   const file = Bun.file(logPath)
   await Bun.write(file, "")
   await chmod(logPath, 0o600)
-  const daemon = Bun.spawn([binary, "daemon", directory], { cwd: path.join(host.root, "home"), env: host.env, stdout: "ignore", stderr: file })
+  const daemon = Bun.spawn([binary, "daemon", directory], {
+    cwd: path.join(host.root, "home"), env: { ...host.env, ...env }, stdout: "ignore", stderr: file,
+  })
   const stopOpenCode = host.stop
   host.stop = async () => {
     if (daemon.exitCode === null && daemon.signalCode === null) {

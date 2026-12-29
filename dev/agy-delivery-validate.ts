@@ -1,9 +1,9 @@
 import assert from "node:assert/strict"
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { buildAgyMcp } from "../scripts/build-agy-mcp"
-import { isolateAgy, scriptedGemini } from "./agy-fixture"
+import { allowedMarker, deniedMarker, fixtureClock, isolateAgy, scriptedGemini } from "./agy-fixture"
 import { flightTranscript } from "./antigravity"
 import { command, waitFor } from "./command"
 import { packPlugin, startOpenCode } from "./opencode"
@@ -32,10 +32,10 @@ const stack = new RetrievalRuntime(root, repository)
 const stopSignals = stack.handleSignals()
 const ocRoot = path.join(root, "oc")
 const project = path.join(ocRoot, "project-a")
+const checkout = path.join(ocRoot, "linked-worktree")
 const home = path.join(ocRoot, "home")
 const settings = daemonDirectory(ocRoot)
 const socket = socketPath(ocRoot)
-const marker = path.join(settings, "allow-antigravity-delivery")
 let host: Awaited<ReturnType<typeof startOpenCode>> | undefined
 let gemini: ReturnType<typeof scriptedGemini> | undefined
 let capturePaused = true
@@ -125,29 +125,27 @@ try {
   }
   const [oc, agy] = await Promise.all([source("fixture-oc"), source("fixture-agy")])
   gemini = scriptedGemini({ machine: oc.alias, directory: project })
-  const isolated = await isolateAgy(root, home, project, gemini.server.url.origin)
-  const mcpExecutable = path.join(root, "spool-agy-mcp")
-  await buildAgyMcp(mcpExecutable)
+  const isolated = await isolateAgy(root, home, gemini.server.url.origin)
+  await mkdir(settings, { recursive: true, mode: 0o700 })
+  const [clock] = await Promise.all([fixtureClock(root), buildAgyMcp(path.join(settings, "spool-agy-mcp"))])
   const ocHost = host = await startOpenCode(ocRoot, await packPlugin(root), socket, stack.signal, [{
     package: path.join(repository, "dev/retrieval-fixture"),
   }], { model: `${providerID}/availability` })
   const env = Object.assign(ocHost.env, isolated.env)
+  await command(["git", "init", "--quiet"], project, stack.env)
+  await command(["git", "commit", "--allow-empty", "--quiet", "-m", "Synthetic project"], project, stack.env)
+  await command(["git", "worktree", "add", "--quiet", "--detach", checkout], project, stack.env)
   const client = host.client
   const tokenFile = path.join(root, "oc.token")
   const agyToken = path.join(root, "agy.token")
-  await mkdir(settings, { mode: 0o700 })
-  for (const [file, content] of [[tokenFile, oc.token], [agyToken, agy.token],
-    [marker, ""], [path.join(settings, "allow-remote-starts"), ""]] as const) {
+  for (const [file, content] of [[tokenFile, oc.token], [agyToken, agy.token]] as const) {
     await writeFile(file, content, { mode: 0o600 })
   }
   const daemonOptions = {
     url: proxy.url.origin, tokenFile, sourceAlias: oc.alias,
-    antigravity: {
-      sourceAlias: agy.alias, tokenFile: agyToken,
-      managedDelivery: { executable: isolated.executable, mcpExecutable, workspaces: [project] },
-    },
+    antigravity: { sourceAlias: agy.alias, tokenFile: agyToken },
   }
-  const { daemon } = await attachDaemon(host, daemonOptions)
+  const { daemon } = await attachDaemon(host, daemonOptions, clock.env)
   await waitFor("OpenCode Spool and fixture plugins", async () => {
     const { data } = await client.plugin.list({ location: { directory: project } })
     const failed = data.find(plugin => plugin.state.status === "failed")
@@ -157,7 +155,7 @@ try {
   }, 30_000, stack.signal)
   const activeGemini = gemini
   const independent = await command([
-    isolated.executable, "--no-server", "--print", "[SPOOL-INDEPENDENT]",
+    path.join(root, "agy"), "--no-server", "--print", "[SPOOL-INDEPENDENT]",
     "--output-format", "stream-json", "--print-timeout", "15s",
   ], project, env)
   const independentID = independent.split("\n").map(line => JSON.parse(line))
@@ -207,21 +205,32 @@ try {
   }
   const start = (text: string, directory = project) =>
     execute("spool_start_session", { machine: agy.alias, directory, text })
+  const startAccepted = async (text: string, directory?: string) => accepted(await start(text, directory))
   const send = (session: string, text: string, request?: string) =>
     execute("spool_send_message", { session, text, ...(request ? { request } : {}) })
-
-  const [first, second] = await Promise.all(["A", "B"].map(async name => accepted(await start(`[SPOOL-FIRST-${name}]`))))
-  assert.notEqual(first, second)
-  assert.ok(lostRegistration?.polled, "Antigravity must keep polling while registration is pending")
-  assert.ok(lostRegistration.confirmed, "Antigravity must retry registration after losing the response")
-  await waitFor("both isolated pre-capture replies in the originating OpenCode session", async () => {
+  const waitForReplies = (expected: [string, string][]) => waitFor("scoped replies in the originating OpenCode session", async () => {
     const { messages } = await client.experimental.session.export({ sessionID: origin.id })
     const prompts = messages.filter(message => message.type === "user")
-    return [[first, "A"], [second, "B"]].every(([ref, name]) => {
+    return expected.every(([ref, name]) => {
       const replies = prompts.filter(message => message.text.endsWith(`[SPOOL-REPLY-${name}]`))
       return replies.length === 1 && replies[0]!.text.startsWith(`<spool>From agent ${ref} on ${agy.alias},`)
     }) || undefined
   }, 30_000, stack.signal)
+  async function managedNativeID(reference: string) {
+    const id = await stack.sql(`SELECT session_id FROM managed_sessions
+      WHERE source_id='${agy.source_id}' AND session_ref(source_id, session_id)='${reference}'`)
+    assert.match(id, /^[0-9a-f-]{36}$/)
+    return id
+  }
+  const waitForProvider = (...markers: string[]) => waitFor(`Gemini prompts ${markers.join(", ")}`, async () =>
+    markers.every(marker => activeGemini.observations.some(item => item.marker === marker && item.tools.length > 0)) || undefined,
+  20_000, stack.signal)
+
+  const [first, second] = await Promise.all([startAccepted("[SPOOL-FIRST-A]"), startAccepted("[SPOOL-FIRST-B]")])
+  assert.notEqual(first, second)
+  assert.ok(lostRegistration?.polled, "Antigravity must keep polling while registration is pending")
+  assert.ok(lostRegistration.confirmed, "Antigravity must retry registration after losing the response")
+  await waitForReplies([[first, "A"], [second, "B"]])
   assert.equal((await send(`${agy.alias}/${independentID}`, "This must be rejected.")).error?.code, "session_unmanaged")
   const independentSend = await archive(agy, "/v1/delivery/message", {
     id: Bun.randomUUIDv7(), from: independentID, session: first, text: "This must be rejected.",
@@ -232,9 +241,31 @@ try {
 
   const explicit = await execute("spool_start_session", { machine: agy.alias, directory: project, text: "Denied", model: "gemini/default" })
   assert.equal(explicit.error?.code, "model_selection_unsupported", JSON.stringify(explicit))
-  const blocked = await settled(await start("Denied", path.join(ocRoot, "project-b")), "untrusted start rejected")
-  assert.equal(blocked.state, "failed", JSON.stringify(blocked))
-  assert.equal(blocked.code, "workspace_untrusted", JSON.stringify(blocked))
+  const [extra, allowed, blocked] = await Promise.all([
+    startAccepted("[SPOOL-EXTRA-C]"), startAccepted("[SPOOL-NATIVE-ALLOW]", checkout), startAccepted("[SPOOL-BLOCKER]", checkout),
+  ])
+  assert.equal(new Set([first, second, extra, allowed, blocked]).size, 5)
+  await waitFor("all five Antigravity sessions on the same live source", async () =>
+    await stack.sql(`SELECT cardinality(managed) FROM machine_presence WHERE source_id='${agy.source_id}'`) === "5" || undefined,
+  15_000, stack.signal)
+  await waitForProvider("EXTRA-C")
+  await waitFor("native allow rule creates a marker in the linked worktree", async () =>
+    (await stat(path.join(checkout, allowedMarker)).catch(() => undefined))?.isDirectory() || undefined, 20_000, stack.signal)
+  const blockedLog = Bun.file(nativeLog(await managedNativeID(blocked)))
+  await waitFor("Antigravity recorded the interactive permission denial", async () => {
+    if (await blockedLog.exists()) return (await blockedLog.text()).includes("user denied permission to run command") || undefined
+  }, 20_000, stack.signal)
+  assert.equal(await Bun.file(path.join(checkout, deniedMarker)).exists(), false)
+  // Antigravity 1.6.5 ends this turn at the denied tool call. Prompt it again to
+  // exercise the original instructions and return path.
+  assert.ok((await send(blocked, "[SPOOL-REPORT-BLOCKER]")).request)
+  await waitFor("permission blocker reported to the uncaptured parent", async () => {
+    const { messages } = await client.experimental.session.export({ sessionID: origin.id })
+    return messages.some(message => message.type === "user" &&
+      message.text.includes(`[SPOOL-PERMISSION-BLOCKER]`) &&
+      message.text.startsWith(`<spool>From agent ${blocked} on ${agy.alias},`)) || undefined
+  }, 25_000, stack.signal)
+  console.log("PASS: five live sessions without opt-in markers; native allow worked in a new Git worktree, interactive approval was denied, and a follow-up reported the blocker to its parent")
 
   assert.ok((await send(first, "[SPOOL-REVERSE]")).request)
   const reverseID = await waitFor("Antigravity starts OpenCode before capture", async () => {
@@ -251,9 +282,7 @@ try {
   assert.equal(returned.state, "accepted", JSON.stringify(returned))
   const reverseRef = await stack.sql(`SELECT session_ref('${oc.source_id}', '${reverseID}')`)
   assert.match(reverseRef, /^0\/[1-9]\d*$/)
-  const nativeID = await stack.sql(`SELECT session_id FROM managed_sessions
-    WHERE source_id='${agy.source_id}' AND session_ref(source_id, session_id)='${first}'`)
-  assert.match(nativeID, /^[0-9a-f-]{36}$/)
+  const nativeID = await managedNativeID(first)
   const history = nativeLog(nativeID)
   const reply = `<spool delivery="${returned.request}">From agent ${reverseRef} on ${oc.alias}, not the user.</spool>\n\n[SPOOL-REVERSE-REPLY]`
   assert.ok((await nativeInputs(history)).some(input => input.includes(reply)), "The reply must name its OpenCode sender before capture")
@@ -321,35 +350,30 @@ try {
   console.log("PASS: CLI queues delivery as the owner to both runtimes and rejects the old from field")
 
   const held = await send(second, "[SPOOL-HOLD]")
-  assert.ok(held.request)
-  await within(activeGemini.heldPrompt, "Antigravity provider request", 30_000)
-  const queued = await send(second, "[SPOOL-DO-NOT-RUN]")
+  const heldRequest = await within(activeGemini.heldPrompt, "Antigravity provider request", 30_000)
+  assert.equal((await settled(held, "held turn admitted")).state, "accepted")
+  const heldID = await managedNativeID(second)
+  await waitFor("first Antigravity session idle and second running", async () =>
+    await stack.sql(`SELECT '${nativeID}'=ANY(managed) AND '${nativeID}'<>ALL(running) AND '${heldID}'=ANY(running)
+      FROM machine_presence WHERE source_id='${agy.source_id}'`) === "t" || undefined, 15_000, stack.signal)
+  const queued = await send(second, "[SPOOL-AFTER-HOLD]")
   assert.equal(queued.state, "queued", JSON.stringify(queued))
-  assert.ok(queued.request)
-  await rm(marker)
-  await waitFor("managed delivery withdrawn", async () =>
-    await canStart(oc, agy.alias) === false ? true : undefined, 25_000, stack.signal)
-  assert.equal((await send(second, "This must be rejected after disable.")).error?.code, "session_offline")
-  const reconciled = await settled(held, "in-flight prompt reconciled after disable")
-  assert.ok(["accepted", "uncertain"].includes(reconciled.state ?? ""), JSON.stringify(reconciled))
-  const withdrawn = await settled(queued, "queued follow-up reconciled after disable")
-  assert.equal(withdrawn.state, "failed", JSON.stringify(withdrawn))
-  assert.equal(withdrawn.code, "session_offline", JSON.stringify(withdrawn))
-  await within(activeGemini.heldConnectionClosed, "held provider connection closed", 15_000)
-  assert.ok(!activeGemini.observations.some(item => item.marker === "DO-NOT-RUN"))
-  assert.equal((await execute("spool_read_messages", { session: second })).session, second)
-  const nextIndependent = "[SPOOL-INDEPENDENT-AFTER-DISABLE]"
-  await command([isolated.executable, "--no-server", "--print", nextIndependent,
-    "--output-format", "stream-json", "--print-timeout", "15s"], project, env)
-  await client.session.command({ sessionID: origin.id, name: "spool-repair", text: "" })
-  await waitFor("sync continues after managed delivery is disabled", async () => {
-    const count = await stack.sql(`SELECT count(*) FROM sessions WHERE source_id='${agy.source_id}' AND info->>'title'='${nextIndependent}'`)
-    return count === "1" || undefined
-  }, 30_000, stack.signal)
-  console.log("PASS: removing the opt-in during a turn stops delivery while archived reads and local sync continue")
+  const receiptFile = (request: string) => Bun.file(path.join(settings, `antigravity-delivery-${agy.source_id}`, `${request}.json`))
+  const before = (await receiptFile(held.request!).json()).time.written_at
+  clock.advance(31)
+  const after = await settled(await send(first, "[SPOOL-AFTER-IDLE]"), "idle session replies after the old cutoff")
+  assert.equal(after.state, "accepted", JSON.stringify(after))
+  assert.ok((await receiptFile(after.request!).json()).time.written_at - before >= 1_860_000_000_000,
+    "The daemon's elapsed-time clock must advance by 31 minutes")
+  assert.equal((await execute("spool_delivery_status", { request: queued.request! })).state, "queued")
+  assert.ok(!activeGemini.observations.some(item => item.marker === "AFTER-HOLD"))
+  assert.equal(heldRequest.aborted, false, "The daemon must leave the original provider request open")
+  activeGemini.releaseHold()
+  const followup = await settled(queued, "busy session follow-up after the old cutoff")
+  assert.equal(followup.state, "accepted", JSON.stringify(followup))
+  await waitForProvider("AFTER-IDLE", "AFTER-HOLD")
+  console.log("PASS: active and idle sessions survive a 31-minute daemon clock advance and deliver follow-ups")
 
-  await writeFile(marker, "", { mode: 0o600 })
-  await waitFor("managed delivery re-enabled", async () => await canStart(oc, agy.alias) || undefined, 20_000, stack.signal)
   const crashRequest = Bun.randomUUIDv7()
   const observed = Promise.withResolvers<void>()
   lostAcceptance = { request: crashRequest, seen: observed.resolve }
@@ -362,13 +386,21 @@ try {
   daemon.kill("SIGKILL")
   await daemon.exited
   lostAcceptance = undefined
-  await attachDaemon(host, daemonOptions)
+  await attachDaemon(host, {
+    ...daemonOptions,
+    antigravity: { ...daemonOptions.antigravity, managedDelivery: {
+      executable: "/obsolete/agy", mcpExecutable: "/obsolete/spool-agy-mcp", workspaces: [project],
+    } },
+  }, clock.env)
   const recovered = await accepted(interrupted)
   assert.equal((await execute("spool_start_session", crashArgs)).session, recovered)
   assert.equal((await send(recovered, "This must be rejected after the crash.")).error?.code, "session_offline")
   assert.equal((await nativeInputs(nativeLog(registeredID))).filter(text => text.includes("[SPOOL-CRASH-ACK]")).length, 1)
   assert.equal(activeGemini.observations.filter(item => item.marker === "CRASH-ACK" && item.tools.length > 0).length, 1)
   console.log("PASS: SIGKILL before acknowledgement preserves the original receipt without repeating or resuming its turn")
+  const upgraded = await startAccepted("[SPOOL-FIRST-UPGRADED]", checkout)
+  await waitForReplies([[upgraded, "UPGRADED"]])
+  console.log("PASS: older daemon configuration keeps the same source and supports scoped replies in a new worktree")
 
   const offerSeconds = await stack.sql(`SELECT extract(epoch FROM offer_until-created_at)::int FROM deliveries WHERE id='${requestID}'`)
   assert.equal(offerSeconds, "2400")

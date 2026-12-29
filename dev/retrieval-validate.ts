@@ -142,7 +142,6 @@ try {
   await git(clone, "remote", "set-url", "origin", "https://github.com/synthetic-spool/retrieval-fixture.git")
   await git(second.root, "clone", "--no-hardlinks", main, alternate)
   await git(alternate, "remote", "set-url", "origin", "https://github.com/synthetic-spool/retrieval-fixture.git")
-  await delivery.enable(second)
   await seed(first, sharedID, main, "main")
   await seed(first, worktreeID, worktree, "worktree")
   await seed(second, sharedID, clone, "clone")

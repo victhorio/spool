@@ -76,7 +76,6 @@ try {
   await writeFile(tokenFile, receiver.token, { mode: 0o600 })
   const agyToken = path.join(settings, "agy.token")
   await writeFile(agyToken, agy.token, { mode: 0o600 })
-  await writeFile(path.join(settings, "allow-remote-starts"), "", { mode: 0o600 })
   const configFile = path.join(settings, "config.json")
   const url = archiveUrl(proxy.url.origin.replace("127.0.0.1", "localhost"))
   const settingsData = { url, tokenFile, sourceAlias: "blood-worker", antigravity: { tokenFile: agyToken, sourceAlias: "blood-agy" } }

@@ -952,7 +952,9 @@ try {
     `SELECT count(*) FROM messages WHERE source_id='${agy.source_id}' AND session_id='${conversation}'`,
   ) === "3" ? true : undefined, 15000, stack.signal)
   assert.equal(await stack.sql(`SELECT format FROM sessions WHERE source_id='${agy.source_id}' AND session_id='${conversation}'`), "antigravity.v1")
-  assert.equal(await stack.sql(`SELECT count(*) FROM machine_presence WHERE source_id='${agy.source_id}'`), "0")
+  await waitFor("Antigravity polls through ingress without advertising independently captured sessions", async () =>
+    await stack.sql(`SELECT starts_enabled AND cardinality(managed)=0 FROM machine_presence WHERE source_id='${agy.source_id}'`)
+      === "t" || undefined, 15_000, stack.signal)
   await captureHost.stop()
   const rewindId = "blood-antigravity-rewind"
   const rewindPath = `/v1/sync/sessions/${rewindId}/snapshot`

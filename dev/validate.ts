@@ -110,7 +110,9 @@ try {
   assert(!JSON.stringify(captured).includes("hidden-"))
   assert.equal(await archived(source, conversation), undefined)
   assert.equal(await stack.sql(`SELECT format FROM sessions WHERE session_id='${conversation}'`), "antigravity.v1")
-  assert.equal(await stack.sql(`SELECT count(*) FROM machine_presence WHERE source_id='${agy.source_id}'`), "0")
+  await waitFor("Antigravity advertises delivery without treating captures as managed", async () =>
+    await stack.sql(`SELECT starts_enabled AND cardinality(managed)=0 FROM machine_presence WHERE source_id='${agy.source_id}'`)
+      === "t" || undefined, 15_000, stack.signal)
   const archive = testArchive(stack.url, source.token)
   const find = async (query: string) => JSON.parse(await requestReader(archive, "find", { query })).sessions
   assert.match(captured.ref, /^0\/[1-9]\d*$/)
@@ -134,8 +136,6 @@ try {
   await waitFor("Antigravity update", async () => (await find("Telemetry confirmed")).length === 1 || undefined, 15_000, stack.signal)
   assert.equal((await archived(agy, conversation))?.messages.length, 5)
   assert.deepEqual(records.filter(r => r.session === conversation).map(r => r.supplied), [3, 2])
-  // Even an accidental poll with this source must never make an Antigravity session messageable.
-  await stack.sql(`INSERT INTO machine_presence (source_id, protocol) VALUES ('${agy.source_id}', 1)`)
   assert.equal((await find("liftoff"))[0].status, "unmanaged")
   const sent = await fetch(`${stack.url}/v1/delivery/message`, { method: "POST",
     headers: { authorization: `Bearer ${source.token}`, "content-type": "application/json" },

@@ -1,9 +1,8 @@
 import assert from "node:assert/strict"
-import { mkdir, symlink, unlink } from "node:fs/promises"
+import { symlink } from "node:fs/promises"
 import path from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { isSessionNotFoundError, type JsonValue, type ModelRef, type SessionTransferData } from "@opencode/client"
-import { daemonDirectory } from "../spool-client"
 import { waitFor } from "../command"
 import { location, type Host } from "./conversations"
 import { providerID, remoteModel, remoteModelID, remoteModelRef } from "./models"
@@ -13,7 +12,6 @@ type Execute = <T>(host: Host, name: string, input: Record<string, JsonValue>) =
 type Machine = { machine: string; online: boolean; capabilities: string[] }
 export type DeliveryResult = { request: string; state: string; session?: string; url?: string; code?: string }
 type Failure = { error: { code: string; candidates?: unknown } }
-type WireCommand = { id: string; session: string; kind: string }
 
 function nativeStart(receipt: DeliveryResult) {
   assert.match(receipt.session!, /^0\/[1-9]\d*$/)
@@ -31,7 +29,6 @@ export class DeliveryFixture {
   private readonly lifetime = new AbortController()
   private readonly blocked = new Set<string>()
   private readonly lost = new Set<string>()
-  private beforeCommands?: (commands: WireCommand[]) => Promise<void>
   private readonly proxy
 
   constructor(root: string, private readonly runtime: RetrievalRuntime) {
@@ -61,9 +58,7 @@ export class DeliveryFixture {
         })
         if (url.pathname !== "/v1/delivery/poll" || !response.ok) return response
         // Blood can send headers before the long-poll body is ready.
-        const payload = await response.json() as { commands: WireCommand[] }
-        await this.beforeCommands?.(payload.commands)
-        return Response.json(payload)
+        return Response.json(await response.json())
       },
       error: (error) => {
         if (!signal.aborted) console.error(`Synthetic delivery proxy failed in ${root}`, error)
@@ -77,12 +72,6 @@ export class DeliveryFixture {
     if (this.lifetime.signal.aborted) return
     this.lifetime.abort()
     this.proxy.stop(true)
-  }
-
-  async enable(host: Host) {
-    const marker = path.join(daemonDirectory(host.root), "allow-remote-starts")
-    await mkdir(path.dirname(marker), { recursive: true })
-    await Bun.write(marker, "")
   }
 
   async verify(input: {
@@ -108,9 +97,7 @@ export class DeliveryFixture {
     })
     assert.ok(!JSON.stringify(list).includes(second.root))
     const firstListed = await execute<{ machines: Machine[] }>(second, "spool_list_machines", { machine: primary })
-    assert.deepEqual(firstListed.machines[0]?.capabilities, ["message"])
-    const disabled = await execute<Failure>(second, "spool_start_session", { machine: primary, text: "Never deliver." })
-    assert.equal(disabled.error.code, "start_disabled")
+    assert.deepEqual(firstListed.machines[0]?.capabilities, ["message", "start", "start_with_model"])
     const noMachine = await call<Failure>("start_session", { text: "Never deliver." })
     assert.equal(noMachine.error.code, "malformed_request")
     const unknownMachine = await call<Failure>("start_session", { machine: "missing-machine", text: "Never deliver." })
@@ -124,7 +111,7 @@ export class DeliveryFixture {
     const staleRequest = Bun.randomUUIDv7("hex", Date.now() - 61 * 60_000)
     const expired = await call<Failure>("start_session", { machine: secondary, directory: checkout, request: staleRequest, text: "Never deliver." })
     assert.equal(expired.error.code, "request_expired")
-    pass("machine discovery exposes start capabilities; invalid models and directories and disabled or unknown hosts are rejected")
+    pass("OpenCode advertises remote starts by default; invalid inputs and unknown hosts are rejected")
 
     this.holdSnapshots = true
     const { text } = await runAgent()
@@ -186,24 +173,7 @@ export class DeliveryFixture {
       assert.deepEqual(invalid, { request: invalid.request, state: "failed", code: "directory_unavailable" })
       assert.equal((await second.client.session.list()).data.some((session) => session.id === `ses_spool_${invalid.request.replaceAll("-", "")}`), false)
     }
-    const marker = path.join(daemonDirectory(second.root), "allow-remote-starts")
-    this.beforeCommands = async (commands) => {
-      if (!commands.some((command) => command.kind === "start")) return
-      this.beforeCommands = undefined
-      await unlink(marker)
-    }
-    try {
-      const revoked = await start({ machine: secondary, directory: checkout, text: "Never run after consent changes." })
-      assert.deepEqual(revoked, { request: revoked.request, state: "failed", code: "start_disabled" })
-      assert.equal((await second.client.session.list()).data.some((session) => session.id === `ses_spool_${revoked.request.replaceAll("-", "")}`), false)
-      const revokedMachine = await call<{ machines: Machine[] }>("list_machines", { machine: secondary })
-      assert.deepEqual(revokedMachine.machines[0]?.capabilities, ["message"])
-    } finally {
-      this.beforeCommands = undefined
-      await this.enable(second)
-    }
-    await discover()
-    pass("destination home is the default directory; missing directories, files and consent revoked after queueing never reach OpenCode")
+    pass("destination home is the default directory; missing directories and files never reach OpenCode")
 
     const startRequest = Bun.randomUUIDv7()
     const messageRequest = Bun.randomUUIDv7()
