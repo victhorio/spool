@@ -6,10 +6,7 @@ import { validUUID } from "../plugin/src/reference"
 import { toolError } from "../plugin/src/tools"
 
 const socket = process.argv[2]
-const capability = process.env.SPOOL_AGY_CAPABILITY ?? ""
-if (!socket || !path.isAbsolute(socket) || !/^[a-f0-9]{64}$/.test(capability)) {
-  process.exit(2)
-}
+if (!socket || !path.isAbsolute(socket)) process.exit(2)
 
 const tools = messageTools()
 const protocolVersions = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
@@ -18,7 +15,7 @@ const metadataPrefix = "antigravity.google/"
 async function call(name: unknown, input: unknown, meta: Record<string, unknown> | undefined, signal: AbortSignal): Promise<string> {
   const conversation = meta?.[`${metadataPrefix}conversation_id`]
   if (!validUUID(conversation) || meta?.[`${metadataPrefix}root_conversation_id`] !== conversation) {
-    return toolError("sender_unverified")
+    return toolError("session_unmanaged")
   }
   const tool = tools.find(tool => tool.name === name)
   if (!tool) return toolError("not_found")
@@ -27,8 +24,7 @@ async function call(name: unknown, input: unknown, meta: Record<string, unknown>
     const fetch = archive.fetch
     archive.fetch = (route, init) => {
       const headers = new Headers(init.headers)
-      headers.set("spool-agy-capability", capability)
-      headers.set("spool-agy-conversation", conversation)
+      headers.set("spool-runtime", "antigravity")
       return fetch(route, { ...init, headers })
     }
     return await tool.run(archive, input, { sessionID: conversation, signal })

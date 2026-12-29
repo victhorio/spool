@@ -1,10 +1,9 @@
-import { type Archive, archiveFetch, boundedText, DaemonError } from "./archive"
+import { type Archive, archiveFetch, archiveForInput, boundedText, DaemonError } from "./archive"
 import { ambiguous, readerLink, sessionReferenceDescription, validCompactSession, validNativeSession, validSession, validSourceAlias, validUUID } from "./reference"
 import { maxRemoteModelBytes, validRemoteModel, validRemoteDirectory } from "./remote-starts"
 import { type Tool, toolError } from "./tools"
 
-const passed = ["malformed_request", "body_too_large", "not_found", "session_offline", "session_unmanaged",
-  "sender_unverified", "sender_unavailable", "unauthorized"]
+const passed = ["malformed_request", "payload_too_large", "not_found", "session_offline", "session_unmanaged", "unauthorized"]
 const trackedErrors = [...passed, "machine_not_found", "machine_offline", "start_unsupported", "start_disabled", "model_selection_unsupported", "same_machine",
   "target_unavailable", "request_conflict", "request_expired", "request_clock_skew", "session_purged"]
 
@@ -32,14 +31,27 @@ async function requestMessage(archive: Archive, input: unknown, from: unknown, s
   return tracked(archive, "message", { session, text, id, from }, signal, id)
 }
 
+export async function requestOwnerMessage(socket: string, input: unknown): Promise<string> {
+  if (input && typeof input === "object" && Object.hasOwn(input, "from")) {
+    return toolError("malformed_request", { message: "Remove from. CLI messages are sent as the owner." })
+  }
+  const value = object(input, ["session", "text"])
+  if (!value || !textInput(value.text)) return toolError("malformed_request")
+  const archive = await archiveForInput(socket, value)
+  const session = readerLink(archive, value.session)?.session ?? value.session
+  if (!validSession(session)) return toolError("malformed_request")
+  return tracked(archive, "owner", { session, text: value.text })
+}
+
 async function tracked(
   archive: Archive, route: string, body: Record<string, unknown> | undefined,
   signal?: AbortSignal, request?: string,
 ): Promise<string> {
-  const unknown = request ? toolError("delivery_outcome_unknown", { request }) : toolError("delivery_unavailable")
+  const unknown = request || route === "owner"
+    ? toolError("delivery_outcome_unknown", request ? { request } : {})
+    : toolError("delivery_unavailable")
   try {
-    const submit = route === "message" || route === "start"
-    const response = await archiveFetch(archive, `/${submit ? "local" : "v1"}/delivery/${route}`, {
+    const response = await archiveFetch(archive, `/v1/delivery/${route}`, {
       method: body ? "POST" : "GET", headers: { "content-type": "application/json", accept: "application/json" },
       body: body ? JSON.stringify(body) : undefined, timeout: route === "start" ? 20_000 : 8_000, signal,
     })
@@ -48,11 +60,13 @@ async function tracked(
     const result = JSON.parse(raw)
     if (!response.ok) {
       const code = result.error?.code
-      if (submit && response.status === 404 && !response.headers.has("spool-reader-url")) return toolError("daemon_upgrade_required")
       if (code === "ambiguous_session") return ambiguous(response.status, result.error, "delivery_outcome_unknown")
       return trackedErrors.includes(code) ? toolError(code) : unknown
     }
     if (route === "machines") return Array.isArray(result.machines) ? JSON.stringify(result) : unknown
+    if (route === "owner") {
+      return validUUID(result.id) && (result.status === "idle" || result.status === "running") ? JSON.stringify(result) : unknown
+    }
     if (result.request !== request || !["queued", "accepted", "legacy_acknowledged", "failed", "cancelled", "expired", "uncertain"].includes(result.state)) return unknown
     for (const field of ["session", "possible_session"] as const) {
       const refField = `${field}_ref`
