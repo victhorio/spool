@@ -59,6 +59,8 @@ priv const ARTIFACT_RENAME: u32 = 58
 priv const PAGE_ADD: u32 = 59
 priv const PAGE_READ: u32 = 60
 priv const PAGE_CONTENT: u32 = 61
+priv const ATTACHMENT_UPLOAD: u32 = 63
+priv const ATTACHMENT_CONTENT: u32 = 64
 priv const READER_PAGE: u32 = 70
 priv const READER_PAGE_SUMMARY: u32 = 71
 
@@ -267,7 +269,7 @@ priv fn artifact_host_route(route: u32) -> bool { share_route(route) || preview_
 
 priv fn buffered_download_route(route: u32) -> bool {
     route == READER_PAGE_CONTENT || artifact_host_route(route) || route == MESSAGE_DETAIL || route == READER_SESSION ||
-        route == READER_LISTING || route == SYNC_MANIFEST || route == PAGE_CONTENT
+        route == READER_LISTING || route == SYNC_MANIFEST || route == PAGE_CONTENT || route == ATTACHMENT_CONTENT
 }
 
 priv fn reader_route(route: u32) -> bool {
@@ -295,6 +297,10 @@ priv layer ArchiveRequests(epoch: u32, compress: bool): http.WorkerHandler
             ArchiveError.PageTitleConflict(title) => {
                 let name = std.json.encode(title)
                 .Reply(json_response(409, "{\"error\":{\"code\":\"page_title_conflict\",\"title\":$name}}"))
+            },
+            ArchiveError.AttachmentNameConflict(name) => {
+                let filename = std.json.encode(name)
+                .Reply(json_response(409, "{\"error\":{\"code\":\"attachment_name_conflict\",\"name\":$filename}}"))
             },
             ArchiveError.Unauthorized => .Reply(api_error(401, "unauthorized")),
             ArchiveError.Forbidden => .Reply(api_error(403, "forbidden")),
@@ -469,7 +475,11 @@ priv fn send_buffered(req: http.Request, meta: http.RequestMeta, move head: http
         .Binary(_) => .None,
     }
     if move ready is .Some(reply) {
-        reply.content_type = head.content_type() ?? fail ArchiveError.InvalidEvidence
+        reply.status = head.status
+        for header in head.headers.entries() {
+            let value = std.text.from_utf8_slice(header.value) catch { _ => fail ArchiveError.InvalidEvidence }
+            reply = reply.with_added_header(header.name, value)
+        }
         return .Reply(move reply)
     }
     if req.method() != .Head && !Downloads.start_buffered(meta.request_id, move body) { fail ArchiveError.Busy }

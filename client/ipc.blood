@@ -21,6 +21,7 @@ linear struct LocalConnection {
 
 priv const HEADER_BUDGET: u64 = 750000000
 priv const DELIVERY_BODY: u64 = 6 * (65536 + 4096 + 2048)
+priv const ARTIFACT_BYTES: u64 = 32 * 1024 * 1024
 
 priv fn read_request(fd: std.os.Fd, deadline: u64) -> LocalRequest
     needs { Native, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Unavailable } {
@@ -73,7 +74,7 @@ priv fn read_request(fd: std.os.Fd, deadline: u64) -> LocalRequest
         }
     }
     let size = length ?? 0
-    if size > 32 * 1024 * 1024 || input.len() - finish > size { fail Unavailable {} }
+    if size > ARTIFACT_BYTES || input.len() - finish > size { fail Unavailable {} }
     let prefix = std.bytes.Bytes.new()
     prefix.push_bytes(input.view_of()[finish..input.len()])
     LocalRequest { method: parts[0].clone(), route: parts[1].clone(), media, antigravity, size, prefix }
@@ -96,35 +97,63 @@ priv fn reply(fd: std.os.Fd, status: i32, body: str, extra: str = "") needs { st
 }
 
 priv fn archive_route(route: str, method: str) -> bool {
-    let end = route.find("?") ?? route.len()
-    let path = route[0..end]
+    let path = route[0..route.find("?") ?? route.len()]
+    if artifact_path(path) { return artifact_route(path, method) }
     if method == "POST" {
         return path == "/v1/agent/discover" || path == "/v1/agent/search" || path == "/v1/agent/read" ||
             path == "/v1/delivery/machines" || path == "/v1/delivery/start" || path == "/v1/delivery/message" ||
-            path == "/v1/delivery/owner" || path == "/v1/artifacts"
+            path == "/v1/delivery/owner"
     }
     if method == "GET" {
-        if path == "/v1/artifacts" || path == "/v1/transcript-export" { return true }
+        if path == "/v1/transcript-export" { return true }
         if path.starts_with("/v1/delivery/") {
             return uuid(path[13..path.len()])
         }
     }
-    if (method == "GET" || method == "PUT" || method == "PATCH") && path.starts_with("/v1/artifacts/art_") {
-        let id = path[18..path.len()]
-        if id.len() != 12 { return false }
-        for i in 0..id.len() {
-            let byte = id.byte(i)
-            if !(byte >= 'a' && byte <= 'z') && !(byte >= '0' && byte <= '9') { return false }
-        }
-        return true
-    }
     false
+}
+
+priv fn artifact_path(path: str) -> bool {
+    path == "/v1/artifacts" || path.starts_with("/v1/artifacts/") ||
+        path.starts_with("/v1/pages/") || path.starts_with("/v1/attachments/")
+}
+
+priv fn artifact_route(path: str, method: str) -> bool {
+    if path == "/v1/artifacts" { return method == "GET" || method == "POST" }
+    let parts = path.split("/")
+    if parts.len() < 4 || parts.len() > 5 { return false }
+    let id = parts[3]
+    if parts[2] == "artifacts" && artifact_id(id, "art_") {
+        if parts.len() == 4 { return method == "GET" || method == "PATCH" }
+        return method == "POST" && (parts[4] == "pages" || parts[4] == "attachments")
+    }
+    if parts[2] == "pages" && artifact_id(id, "page_") {
+        if parts.len() == 4 { return method == "GET" || method == "PUT" || method == "PATCH" }
+        return method == "GET" && parts[4] == "content"
+    }
+    parts[2] == "attachments" && artifact_id(id, "att_") && parts.len() == 5 && method == "GET" && parts[4] == "content"
+}
+
+priv fn artifact_id(id: str, prefix: str) -> bool {
+    if id.len() != prefix.len() + 12 || !id.starts_with(prefix) { return false }
+    for i in prefix.len()..id.len() {
+        let c = id.byte(i)
+        if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') { return false }
+    }
+    true
+}
+
+priv fn file_download(input: LocalRequest) -> bool {
+    let path = input.route[0..input.route.find("?") ?? input.route.len()]
+    input.method == "GET" && path.ends_with("/content") &&
+        (path.starts_with("/v1/pages/") || path.starts_with("/v1/attachments/"))
 }
 
 priv fn relay(http: u64, endpoint: Endpoint, fd: std.os.Fd, input: LocalRequest, body: [u8]) -> bool
     needs { Native } fails { std.Malformed } {
     let export = input.route.starts_with("/v1/transcript-export")
-    let limit: u64 = if export { 0 } else { 1024 * 1024 }
+    let file = file_download(input)
+    let limit: u64 = if export { 0 } else if file { ARTIFACT_BYTES } else { 1024 * 1024 }
     let timeout: u64 = if export { 180000 } else { 120000 }
     provide { std.mem.Arena } {
         let url = std.ffi.CStr.from_str("${endpoint.base}${input.route}")?
@@ -132,7 +161,8 @@ priv fn relay(http: u64, endpoint: Endpoint, fd: std.os.Fd, input: LocalRequest,
         let auth = std.ffi.CStr.from_str(endpoint.auth)?
         let type = std.ffi.CStr.from_str(if input.media.is_empty() { "" } else { "Content-Type: ${input.media}" })?
         let header = std.ffi.CStr.from_str("spool-reader-url: ${endpoint.base}")?
-        Native.request(http, url, verb, auth, type, header, 0, body, timeout, limit, fd.borrow().raw_fd()) != 0
+        Native.request(http, url, verb, auth, type, header, 0, body, timeout, limit, fd.borrow().raw_fd(),
+            if file { 1 } else { 0 }) != 0
     }
 }
 
@@ -141,7 +171,7 @@ priv struct Status { url: str }
 
 priv fn serve(http: u64, config: Config, conn: std.os.Fd, input: LocalRequest)
     needs { Native, std.sys.Net } fails { std.sys.IoError, std.Malformed, Unavailable } {
-    let artifact = input.route.starts_with("/v1/artifacts")
+    let artifact = artifact_path(input.route[0..input.route.find("?") ?? input.route.len()])
     let endpoint = if input.antigravity && (artifact || input.route.starts_with("/v1/delivery/")) {
         let .Some(antigravity) = config.antigravity else {
             if artifact { return reply(conn, 401, r#"{"error":{"code":"unauthorized"}}"#)? }
@@ -182,7 +212,7 @@ priv fn busy(move conn: std.os.Fd) needs { std.sys.Net } {
 }
 
 priv fn is_bulk(input: LocalRequest) -> bool {
-    input.route.starts_with("/v1/transcript-export") || input.size > 256 * 1024
+    input.route.starts_with("/v1/transcript-export") || file_download(input) || input.size > 256 * 1024
 }
 
 priv fn route_clients(config: Config, ingress: std.sync.Channel<LocalConnection>,
@@ -274,6 +304,13 @@ priv fn discard_job(move job: LocalJob) needs { std.sys.Net } {
 test "IPC exposes current tool operations, not a generic archive proxy" {
     assert archive_route("/v1/delivery/01234567-0000-0000-0000-000000000001", "GET")
     assert archive_route("/v1/artifacts/art_123456789abc?offset=42", "GET")
+    assert archive_route("/v1/artifacts/art_abcdefghijkm/attachments", "POST")
+    assert archive_route("/v1/pages/page_abcdefghijkm?cursor=1234", "GET")
+    assert archive_route("/v1/pages/page_abcdefghijkm/content?revision=1", "GET")
+    assert archive_route("/v1/attachments/att_abcdefghijkm/content", "GET")
+    assert !archive_route("/v1/attachments/att_abcdefghijkm/content", "PUT")
+    assert !archive_route("/v1/pages/page_abcdefghijkm/%2e%2e/content", "GET")
+    assert !archive_route("/v1/artifacts/art_abcdefghijkm/attachments/../pages", "POST")
     assert archive_route("/v1/delivery/message", "POST")
     assert archive_route("/v1/delivery/start", "POST")
     assert archive_route("/v1/delivery/owner", "POST")

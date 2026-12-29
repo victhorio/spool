@@ -1,4 +1,5 @@
 #include <libpq-fe.h>
+#include <limits.h>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <stdint.h>
@@ -61,6 +62,22 @@ uint64_t spool_archive_query(uint64_t connection, const char *sql,
         PQclear(result);
         return 1;
     }
+    if (state != NULL) fprintf(stderr, "{\"event\":\"database_error\",\"sqlstate\":\"%s\"}\n", state);
+    PQclear(result);
+    return 0;
+}
+
+uint64_t spool_archive_insert_attachments(uint64_t connection, const char *sql,
+                                          const char *artifact, const char *manifest,
+                                          const unsigned char *bytes, size_t length) {
+    if (length > INT_MAX) return 0;
+    const char *values[] = {artifact, manifest, length ? (const char *)bytes : ""};
+    const int lengths[] = {0, 0, (int)length};
+    const int formats[] = {0, 0, 1};
+    PGresult *result = PQexecParams((PGconn *)(uintptr_t)connection, sql, 3, NULL,
+                                  values, lengths, formats, 1);
+    if (PQresultStatus(result) == PGRES_TUPLES_OK) return (uintptr_t)result;
+    const char *state = PQresultErrorField(result, PG_DIAG_SQLSTATE);
     if (state != NULL) fprintf(stderr, "{\"event\":\"database_error\",\"sqlstate\":\"%s\"}\n", state);
     PQclear(result);
     return 0;

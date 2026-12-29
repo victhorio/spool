@@ -1,211 +1,309 @@
-import { open } from "node:fs/promises"
-import { homedir } from "node:os"
-import path from "node:path"
-import { type Archive, archiveFetch, boundedText, DaemonError } from "./archive"
-import { validCompactSession } from "./reference"
+import { type Archive, DaemonError } from "./archive"
+import {
+  type ArtifactIndex, type ArtifactList, type Attachment, type PageManifest, type PageReceipt,
+  ArtifactError, artifactJson, artifactResponse, jsonRequest, maximumArtifactBytes, maximumAttachmentBatch,
+  readerUrl, withQuery,
+} from "./artifact-api"
+import {
+  type PageType, attachmentBody, inlinePageBytes, inTemporaryBundle, pageBody, pageFormat, pageTypes,
+  saveAttachment, savePage,
+} from "./artifact-files"
 import { type Tool, toolError } from "./tools"
 
-type Input = Record<string, unknown>
-
-const maximumSize = 32 * 1024 * 1024
-const maximumResponse = 256 * 1024
-const types = {
-  markdown: "text/markdown", html: "text/html", text: "text/plain", svg: "image/svg+xml",
-  png: "image/png", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp",
-} as const
-type Type = keyof typeof types
-const textTypes: readonly Type[] = ["markdown", "html", "text", "svg"]
-const extensions: Record<string, Type> = {
-  ".md": "markdown", ".markdown": "markdown", ".html": "html", ".htm": "html", ".txt": "text",
-  ".svg": "svg", ".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg", ".gif": "gif", ".webp": "webp",
-}
-const passed = ["malformed_request", "not_found", "revision_conflict", "payload_too_large", "artifact_quota_exceeded",
-  "unsupported_content_type", "invalid_content", "not_text", "edit_not_found", "edit_not_unique", "unauthorized",
-  // Retry shortly: another large upload is in progress, or an ID collided.
-  "busy", "try_again"]
-
 const string = { type: "string", minLength: 1 }
-const id = { ...string, pattern: "^art_[a-z0-9]{12}$", description: "Artifact ID (art_…)." }
-const revision = { ...string, pattern: "^[0-9]{1,19}$", description: "The revision the change is based on, from the last result for this artifact." }
-const title = { ...string, maxLength: 256, description: "Short human-readable title." }
-const type = { type: "string", enum: Object.keys(types), description: "Content type. Required with content; with path, inferred from the extension (.md, .html, .txt, .svg, .png, .jpg, .gif, .webp) unless given." }
-const content = { type: "string", description: "Inline content for markdown, html, text or svg. Give content or path, not both." }
-const file = { ...string, description: "Absolute path (or ~/…) of a local file to publish instead of inline content." }
+const entityId = (prefix: string, description: string) => ({
+  ...string, pattern: `^${prefix}_[abcdefghijkmnpqrstuvwxyz23456789]{12}$`, description,
+})
+const artifact_id = entityId("art", "Artifact ID.")
+const page_id = entityId("page", "Page ID.")
+const attachment_id = entityId("att", "Attachment ID.")
+const expected_revision = {
+  ...string, pattern: "^[1-9][0-9]{0,18}$", description: "Page revision from the last read or successful write.",
+}
+const title = { ...string, maxLength: 256, description: "Short human-readable title (up to 256 UTF-8 bytes)." }
+const file = { ...string, description: "Absolute path or ~/… to a local file." }
+const body = {
+  path: file,
+  type: {
+    type: "string", enum: Object.keys(pageTypes),
+    description: "Required with content. With path, inferred from its extension unless supplied.",
+  },
+  content: { type: "string", description: "Inline text. Use type markdown, html, text or svg. Supply content or path." },
+}
+const cursor = { ...string, maxLength: 2048 }
+const maximumToolResultBytes = 50 * 1024
+const maximumEdits = 256
+const edits = {
+  type: "array", minItems: 1, maxItems: maximumEdits, description: "Exact text replacements in order. Each old string must match once.",
+  items: {
+    type: "object", additionalProperties: false, required: ["old", "new"],
+    properties: { old: string, new: { type: "string" } },
+  },
+}
 
-export const definitions = {
-  create: {
-    name: "create_artifact",
-    description: "Publish a document (Markdown, HTML, text or an image). Returns its `url`, the reader page, and `content_url`, the raw content for embedding.",
-    properties: { title, type, content, path: file },
+const definitions = {
+  create_artifact: {
+    description: "Create an empty artifact and return its artifact_id. Add a page to publish it.",
+    properties: { title },
     required: ["title"],
   },
-  update: {
-    name: "update_artifact",
-    description: "Replace an artifact's content and/or title, keeping its ID and link. Fails with revision_conflict if it changed since the given revision.",
-    properties: { id, revision, title, type, content, path: file },
-    required: ["id", "revision"],
-  },
-  edit: {
-    name: "edit_artifact",
-    description: "Apply exact find-and-replace edits to a text artifact, in order, all or nothing. Each `old` string must occur exactly once when its edit applies.",
+  find_artifacts: {
+    description: "List recent artifacts or search titles, page text and attachment names. Returns grouped matches and next_cursor.",
     properties: {
-      id, revision,
-      edits: { type: "array", minItems: 1, maxItems: 100, items: { type: "object", additionalProperties: false, required: ["old", "new"], properties: { old: string, new: { type: "string" } } } },
+      query: { ...string, maxLength: 512, description: "Up to 16 case-insensitive terms, all of which must match." },
+      limit: { type: "integer", minimum: 1, maximum: 50, default: 20 },
+      cursor: { ...cursor, description: "next_cursor from a previous find result. Supply it alone." },
     },
-    required: ["id", "revision", "edits"],
-  },
-  find: {
-    name: "find_artifacts",
-    description: "List published artifacts, most recently updated first.",
-    properties: { query: { ...string, maxLength: 512, description: "Case-insensitive words, all of which must occur in the title or text." }, limit: { type: "integer", minimum: 1, maximum: 50, default: 20 }, cursor: { ...string, maxLength: 2048, description: "`next_cursor` from a previous result, given without other arguments." } },
     required: [],
   },
-  read: {
-    name: "read_artifact",
-    description: "Read an artifact's metadata and, for text types, up to 8 KiB of its content starting at `offset`. Returns `next_offset` for the rest, or null at the end. Expired artifacts return metadata with `expired_at` and no content.",
-    properties: { id, offset: { type: "integer", minimum: 0, maximum: maximumSize } },
-    required: ["id"],
+  read_artifact: {
+    description: "Read an artifact's index of ordered pages and attachments. Returns links and IDs for reading or editing them.",
+    properties: {
+      artifact_id,
+      cursor: { ...cursor, description: "next_cursor from a previous index result for this artifact." },
+    },
+    required: ["artifact_id"],
+  },
+  update_artifact: {
+    description: "Rename an artifact. Returns its artifact_id, title and link.",
+    properties: { artifact_id, title },
+    required: ["artifact_id", "title"],
+  },
+  add_page: {
+    description: "Append a page to an artifact from a local path or inline text. Returns its page_id, revision and link.",
+    properties: { artifact_id, title, ...body },
+    required: ["artifact_id", "title"],
+  },
+  read_page: {
+    description: "Read a page and its revision. Returns text inline up to 8 KiB with no bound attachments; otherwise returns a local path with its attachments alongside.",
+    properties: { page_id },
+    required: ["page_id"],
+  },
+  update_page: {
+    description: "Rename, replace, edit or delete a page with a revision check. Title can accompany a replacement or edits. For deletion supply only page_id, expected_revision and delete: true.",
+    properties: { page_id, expected_revision, title, ...body, edits, delete: { const: true, type: "boolean" } },
+    required: ["page_id", "expected_revision"],
+  },
+  upload_attachments: {
+    description: "Upload local files to an artifact in one batch. Returns attachment IDs and original filenames for use in page references.",
+    properties: { artifact_id, paths: { type: "array", minItems: 1, maxItems: maximumAttachmentBatch, items: file } },
+    required: ["artifact_id", "paths"],
+  },
+  download_attachments: {
+    description: "Download up to 64 attachments by ID. Returns local paths preserving filenames in a private temporary directory.",
+    properties: { attachment_ids: { type: "array", minItems: 1, maxItems: maximumAttachmentBatch, items: attachment_id } },
+    required: ["attachment_ids"],
   },
 } as const
-export type Operation = keyof typeof definitions
 
+type Operation = keyof typeof definitions
+type Fields = {
+  artifact_id?: string
+  page_id?: string
+  expected_revision?: string
+  title?: string
+  path?: string
+  type?: PageType
+  content?: string
+  delete?: true
+  edits?: { old: string; new: string }[]
+  paths?: string[]
+  attachment_ids?: string[]
+  query?: string
+  limit?: number
+  cursor?: string
+}
 
-function check(operation: Operation, input: unknown): Input | undefined {
-  if (!input || typeof input !== "object" || Array.isArray(input)) return
-  const value = input as Input
-  const definition = definitions[operation]
-  const keys = Object.keys(value)
-  if (keys.some((key) => !Object.hasOwn(definition.properties, key)) || definition.required.some((key) => !Object.hasOwn(value, key))) return
-  const text = (item: unknown) => typeof item === "string" && item.length > 0
-  if ("id" in value && !(typeof value.id === "string" && /^art_[a-z0-9]{12}$/.test(value.id))) return
-  if ("revision" in value && !(typeof value.revision === "string" && /^[0-9]{1,19}$/.test(value.revision))) return
-  if ("title" in value && !text(value.title)) return
-  if ("type" in value && !(typeof value.type === "string" && Object.hasOwn(types, value.type))) return
-  if ("content" in value && typeof value.content !== "string") return
-  if ("path" in value && !text(value.path)) return
-  if ("content" in value && "path" in value) return
-  if ("type" in value && !("content" in value || "path" in value)) return
-  if (operation === "update" && !("title" in value || "content" in value || "path" in value)) return
-  if (operation === "edit" && !(Array.isArray(value.edits) && value.edits.length >= 1 && value.edits.length <= 100 &&
-      value.edits.every((edit) => edit && typeof edit === "object" && Object.keys(edit).sort().join() === "new,old" && text(edit.old) && typeof edit.new === "string"))) return
-  if (operation === "find") {
-    if ("cursor" in value && keys.length !== 1) return
-    if ("cursor" in value && !text(value.cursor)) return
-    if ("query" in value && !(text(value.query) && String(value.query).trim())) return
-    if ("limit" in value && !(Number.isSafeInteger(value.limit) && Number(value.limit) >= 1 && Number(value.limit) <= 50)) return
+function object(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
+function matches(value: unknown, pattern: string): value is string {
+  return typeof value === "string" && new RegExp(pattern).test(value)
+}
+
+function nonempty(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && !value.includes("\0")
+}
+
+function validInput(operation: Operation, input: unknown): input is Fields {
+  if (!object(input)) return false
+  const keys = Object.keys(input)
+  const { properties, required } = definitions[operation]
+  if (keys.some(key => !Object.hasOwn(properties, key)) || required.some(key => !Object.hasOwn(input, key))) return false
+  if ("artifact_id" in input && !matches(input.artifact_id, artifact_id.pattern)) return false
+  if ("page_id" in input && !matches(input.page_id, page_id.pattern)) return false
+  if ("expected_revision" in input && (!matches(input.expected_revision, expected_revision.pattern) ||
+      BigInt(input.expected_revision) > 9223372036854775807n)) return false
+  if ("title" in input && (!nonempty(input.title) || !input.title.trim() || Buffer.byteLength(input.title.trim()) > 256)) return false
+  if ("path" in input && !nonempty(input.path)) return false
+  if ("type" in input && (typeof input.type !== "string" || !Object.hasOwn(pageTypes, input.type))) return false
+  if ("content" in input && typeof input.content !== "string") return false
+  if ("delete" in input && input.delete !== true) return false
+  if ("edits" in input && (!Array.isArray(input.edits) || !input.edits.length || input.edits.length > maximumEdits ||
+      input.edits.some(edit => !object(edit) || Object.keys(edit).length !== 2 ||
+        !nonempty(edit.old) || typeof edit.new !== "string" || edit.new.includes("\0")))) return false
+  if ("paths" in input && (!Array.isArray(input.paths) || !input.paths.length ||
+      input.paths.length > maximumAttachmentBatch || !input.paths.every(nonempty))) return false
+  if ("attachment_ids" in input && (!Array.isArray(input.attachment_ids) || !input.attachment_ids.length ||
+      input.attachment_ids.length > maximumAttachmentBatch || !input.attachment_ids.every(id => matches(id, attachment_id.pattern)))) return false
+  if ("query" in input && (!nonempty(input.query) || !input.query.trim() ||
+      Buffer.byteLength(input.query) > 512 || input.query.trim().split(/\s+/u).length > 16)) return false
+  if ("limit" in input && (typeof input.limit !== "number" || !Number.isInteger(input.limit) || input.limit < 1 || input.limit > 50)) return false
+  if ("cursor" in input && (!nonempty(input.cursor) || Buffer.byteLength(input.cursor) > cursor.maxLength)) return false
+
+  if (operation === "find_artifacts" && "cursor" in input) return keys.length === 1
+  if (operation !== "add_page" && operation !== "update_page") return true
+  if ("delete" in input) return keys.length === 3
+  const fromFile = "path" in input
+  const inline = "content" in input
+  if (fromFile && inline) return false
+  if (inline && (!("type" in input) || !pageTypes[input.type as PageType].text)) return false
+  if ("type" in input && !fromFile && !inline) return false
+  if (operation === "add_page") return fromFile || inline
+  if ("edits" in input && (fromFile || inline)) return false
+  return "title" in input || "edits" in input || fromFile || inline
+}
+
+function pageReceipt(archive: Archive, page: PageReceipt) {
+  const { page_id: id, title, revision } = page
+  if (!matches(id, page_id.pattern) || !nonempty(title) || !matches(revision, expected_revision.pattern)) {
+    throw new ArtifactError("archive_unavailable")
   }
-  if ("offset" in value && !(Number.isSafeInteger(value.offset) && Number(value.offset) >= 0 && Number(value.offset) <= maximumSize)) return
-  return value
+  return { page_id: id, title, revision, url: readerUrl(archive, page.url) }
 }
 
-class Refusal extends Error {
-  constructor(readonly code: string, readonly detail: Input = {}) { super(code) }
+function getAttachment(archive: Archive, id: string, signal?: AbortSignal) {
+  if (!matches(id, attachment_id.pattern)) throw new ArtifactError("archive_unavailable")
+  return artifactResponse(archive, `/v1/attachments/${id}/content`, {}, signal, 120_000)
 }
 
-/** Content and media type from inline content or a local file. */
-async function body(input: Input): Promise<{ bytes: Uint8Array<ArrayBuffer> | string; mediaType: string }> {
-  if (typeof input.content === "string") {
-    const kind = input.type as Type | undefined
-    if (!kind || !textTypes.includes(kind)) throw new Refusal("malformed_request", { reason: "inline content needs type markdown, html, text or svg" })
-    return { bytes: input.content, mediaType: types[kind] }
+async function readPage(archive: Archive, id: string, signal?: AbortSignal) {
+  const route = `/v1/pages/${id}`
+  const page = await artifactJson<PageManifest>(archive, route, {}, signal)
+  const { artifact_id, type, size, revision, has_public_link } = page
+  if (page.page_id !== id || !matches(artifact_id, definitions.read_artifact.properties.artifact_id.pattern) || !Number.isSafeInteger(size) ||
+      size < 0 || size > maximumArtifactBytes) throw new ArtifactError("archive_unavailable")
+
+  const result = { artifact_id, ...pageReceipt(archive, page), type, has_public_link }
+  const format = pageFormat(type)
+  if (format.text && size <= inlinePageBytes && !page.attachments.length && !page.next_cursor &&
+      typeof page.content === "string" && Buffer.byteLength(page.content) === size) {
+    return { ...result, content: page.content }
   }
-  const raw = input.path as string
-  const location = raw.startsWith("~/") ? path.join(homedir(), raw.slice(2)) : raw
-  if (!path.isAbsolute(location)) throw new Refusal("malformed_request", { reason: "path must be absolute or start with ~/" })
-  const kind = (input.type as Type | undefined) ?? extensions[path.extname(location).toLowerCase()]
-  if (!kind) throw new Refusal("malformed_request", { reason: "unknown file extension; pass type" })
-  const handle = await open(location, "r").catch(() => { throw new Refusal("file_unreadable") })
-  try {
-    const info = await handle.stat()
-    if (!info.isFile()) throw new Refusal("file_unreadable")
-    if (info.size > maximumSize) throw new Refusal("payload_too_large")
-    // readFile returns a Buffer over its own ArrayBuffer; no copy is needed.
-    return { bytes: await handle.readFile() as Uint8Array<ArrayBuffer>, mediaType: types[kind] }
-  } finally { await handle.close() }
-}
 
-function present(archive: Archive, artifact: Input): Input {
-  const { id, title, type, revision, has_public_link, size, source, source_id, source_label, session_ref, created_at, updated_at, expired_at } = artifact
-  const session = validCompactSession(session_ref) ? session_ref : artifact.session
-  const url = `${archive.url}/artifacts/${id}`
-  return {
-    id, title, type, revision, has_public_link, size, source, session, created_at, updated_at, url,
-    ...(typeof expired_at === "string" ? { expired_at, source_id, source_label } : { content_url: `${url}/content` }),
-  }
-}
-
-async function call(archive: Archive, route: string, init: RequestInit, timeout: number, signal?: AbortSignal): Promise<Input> {
-  const [ok, parsed] = await archiveFetch(archive, `/v1/artifacts${route}`, {
-    ...init, timeout, signal, headers: { accept: "application/json", ...init.headers },
-  }).then(async (response) => {
-    const raw = await boundedText(response, maximumResponse)
-    return [response.ok, raw === undefined ? undefined : JSON.parse(raw)] as const
-  }).catch(error => {
-    if (error instanceof DaemonError) throw error
-    return [false, undefined] as const
-  })
-  if (!parsed || typeof parsed !== "object") throw new Refusal("archive_unavailable")
-  if (!ok) {
-    const error = parsed.error as Input | undefined
-    const code = typeof error?.code === "string" && passed.includes(error.code) ? error.code : "archive_unavailable"
-    const detail: Input = {}
-    if (code === "revision_conflict" && typeof error?.current_revision === "string") detail.current_revision = error.current_revision
-    if (code.startsWith("edit_") && typeof error?.edit === "number") detail.edit = error.edit
-    throw new Refusal(code, detail)
-  }
-  return parsed as Input
-}
-
-/** Runs one artifact tool; the result is JSON text for the model. */
-export async function runArtifact(archive: Archive, operation: Operation, raw: unknown, sessionID?: string, signal?: AbortSignal): Promise<string> {
-  const input = check(operation, raw)
-  if (!input) return toolError("malformed_request")
-  try {
-    const id = input.id as string
-    let result: Input
-    if (operation === "create" || (operation === "update" && ("content" in input || "path" in input))) {
-      if (!("content" in input || "path" in input)) return toolError("malformed_request", { reason: "give content or path" })
-      const { bytes, mediaType } = await body(input)
-      const query = new URLSearchParams()
-      if (operation === "create") {
-        query.set("title", input.title as string)
-        if (sessionID) query.set("session", sessionID)
-      } else {
-        query.set("revision", input.revision as string)
-        if (typeof input.title === "string") query.set("title", input.title)
+  const path = await inTemporaryBundle(async dir => {
+    let part = page
+    const cursors = new Set<string>()
+    for (;;) {
+      for (const item of part.attachments) {
+        await saveAttachment(dir, await getAttachment(archive, item.attachment_id, signal), item)
       }
-      result = await call(archive, `${operation === "create" ? "" : `/${id}`}?${query}`, {
-        method: operation === "create" ? "POST" : "PUT", body: bytes,
-        headers: { "content-type": mediaType.startsWith("text/") || mediaType === "image/svg+xml" ? `${mediaType}; charset=utf-8` : mediaType },
-      }, 120_000, signal)
-    } else if (operation === "update" || operation === "edit") {
-      const change: Input = { revision: input.revision }
-      if (typeof input.title === "string") change.title = input.title
-      if (Array.isArray(input.edits)) change.edits = input.edits
-      result = await call(archive, `/${id}`, { method: "PATCH", body: JSON.stringify(change), headers: { "content-type": "application/json" } }, 30_000, signal)
-    } else if (operation === "find") {
-      const query = new URLSearchParams(Object.entries(input).map(([key, value]) => [key, String(value)]))
-      result = await call(archive, `?${query}`, {}, 15_000, signal)
-      const artifacts = Array.isArray(result.artifacts) ? result.artifacts as Input[] : []
-      return JSON.stringify({ artifacts: artifacts.map((artifact) => present(archive, artifact)), next_cursor: result.next_cursor ?? null })
-    } else {
-      const query = typeof input.offset === "number" ? `?offset=${input.offset}` : ""
-      result = await call(archive, `/${id}${query}`, {}, 15_000, signal)
-      return JSON.stringify({ artifact: present(archive, result.artifact as Input), text: result.text ?? null, offset: result.offset, next_offset: result.next_offset ?? null })
+      const cursor = part.next_cursor
+      if (!cursor) break
+      if (cursors.has(cursor)) throw new ArtifactError("archive_unavailable")
+      cursors.add(cursor)
+      part = await artifactJson<PageManifest>(archive, withQuery(route, { cursor }), {}, signal)
+      if (part.page_id !== id || part.revision !== revision) throw new ArtifactError("download_incomplete")
     }
-    return JSON.stringify({ artifact: present(archive, result.artifact as Input) })
+    const contentRoute = withQuery(`${route}/content`, { revision })
+    return savePage(dir, format.extension, size, () => artifactResponse(archive, contentRoute, {}, signal, 120_000))
+  })
+  return { ...result, path }
+}
+
+async function execute(archive: Archive, operation: Operation, input: Fields, sessionID?: string, signal?: AbortSignal) {
+  const artifact = `/v1/artifacts/${input.artifact_id}`
+  const page = `/v1/pages/${input.page_id}`
+  switch (operation) {
+    case "create_artifact": {
+      const result = await artifactJson<{ artifact_id: string }>(
+        archive, withQuery("/v1/artifacts", { session: sessionID || undefined }),
+        jsonRequest("POST", { title: input.title }), signal,
+      )
+      if (!matches(result.artifact_id, artifact_id.pattern)) throw new ArtifactError("archive_unavailable")
+      return result
+    }
+    case "find_artifacts": {
+      const route = withQuery("/v1/artifacts", {
+        query: input.query, cursor: input.cursor, limit: input.limit?.toString(),
+      })
+      const found = await artifactJson<ArtifactList>(archive, route, {}, signal)
+      return {
+        artifacts: found.artifacts.map(item => ({ ...item, url: readerUrl(archive, `/artifacts/${item.artifact_id}`) })),
+        next_cursor: found.next_cursor,
+      }
+    }
+    case "read_artifact": {
+      const index = await artifactJson<ArtifactIndex>(archive, withQuery(artifact, { cursor: input.cursor }), {}, signal)
+      if (index.artifact_id !== input.artifact_id || !nonempty(index.title) || !Array.isArray(index.attachments)) {
+        throw new ArtifactError("archive_unavailable")
+      }
+      return {
+        ...index,
+        url: readerUrl(archive, index.url),
+        pages: index.pages.map(item => ({ ...item, ...pageReceipt(archive, item) })),
+      }
+    }
+    case "update_artifact": {
+      const result = await artifactJson<Pick<ArtifactIndex, "artifact_id" | "title" | "url">>(
+        archive, artifact, jsonRequest("PATCH", { title: input.title }), signal,
+      )
+      if (result.artifact_id !== input.artifact_id || !nonempty(result.title)) throw new ArtifactError("archive_unavailable")
+      return { ...result, url: readerUrl(archive, result.url) }
+    }
+    case "add_page": {
+      const route = withQuery(`${artifact}/pages`, { title: input.title })
+      const result = await artifactJson<PageReceipt>(archive, route, { method: "POST", ...await pageBody(input, signal) }, signal)
+      return pageReceipt(archive, result)
+    }
+    case "read_page":
+      return readPage(archive, input.page_id!, signal)
+    case "update_page": {
+      const { expected_revision, title, edits } = input
+      if (input.delete) {
+        return artifactJson<{ page_id: string }>(archive, page, jsonRequest("PATCH", { expected_revision, delete: true }), signal)
+      }
+      const result = input.path !== undefined || input.content !== undefined
+        ? await artifactJson<PageReceipt>(archive, withQuery(page, { expected_revision, title }), { method: "PUT", ...await pageBody(input, signal) }, signal)
+        : await artifactJson<PageReceipt>(archive, page, jsonRequest("PATCH", { expected_revision, title, edits }), signal)
+      return pageReceipt(archive, result)
+    }
+    case "upload_attachments":
+      return artifactJson<{ attachments: Attachment[] }>(
+        archive, `${artifact}/attachments`, { method: "POST", ...await attachmentBody(input.paths!, signal) }, signal,
+      )
+    case "download_attachments":
+      return inTemporaryBundle(async dir => {
+        const attachments = []
+        for (const attachment_id of input.attachment_ids!) {
+          const response = await getAttachment(archive, attachment_id, signal)
+          attachments.push({ attachment_id, path: await saveAttachment(dir, response) })
+        }
+        const result = { attachments }
+        // OpenCode truncates long tool text. Keep every path available or roll back the batch.
+        if (Buffer.byteLength(JSON.stringify(result)) > maximumToolResultBytes) throw new ArtifactError("response_too_large")
+        return result
+      })
+  }
+}
+
+export async function runArtifact(archive: Archive, operation: Operation, raw: unknown, sessionID?: string, signal?: AbortSignal): Promise<string> {
+  if (!validInput(operation, raw)) return toolError("malformed_request")
+  try {
+    return JSON.stringify(await execute(archive, operation, raw, sessionID, signal))
   } catch (error) {
     if (error instanceof DaemonError) throw error
-    if (error instanceof Refusal) return toolError(error.code, error.detail)
+    if (error instanceof ArtifactError) return toolError(error.code, error.detail)
     return toolError("archive_unavailable")
   }
 }
 
 export function artifactTools(): Tool[] {
-  return (Object.keys(definitions) as Operation[]).map((operation) => ({
-    name: definitions[operation].name,
-    description: definitions[operation].description,
-    input: { type: "object", additionalProperties: false, properties: definitions[operation].properties, required: [...definitions[operation].required] },
-    run: (archive, input, context) => runArtifact(archive, operation, input, context.sessionID, context.signal),
+  return (Object.keys(definitions) as Operation[]).map(name => ({
+    name,
+    description: definitions[name].description,
+    input: { type: "object", additionalProperties: false, properties: definitions[name].properties, required: [...definitions[name].required] },
+    run: (archive, input, context) => runArtifact(archive, name, input, context.sessionID, context.signal),
   }))
 }

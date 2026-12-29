@@ -30,6 +30,25 @@ images. The filter and search stay active when you switch views. **Recent**
 normally hides images embedded in other artifacts unless you star or share
 them. Choose **Images** or search by title to find them.
 
+## Attachment references
+
+Upload supporting files to the artifact, then publish the page. Every page in
+that artifact can link to the same files. Use the uploaded filename or
+`./filename`, with matching case. Percent-encode URL characters in a filename
+when needed, such as `%23` for `#`.
+
+Spool recognizes Markdown links and images, HTML links and image sources, and
+`srcset` on HTML images and picture sources. A URL with a query or fragment
+still refers to the same filename. An HTML page that sets `<base href>` uses
+its own URL base. CSS, scripts, and paths in subdirectories are outside this
+attachment syntax.
+
+A page binds only to files that exist when its content is published. If you
+upload a missing file later, publish the page content again to bind it. A
+title change keeps the same bindings. The local page bundle, private preview,
+and public link all use these bindings. An attachment upload rejects the
+entire batch if a filename already exists in the artifact.
+
 ## Retention
 
 A never-opened artifact is eligible to expire 48 hours after publication.

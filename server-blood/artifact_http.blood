@@ -11,13 +11,16 @@ priv fn bind_machine_artifacts(mut routes: http.RouterBuilder) fails { http.Rout
     routes.add(.Post, "/v1/artifacts/{id}/pages", PAGE_ADD, page)?
     routes.add(.Get, "/v1/pages/{id}", PAGE_READ, read)?
     routes.add(.Get, "/v1/pages/{id}/content", PAGE_CONTENT, read)?
+    routes.add(.Post, "/v1/artifacts/{id}/attachments", ATTACHMENT_UPLOAD, page)?
+    routes.add(.Get, "/v1/attachments/{id}/content", ATTACHMENT_CONTENT, read)?
     routes.add(.Put, "/v1/pages/{id}", PAGE_REPLACE, page)?
     routes.add(.Patch, "/v1/pages/{id}", PAGE_CHANGE, page)?
 }
 
 priv fn artifact_machine_route(route: u32) -> bool {
     route == ARTIFACT_CREATE || route == ARTIFACT_READ || route == ARTIFACT_RENAME || route == PAGE_ADD ||
-        route == PAGE_READ || route == PAGE_CONTENT || route == PAGE_REPLACE || route == PAGE_CHANGE
+        route == PAGE_READ || route == PAGE_CONTENT || route == PAGE_REPLACE || route == PAGE_CHANGE ||
+        route == ATTACHMENT_UPLOAD || route == ATTACHMENT_CONTENT
 }
 
 priv fn artifact_machine_request(req: http.Request, meta: http.RequestMeta, source: str, pairs: [(str, str)]) -> http.Outcome
@@ -32,6 +35,12 @@ priv fn artifact_machine_request(req: http.Request, meta: http.RequestMeta, sour
         return .Reply(json_response(201, create_artifact(source, session, body)?))
     }
     let id = route_param(req, 0)?
+    if route == ATTACHMENT_UPLOAD || route == ATTACHMENT_CONTENT {
+        if !pairs.is_empty() { fail ArchiveError.Malformed }
+        if route == ATTACHMENT_UPLOAD { return .Reply(json_response(201, upload_attachments(req, id)?)) }
+        let (head, body) = download_attachment(id)?
+        return send_buffered(req, meta, move head, move body)?
+    }
     if route == PAGE_ADD || route == PAGE_REPLACE {
         for (name, _) in pairs {
             if name != "title" && !(route == PAGE_REPLACE && name == "expected_revision") { fail ArchiveError.Malformed }

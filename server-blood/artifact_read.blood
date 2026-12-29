@@ -133,10 +133,9 @@ priv fn download_page(id: str, expected: str) -> (http.ResponseHead, DownloadBod
     if Native.rows(result) == 0 { fail ArchiveError.Missing }
     let current = required_text(result, 0, 0)?
     if revision != std.num.parse_i64(current)? { fail ArchiveError.RevisionConflict(move current) }
-    let head = http.ResponseHead.ok().with_content_type("application/octet-stream") catch { _ => fail ArchiveError.InvalidEvidence }
-    let text = read_cell(result, 0, 1)
-    if move text is .Some(content) { return (move head, .Binary(move content)) }
-    let .Some(content) = read_cell(result, 0, 2) else { fail ArchiveError.InvalidEvidence }
+    let column: i32 = if Native.cell_size(result, 0, 1) >= 0 { 1 } else { 2 }
+    let .Some(content) = read_cell(result, 0, column) else { fail ArchiveError.InvalidEvidence }
+    let head = raw_artifact_head("application/octet-stream", content.len())?
     (move head, .Binary(move content))
 }
 

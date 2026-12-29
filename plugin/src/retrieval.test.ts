@@ -214,8 +214,10 @@ test("public transform registration exposes exactly the spool tools and packaged
   await registerTools(ctx, "/missing-spool-daemon.sock")
   expect(namespaces).toEqual(["spool"])
   expect(tools.map((tool) => `${tool.options?.namespace}_${tool.name}`)).toEqual([
-    "spool_find_sessions", "spool_search_messages", "spool_read_messages", "spool_save_transcript", "spool_create_artifact", "spool_update_artifact",
-    "spool_edit_artifact", "spool_find_artifacts", "spool_read_artifact", "spool_send_message",
+    "spool_find_sessions", "spool_search_messages", "spool_read_messages", "spool_save_transcript",
+    "spool_create_artifact", "spool_find_artifacts", "spool_read_artifact", "spool_update_artifact",
+    "spool_add_page", "spool_read_page", "spool_update_page", "spool_upload_attachments",
+    "spool_download_attachments", "spool_send_message",
     "spool_list_machines", "spool_start_session", "spool_delivery_status",
   ])
   for (const tool of tools) {
