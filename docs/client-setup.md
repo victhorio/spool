@@ -49,7 +49,10 @@ alias and provides messaging tools in sessions it starts. Capture works when
 OpenCode is down. Independently opened Antigravity sessions are read-only.
 
 Upgrades reuse the Antigravity alias and token and enable delivery for existing
-sync installations. Former opt-in markers and workspace lists have no effect.
+sync installations. When Antigravity is active, the installer requires `agy`
+in an absolute directory on `PATH`, including for an upgrade from sync-only
+settings. It stops before changing the installation if `agy` is missing.
+Former opt-in markers and workspace lists have no effect.
 Run `bun run install-plugin --no-antigravity` to stop capture and delivery
 while keeping the alias, token, and archive. Use `--antigravity` with the same
 alias to re-enable the integration.

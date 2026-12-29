@@ -28,6 +28,8 @@ CLI selection. Antigravity starts do not accept `model`. ACP can run repository
 hooks without a trust prompt, so use directories you trust. Spool denies
 interactive permission requests. When an agent starts an Antigravity session,
 Spool instructs it to report blockers to the originating Spool session.
+Antigravity 1.6.5 can end the turn on denial. Send a follow-up if you need a
+blocker report from that session.
 
 For example, `{"machine":"home","model":"openai/gpt-6.2-sol#low","text":"Run ls ~ and send back the output."}`
 starts one OpenCode session directly on `home`. Omitting `model` uses the
