@@ -50,7 +50,7 @@ void spool_acp_instance(unsigned char *out, size_t len) {
     memcpy(out, text, len);
 }
 
-static int spawn_agent(pid_t *pid, const char *executable, const char *cwd, int fd) {
+static int spawn_agent(pid_t *pid, const char *cwd, int fd) {
     posix_spawn_file_actions_t files;
     if (posix_spawn_file_actions_init(&files)) return 0;
     posix_spawnattr_t attrs;
@@ -65,7 +65,7 @@ static int spawn_agent(pid_t *pid, const char *executable, const char *cwd, int 
     sigaddset(&defaults, SIGTERM);
     sigaddset(&defaults, SIGINT);
     char *const args[] = {
-        (char *)executable, "acp", "--process-per-session", "--disable-telemetry", NULL,
+        "agy", "acp", "--process-per-session", "--disable-telemetry", NULL,
     };
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -80,13 +80,13 @@ static int spawn_agent(pid_t *pid, const char *executable, const char *cwd, int 
         !posix_spawnattr_setpgroup(&attrs, 0) &&
         !posix_spawnattr_setsigdefault(&attrs, &defaults) &&
         !posix_spawnattr_setsigmask(&attrs, &mask) &&
-        !posix_spawn(pid, executable, &files, &attrs, args, environ);
+        !posix_spawnp(pid, args[0], &files, &attrs, args, environ);
     posix_spawnattr_destroy(&attrs);
     posix_spawn_file_actions_destroy(&files);
     return ok;
 }
 
-uint64_t spool_acp_open(const char *executable, const char *cwd) {
+uint64_t spool_acp_open(const char *cwd) {
     Acp *acp = calloc(1, sizeof *acp);
     if (!acp) return 0;
     int pair[2];
@@ -97,7 +97,7 @@ uint64_t spool_acp_open(const char *executable, const char *cwd) {
     int ok = fcntl(pair[0], F_SETFD, FD_CLOEXEC) == 0 &&
         fcntl(pair[1], F_SETFD, FD_CLOEXEC) == 0 &&
         fcntl(pair[0], F_SETFL, O_NONBLOCK) == 0 &&
-        spawn_agent(&acp->pid, executable, cwd, pair[1]);
+        spawn_agent(&acp->pid, cwd, pair[1]);
     close(pair[1]);
     if (!ok) {
         close(pair[0]);
@@ -118,9 +118,9 @@ int32_t spool_acp_alive(uint64_t handle) {
     return count >= 0 && !(fd.revents & (POLLERR | POLLHUP | POLLNVAL));
 }
 
-int32_t spool_acp_send(uint64_t handle, const unsigned char *bytes, size_t len) {
+int32_t spool_acp_send(uint64_t handle, const unsigned char *bytes, size_t len, uint64_t wait_ms) {
     Acp *acp = (Acp *)(uintptr_t)handle;
-    uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 250000000;
+    uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + wait_ms * 1000000;
     int32_t failed = 0;
     // Continue from the unsent suffix. If the deadline expires after a partial
     // write, the caller must close this connection and never replay the prompt.

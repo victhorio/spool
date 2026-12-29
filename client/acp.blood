@@ -4,9 +4,9 @@ priv shareable extern service Acp {
     fn install_shutdown() -> i32 = "spool_acp_install_shutdown"
     fn stopping() -> i32 = "spool_acp_stopping"
     fn instance(mut output: [u8]) = "spool_acp_instance"
-    fn open(executable: std.ffi.CStr, cwd: std.ffi.CStr) -> u64 = "spool_acp_open"
+    fn open(cwd: std.ffi.CStr) -> u64 = "spool_acp_open"
     fn alive(handle: u64) -> i32 = "spool_acp_alive"
-    fn send(handle: u64, bytes: [u8]) -> i32 = "spool_acp_send"
+    fn send(handle: u64, bytes: [u8], wait_ms: u64) -> i32 = "spool_acp_send"
     fn next(handle: u64) -> i32 = "spool_acp_next"
     fn read(handle: u64, mut output: [u8]) = "spool_acp_read"
     fn close(handle: u64) = "spool_acp_close"
@@ -45,15 +45,15 @@ priv fn acp_instance() -> str needs { Acp } {
     std.text.from_utf8(value) ?? ""
 }
 
-priv fn acp_open(settings: ManagedAgy, cwd: str) -> u64 needs { Acp } fails { std.Malformed } {
+priv fn acp_open(cwd: str) -> u64 needs { Acp } fails { std.Malformed } {
     provide { std.mem.Arena } {
-        Acp.open(std.ffi.CStr.from_str(settings.executable)?, std.ffi.CStr.from_str(cwd)?)
+        Acp.open(std.ffi.CStr.from_str(cwd)?)
     }
 }
 
-priv fn acp_request(handle: u64, id: u64, method: str, params: str) -> i32 needs { Acp } {
+priv fn acp_request(handle: u64, id: u64, method: str, params: str, wait_ms: u64 = 250) -> i32 needs { Acp } {
     let frame = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}\n"
-    Acp.send(handle, frame)
+    Acp.send(handle, frame, wait_ms)
 }
 
 priv fn acp_initialize(handle: u64) -> bool needs { Acp } {
@@ -61,10 +61,10 @@ priv fn acp_initialize(handle: u64) -> bool needs { Acp } {
         r#"{"protocolVersion":1,"clientInfo":{"name":"Spool","version":"1"},"clientCapabilities":{}}"#) == 1
 }
 
-priv fn acp_new(handle: u64, settings: ManagedAgy, config: Config, cwd: str) -> bool needs { Acp } {
+priv fn acp_new(handle: u64, config: Config, cwd: str) -> bool needs { Acp } {
     let server = McpServer {
         name: "spool",
-        command: settings.mcpExecutable.clone(),
+        command: "${config.directory}/spool-agy-mcp",
         args: ["${config.directory}/spool.sock"],
     }
     acp_request(handle, 2, "session/new", std.json.encode(AcpNew {
@@ -81,35 +81,49 @@ priv fn acp_prompt(handle: u64, id: u64, session: str, text: str) -> i32 needs {
     }))
 }
 
-priv fn acp_cancel(handle: u64, session: str) needs { Acp } {
+priv fn acp_cancel(handle: u64, session: str) -> bool needs { Acp } {
     let id = std.json.encode(session)
-    let _ = Acp.send(handle, "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":$id}}\n")
+    Acp.send(handle, "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":$id}}\n", 0) == 1
 }
 
 priv fn acp_close_session(handle: u64, session: str, request_id: u64) needs { Acp } {
     let id = std.json.encode(session)
-    let _ = acp_request(handle, request_id, "session/close", "{\"sessionId\":$id}")
+    let _ = acp_request(handle, request_id, "session/close", "{\"sessionId\":$id}", 0)
 }
 
-priv fn acp_admitted(reply: std.json.Cursor) -> bool fails { std.json.Bad } {
-    let .Some(result) = reply.opt_field("result")? else { return false }
-    let reason = result.str_or("stopReason", "")?
-    reason == "end_turn" || reason == "max_tokens" || reason == "max_turn_requests" || reason == "refusal"
+// A conclusive terminal frame can confirm admission. Cancellation and RPC errors
+// are terminal too, but don't establish whether the prompt reached the agent.
+priv fn acp_prompt_result(reply: std.json.Cursor) -> Option<bool> fails { std.json.Bad } {
+    let error = reply.opt_field("error")?
+    if reply.opt_field("result")? is .Some(result) {
+        if error.is_some() { return .None }
+        let reason = result.str_or("stopReason", "")?
+        if reason == "cancelled" { return .Some(false) }
+        if reason == "end_turn" || reason == "max_tokens" || reason == "max_turn_requests" || reason == "refusal" {
+            return .Some(true)
+        }
+    } else if error is .Some(rejected) {
+        let _ = rejected.field("code")?.as_i64()?
+        let _ = rejected.field("message")?.as_str()?
+        return .Some(false)
+    }
+    .None
 }
 
 priv fn acp_reverse(handle: u64, packet: std.json.Cursor, method: str, cancelling: bool) -> bool
     needs { Acp } fails { std.json.Bad, std.Malformed } {
     let .Some(id) = packet.opt_field("id")? else { return true }
     let key = std.text.from_utf8_slice(id.raw()?)?
+    let wait_ms: u64 = if cancelling { 0 } else { 250 }
     if method == "session/request_permission" {
         let outcome = if cancelling {
             r#"{"outcome":"cancelled"}"#
         } else {
             permission_denial(packet.field("params")?)?
         }
-        return Acp.send(handle, "{\"jsonrpc\":\"2.0\",\"id\":$key,\"result\":{\"outcome\":$outcome}}\n") == 1
+        return Acp.send(handle, "{\"jsonrpc\":\"2.0\",\"id\":$key,\"result\":{\"outcome\":$outcome}}\n", wait_ms) == 1
     }
-    Acp.send(handle, "{\"jsonrpc\":\"2.0\",\"id\":$key,\"error\":{\"code\":-32601,\"message\":\"Method not supported\"}}\n") == 1
+    Acp.send(handle, "{\"jsonrpc\":\"2.0\",\"id\":$key,\"error\":{\"code\":-32601,\"message\":\"Method not supported\"}}\n", wait_ms) == 1
 }
 
 priv fn permission_denial(params: std.json.Cursor) -> str fails { std.json.Bad } {
@@ -131,7 +145,9 @@ test "ACP permission requests select only one-time denial" {
 }
 
 test "ACP only confirms a conclusive prompt result" {
-    assert acp_admitted(std.json.Cursor.new(r#"{"result":{"stopReason":"end_turn"}}"#))?
-    assert !acp_admitted(std.json.Cursor.new(r#"{"result":{"stopReason":"cancelled"}}"#))?
-    assert !acp_admitted(std.json.Cursor.new(r#"{"error":{"code":-32002}}"#))?
+    assert acp_prompt_result(std.json.Cursor.new(r#"{"result":{"stopReason":"end_turn"}}"#))? == .Some(true)
+    assert acp_prompt_result(std.json.Cursor.new(r#"{"result":{"stopReason":"cancelled"}}"#))? == .Some(false)
+    assert acp_prompt_result(std.json.Cursor.new(r#"{"error":{"code":-32002,"message":"Unknown session"}}"#))? == .Some(false)
+    assert acp_prompt_result(std.json.Cursor.new(r#"{"jsonrpc":"2.0","id":9}"#))?.is_none()
+    assert acp_prompt_result(std.json.Cursor.new(r#"{"result":{"stopReason":"end_turn"},"error":{"code":-32002,"message":"Unknown session"}}"#))?.is_none()
 }
