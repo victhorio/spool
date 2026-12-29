@@ -12,7 +12,7 @@ test("delivery receipts present compact addresses with machine context and accep
   let receipt: Record<string, unknown> = { ...accepted, session_ref: "0/3950" }
   const started = await start.run({
     url, async fetch(route, init) {
-      expect(route).toBe("/local/delivery/start")
+      expect(route).toBe("/v1/delivery/start")
       expect(JSON.parse(String(init.body))).toEqual({ machine: "work-m5", text: "synthetic task", id: request, from: "ses_sender" })
       return Response.json(receipt)
     },
@@ -38,16 +38,21 @@ test("delivery receipts present compact addresses with machine context and accep
   expect(await check()).toEqual({ error: { code: "delivery_outcome_unknown", request } })
 })
 
-test("a daemon with no verified local route requires an upgrade", async () => {
+test("agent messages carry the tool context sender on the archive route", async () => {
   const send = messageTools().find(tool => tool.name === "send_message")!
-  const input = { session: "0/3950", text: "Synthetic message" }
+  const request = Bun.randomUUIDv7()
+  const input = { session: "0/3950", text: "Synthetic message", request }
   const context = { sessionID: "ses_sender" }
-  const sendTo = async (headers?: HeadersInit) => JSON.parse(await send.run({
-    url: "https://spool.example", async fetch(route) {
-      expect(route).toBe("/local/delivery/message")
-      return Response.json({ error: { code: "not_found" } }, { status: 404, headers })
+  let calls = 0
+  const archive = {
+    url: "https://spool.example", async fetch(route: string, init: RequestInit) {
+      calls++
+      expect(route).toBe("/v1/delivery/message")
+      expect(JSON.parse(String(init.body))).toEqual({ session: input.session, text: input.text, id: request, from: "ses_sender" })
+      return Response.json({ error: { code: "session_unmanaged" } }, { status: 409 })
     },
-  }, input, context))
-  expect(await sendTo()).toEqual({ error: { code: "daemon_upgrade_required" } })
-  expect(await sendTo({ "spool-reader-url": "https://spool.example" })).toEqual({ error: { code: "not_found" } })
+  }
+  expect(JSON.parse(await send.run(archive, input, context))).toEqual({ error: { code: "session_unmanaged" } })
+  expect(JSON.parse(await send.run(archive, { ...input, from: context.sessionID }, context))).toEqual({ error: { code: "malformed_request" } })
+  expect(calls).toBe(1)
 })

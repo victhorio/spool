@@ -3,6 +3,6 @@ Package {
     entry: "spool.main"
     ffi: Ffi {
         symbols: ["spool_*"]
-        common: Link { c_sources: ["transport.c", "acp.c", "sender.c"], libs: ["curl"] }
+        common: Link { c_sources: ["transport.c", "acp.c"], libs: ["curl"] }
     }
 }

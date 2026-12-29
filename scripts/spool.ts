@@ -1,9 +1,10 @@
 import { archiveForInput, daemonFailure, daemonSocket } from "../plugin/src/archive"
+import { requestOwnerMessage } from "../plugin/src/messages"
 import { requestReader } from "../plugin/src/retrieval"
 import { toolError } from "../plugin/src/tools"
 import { saveTranscript } from "../plugin/src/transcript"
 
-const usage = `Usage: bun run spool <find|search|read|save>
+const usage = `Usage: bun run spool <find|search|read|save|send>
 
 Pass one JSON object on stdin. Spool's background service must be running.
 For session, use a Spool reference such as 0/39501, a reader link, or a native ID optionally prefixed by machine/.
@@ -11,10 +12,7 @@ See docs/cli.md for request fields and examples.`
 
 async function run(): Promise<string> {
   const [command, ...args] = process.argv.slice(2)
-  if (command === "send" && !args.length) {
-    return toolError("sender_unverified", { message: "Send messages from a session with Spool delivery tools." })
-  }
-  if (args.length || (command !== "find" && command !== "search" && command !== "read" && command !== "save")) {
+  if (args.length || (command !== "find" && command !== "search" && command !== "read" && command !== "save" && command !== "send")) {
     return toolError("invalid_command", { usage })
   }
 
@@ -23,7 +21,9 @@ async function run(): Promise<string> {
   catch { return toolError("malformed_request") }
 
   try {
-    const archive = await archiveForInput(process.env.SPOOL_SOCKET ?? daemonSocket(), input)
+    const socket = process.env.SPOOL_SOCKET ?? daemonSocket()
+    if (command === "send") return await requestOwnerMessage(socket, input)
+    const archive = await archiveForInput(socket, input)
     if (command === "save") return await saveTranscript(archive, input, undefined, true)
     return await requestReader(archive, command, input, { timeoutMs: 15_000 })
   } catch (error) {

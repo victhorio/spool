@@ -21,6 +21,7 @@ async function fixture(run: (
     const input = await request.json() as Record<string, unknown>
     requests.push({ path: pathname + search, input })
     expect(request.headers.get("authorization")).toBeNull()
+    expect(request.headers.get("spool-runtime")).toBeNull()
     expect(request.method).toBe("POST")
     expect(request.headers.get("content-type")).toBe("application/json")
     const response = await reply(pathname, input, url)
@@ -116,12 +117,29 @@ test("CLI returns machine-readable errors for bad credentials and input", async 
   }, () => error(401, "unauthorized"))
 })
 
-test("CLI cannot send as a claimed session", async () => {
+test("CLI sends as the owner and reports the reader's queue confirmation", async () => {
+  const id = Bun.randomUUIDv7()
+  const text = "Synthetic message"
   await fixture(async (call, url, requests) => {
-    for (const from of [undefined, "ses_sender", "73bdbeb4-cbcc-4bb8-ab9e-ff07f3578df7"]) {
-      const input = { from, session: `${url}/sessions/0/3950#2`, text: "Synthetic message", request: Bun.randomUUIDv7() }
-      expect(await call("send", JSON.stringify(input))).toMatchObject({ code: 1, body: { error: { code: "sender_unverified" } } })
+    const send = (input: object) => call("send", JSON.stringify(input))
+    const input = { session: `${url}/sessions/0/3950#2`, text }
+    expect(await send(input)).toEqual({ code: 0, body: { id, status: "running" } })
+    expect(await send({ session: "ses_unmanaged", text })).toEqual({ code: 1, body: { error: { code: "session_unmanaged" } } })
+    expect(await send({ session: "ses_large", text })).toEqual({ code: 1, body: { error: { code: "payload_too_large" } } })
+    expect(await send({ session: "ses_redirect", text })).toEqual({ code: 1, body: { error: { code: "delivery_outcome_unknown" } } })
+    for (const from of ["ses_sender", null]) {
+      expect(await send({ ...input, from })).toEqual({
+        code: 1, body: { error: { code: "malformed_request", message: "Remove from. CLI messages are sent as the owner." } },
+      })
     }
-    expect(requests).toEqual([])
-  }, () => { throw new Error("Unverified CLI must not contact delivery") })
+    expect(await send({ ...input, request: id })).toEqual({ code: 1, body: { error: { code: "malformed_request" } } })
+    expect(requests).toEqual(["0/3950", "ses_unmanaged", "ses_large", "ses_redirect"].map(session => ({
+      path: "/v1/delivery/owner", input: { session, text },
+    })))
+  }, (_pathname, input, url) => {
+    if (input.session === "ses_unmanaged") return error(409, "session_unmanaged")
+    if (input.session === "ses_large") return error(413, "payload_too_large")
+    if (input.session === "ses_redirect") return Response.redirect(`${url}/unexpected`, 307)
+    return Response.json({ id, status: "running" })
+  })
 })
