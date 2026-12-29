@@ -22,7 +22,6 @@ priv struct MachinePoll {
 }
 
 priv fn validate_machine_poll(poll: MachinePoll) -> Vec<DeliveryAck> fails { ArchiveError } {
-    if poll.running.len() > 100 || poll.managed.len() > 100 || poll.outcomes.len() > 100 { fail ArchiveError.Malformed }
     let antigravity = poll.runtime == "antigravity"
     if antigravity {
         let instance = poll.instance.clone() ?? ""
@@ -38,6 +37,7 @@ priv fn validate_machine_poll(poll: MachinePoll) -> Vec<DeliveryAck> fails { Arc
         if poll.runtime != "opencode" || poll.instance.is_some() || !poll.managed.is_empty() || poll.wait_ms.is_some() {
             fail ArchiveError.Malformed
         }
+        if poll.running.len() > 100 || poll.outcomes.len() > 100 { fail ArchiveError.Malformed }
         for id in poll.running { if !valid_id(id) { fail ArchiveError.Malformed } }
     }
     let seen = Set.new<str>()
@@ -81,16 +81,25 @@ priv fn delivery_heartbeat(source: str, poll: MachinePoll) needs { Native, Datab
         ), sessions AS (
           SELECT ARRAY(SELECT json_array_elements_text($6::json)) AS ids
         )
-        INSERT INTO machine_presence (source_id,protocol,running,starts_enabled,model_selection,instance,managed)
-        SELECT $1::uuid,2,ARRAY(SELECT json_array_elements_text($2::json)),$3::bool,$4::bool,nullif($5,'')::uuid,ids
+        INSERT INTO machine_presence (source_id,protocol,running,starts_enabled,model_selection,instance,managed,delivery_lease,polled_at)
+        SELECT $1::uuid,2,ARRAY(SELECT json_array_elements_text($2::json)),$3::bool,$4::bool,nullif($5,'')::uuid,ids,
+               CASE WHEN $5<>'' THEN gen_random_uuid() END,clock_timestamp()
         FROM sessions WHERE NOT EXISTS (
           SELECT FROM unnest(ids) AS id WHERE NOT EXISTS (
             SELECT FROM managed_sessions WHERE source_id=$1::uuid AND instance=nullif($5,'')::uuid AND session_id=id
           )
         )
-        ON CONFLICT (source_id) DO UPDATE SET polled_at=now(),protocol=2,running=excluded.running,
+        ON CONFLICT (source_id) DO UPDATE SET protocol=2,running=excluded.running,
           starts_enabled=excluded.starts_enabled,model_selection=excluded.model_selection,
-          instance=excluded.instance,managed=excluded.managed
+          instance=excluded.instance,managed=excluded.managed,
+          -- Sample after the conflict row is locked, not before a possible lock wait.
+          (polled_at,delivery_lease)=(
+            SELECT heartbeat.at,CASE WHEN machine_presence.instance=excluded.instance
+                                  AND machine_presence.polled_at>heartbeat.at-interval '60 seconds'
+                                  THEN coalesce(machine_presence.delivery_lease,excluded.delivery_lease)
+                                  ELSE excluded.delivery_lease END
+            FROM (SELECT clock_timestamp() AS at) heartbeat
+          )
         WHERE machine_presence.instance IS NOT DISTINCT FROM excluded.instance
           OR (excluded.instance IS NOT NULL AND EXISTS (SELECT FROM boot)
               AND (machine_presence.instance IS NOT NULL OR machine_presence.protocol=1))
@@ -106,18 +115,20 @@ priv fn delivery_heartbeat(source: str, poll: MachinePoll) needs { Native, Datab
               SELECT d.id,CASE WHEN d.kind='start' THEN 'start_disabled' ELSE 'session_offline' END AS code
               FROM deliveries d JOIN machine_presence p USING (source_id)
               WHERE d.source_id=$1::uuid AND d.outcome IS NULL AND d.offered_protocol IS NULL
-                AND d.offer_until>now()
-                AND CASE WHEN d.kind='start' THEN NOT p.starts_enabled ELSE
-                  NOT d.session_id=ANY(p.managed) AND NOT EXISTS (
+                 AND (d.waiting_lease IS NOT NULL OR d.offer_until>now())
+                 AND CASE WHEN d.kind='start' THEN NOT p.starts_enabled ELSE
+                   (d.waiting_lease IS NOT NULL AND d.waiting_lease IS DISTINCT FROM p.delivery_lease) OR
+                   (NOT d.session_id=ANY(p.managed) AND NOT EXISTS (
                     -- The runtime may omit a UUID until a pending registration returns successfully.
                     SELECT FROM managed_sessions m JOIN deliveries start ON start.id=m.start_id
                     WHERE (m.source_id,m.session_id,m.instance)=(d.source_id,d.session_id,p.instance)
                       AND p.starts_enabled AND start.outcome IS NULL AND start.offer_until>now()
-                  )
+                   ))
                 END
               ORDER BY d.id FOR UPDATE OF d SKIP LOCKED
             ), refused AS (
-              UPDATE deliveries d SET outcome='failed',failure=w.code,text=NULL,directory=NULL,model=NULL
+               UPDATE deliveries d SET outcome='failed',failure=w.code,text=NULL,directory=NULL,model=NULL,
+                 offer_until=coalesce(d.offer_until,now()),$DELIVERY_END_WAIT
               FROM withdrawn w WHERE d.id=w.id RETURNING d.id,d.kind
             )
             SELECT id::text FROM refused WHERE kind='start'
@@ -163,18 +174,22 @@ priv struct PollResult { json: Option<str>, retry_ns: u64 }
 priv fn collect_delivery(source: str, instance: str) -> PollResult
     needs { Native, Database } fails { ArchiveError, std.Malformed, std.Overflow } {
     let result = query("""
-        WITH live AS MATERIALIZED (
-          SELECT p.source_id,p.instance,p.model_selection,p.starts_enabled,p.running,p.managed
+        WITH presence AS MATERIALIZED (
+          SELECT p.source_id,p.instance,p.model_selection,p.starts_enabled,p.running,p.managed,p.delivery_lease,p.polled_at
           FROM machine_presence p JOIN sources s ON s.id=p.source_id
           WHERE p.source_id=$1::uuid AND p.protocol=2 AND p.polled_at>now()-interval '60 seconds'
             AND p.instance IS NOT DISTINCT FROM nullif($2,'')::uuid AND s.revoked_at IS NULL
           FOR SHARE OF p
+        ), live AS MATERIALIZED (
+          -- A registration or heartbeat can hold the row across lease expiry.
+          SELECT * FROM presence WHERE instance IS NULL OR polled_at>clock_timestamp()-interval '60 seconds'
         ), eligible AS (
           SELECT d.id,d.session_id,d.kind,d.offered_at,d.offered_protocol,d.created_at,p.instance
           FROM live p JOIN deliveries d USING (source_id)
           WHERE NOT EXISTS (SELECT FROM sources WHERE id=d.sender_source_id AND revoked_at IS NOT NULL)
             AND (d.offered_protocol IS NULL OR d.offered_protocol=2)
-            AND d.outcome IS NULL AND (p.model_selection OR d.model IS NULL) AND d.offer_until>now()
+            AND d.outcome IS NULL AND (p.model_selection OR d.model IS NULL)
+            AND (d.offer_until>now() OR d.waiting_lease=p.delivery_lease)
             AND (p.instance IS NULL OR d.kind<>'start' OR p.starts_enabled OR d.offered_protocol IS NOT NULL)
             AND (p.instance IS NULL OR d.kind<>'message' OR (NOT d.session_id=ANY(p.running)
                 AND (d.offered_protocol IS NOT NULL OR d.session_id=ANY(p.managed))))
@@ -190,7 +205,9 @@ priv fn collect_delivery(source: str, instance: str) -> PollResult
           WHERE d.outcome IS NULL AND (d.offered_at IS NULL OR d.offered_at<=now()-interval '5 seconds')
           ORDER BY r.offered_at NULLS FIRST,r.created_at,r.id LIMIT 5 FOR UPDATE OF d SKIP LOCKED
         ), offered AS (
-          UPDATE deliveries d SET offered_protocol=2,offered_at=now(),offered_instance=pending.instance FROM pending
+          UPDATE deliveries d SET offered_protocol=2,offered_at=now(),offered_instance=pending.instance,
+            offer_until=coalesce(d.offer_until,now()+$MANAGED_OFFER_AGE),$DELIVERY_END_WAIT
+          FROM pending
           WHERE d.id=pending.id RETURNING d.*,pending.replayed
         ), commands AS (
           SELECT jsonb_agg(jsonb_build_object('id',d.id,'kind',d.kind,'session',d.session_id,'text',d.text,
@@ -218,15 +235,27 @@ priv fn collect_delivery(source: str, instance: str) -> PollResult
 priv fn cleanup_deliveries() needs { Native, Database } fails { ArchiveError, std.Malformed } {
     Native.clear(query("""
         WITH forgotten AS (DELETE FROM deliveries WHERE id IN (
-          SELECT id FROM deliveries WHERE created_at<=now()-$RECEIPT_AGE
-          ORDER BY created_at LIMIT 1000 FOR UPDATE SKIP LOCKED
-        )), expired AS (
-          SELECT id FROM deliveries d WHERE outcome IS NULL AND created_at>now()-$RECEIPT_AGE
-            AND offer_until<=now() AND ($DELIVERY_ACK_DEADLINE)<=now()
-            ORDER BY offer_until LIMIT 1000 FOR UPDATE SKIP LOCKED
+          SELECT d.id FROM deliveries d WHERE d.waiting_lease IS NULL AND ($RECEIPT_SINCE)<=now()-$RECEIPT_AGE
+          ORDER BY $RECEIPT_SINCE LIMIT 1000 FOR UPDATE SKIP LOCKED
+        )), presence AS MATERIALIZED (
+          -- Do not retire a lease from a snapshot taken during its heartbeat.
+          SELECT p.source_id,p.delivery_lease,p.polled_at FROM machine_presence p
+          WHERE EXISTS (SELECT FROM deliveries d WHERE d.source_id=p.source_id
+                         AND d.waiting_lease IS NOT NULL AND NOT ($DELIVERY_LEASE_LIVE))
+          FOR SHARE OF p SKIP LOCKED
+        ), expired AS (
+          SELECT d.id,d.waiting_lease IS NOT NULL AS lease_lost
+          FROM deliveries d LEFT JOIN presence p ON p.source_id=d.source_id
+          WHERE d.outcome IS NULL AND (
+            (d.waiting_lease IS NOT NULL AND p.source_id IS NOT NULL AND NOT ($DELIVERY_LEASE_LIVE)) OR
+            (d.offer_until<=now() AND ($RECEIPT_SINCE)>now()-$RECEIPT_AGE AND ($DELIVERY_ACK_DEADLINE)<=now()))
+          ORDER BY d.offer_until NULLS FIRST LIMIT 1000 FOR UPDATE OF d SKIP LOCKED
         )
         UPDATE deliveries d SET text=NULL,directory=NULL,model=NULL,
-          outcome=CASE WHEN d.offered_protocol IS NULL THEN 'expired' ELSE 'uncertain' END
+          offer_until=coalesce(d.offer_until,now()),$DELIVERY_END_WAIT,
+          failure=CASE WHEN expired.lease_lost THEN 'session_offline' ELSE d.failure END,
+          outcome=CASE WHEN expired.lease_lost THEN 'failed'
+                       WHEN d.offered_protocol IS NULL THEN 'expired' ELSE 'uncertain' END
         FROM expired WHERE d.id=expired.id
         """, [])?)
 }

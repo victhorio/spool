@@ -2,6 +2,15 @@ namespace spool_archive
 
 priv const DELIVERY_BODY: u64 = 6 * (65536 + 4096 + 2048)
 priv const RECEIPT_AGE: str = "interval '65 minutes'"
+priv const RECEIPT_SINCE: str = "coalesce(d.receipt_since,d.created_at)"
+priv const RECEIPT_VISIBLE: str = "(d.waiting_lease IS NOT NULL OR $RECEIPT_SINCE>now()-$RECEIPT_AGE)"
+priv const DELIVERY_LEASE_LIVE: str = """
+    coalesce(d.waiting_lease=p.delivery_lease AND p.polled_at>now()-interval '60 seconds',false)
+    """
+priv const DELIVERY_END_WAIT: str = """
+    receipt_since=CASE WHEN d.waiting_lease IS NOT NULL THEN now() ELSE d.receipt_since END,waiting_lease=NULL
+    """
+priv const MANAGED_OFFER_AGE: str = "interval '40 minutes'"
 priv const DELIVERY_ACK_DEADLINE: str = """
     d.offer_until+CASE WHEN d.offered_instance IS NOT NULL THEN interval '1 minute' ELSE interval '0' END
     """
@@ -168,8 +177,8 @@ priv fn delivery_route_on(connection: u64, reference: Reference) -> (str, str, s
             SELECT source_id FROM deliveries
             WHERE session_id=a.session_id AND kind='start' AND outcome='accepted' AND created_at>now()-$RECEIPT_AGE
             UNION
-            SELECT sender_source_id FROM deliveries
-            WHERE sender_session_id=a.session_id AND created_at>now()-$RECEIPT_AGE
+            SELECT sender_source_id FROM deliveries d
+            WHERE sender_session_id=a.session_id AND $RECEIPT_VISIBLE
           ) candidates
           LEFT JOIN sessions archived ON (archived.source_id,archived.session_id)=(candidates.source_id,a.session_id)
           LEFT JOIN managed_sessions managed ON (managed.source_id,managed.session_id)=(candidates.source_id,a.session_id)
@@ -210,10 +219,10 @@ priv fn find_receipt(source: str, id: str) -> Option<DeliveryReceipt>
     let row = query("""
         WITH found AS (
           SELECT d.*,coalesce(s.alias,s.id::text)||'/'||nullif(d.session_id,'') AS session,
-             coalesce(d.outcome,CASE WHEN ($DELIVERY_ACK_DEADLINE)>now() THEN 'queued'
+             coalesce(d.outcome,CASE WHEN d.waiting_lease IS NOT NULL OR ($DELIVERY_ACK_DEADLINE)>now() THEN 'queued'
                    WHEN d.offered_protocol IS NOT NULL THEN 'uncertain' ELSE 'expired' END) AS state
           FROM deliveries d JOIN sources s ON s.id=d.source_id
-          WHERE d.id=$1::uuid AND d.sender_source_id=$2::uuid AND d.created_at>now()-$RECEIPT_AGE
+          WHERE d.id=$1::uuid AND d.sender_source_id=$2::uuid AND $RECEIPT_VISIBLE
         )
         SELECT jsonb_strip_nulls(jsonb_build_object('request',id,'state',state,'code',failure,
           'session',CASE WHEN kind='start' AND state='accepted' THEN session END,
@@ -296,10 +305,14 @@ priv fn enqueue_delivery(request: DeliveryRequest) -> str needs { Native, Databa
     entry.field("model", request.model)
     entry.end_object()
     let result = query_on(connection, """
-        INSERT INTO deliveries (id,source_id,session_id,text,sender_source_id,sender_session_id,kind,directory,fingerprint,model,offer_until)
+        INSERT INTO deliveries (id,source_id,session_id,text,sender_source_id,sender_session_id,kind,directory,fingerprint,model,
+                                offer_until,waiting_lease)
         SELECT r.id,p.source_id,r.session,r.text,nullif(r.sender,'')::uuid,nullif(r.from_id,''),r.kind,r.directory,
           decode(nullif(r.fingerprint,''),'hex'),r.model,
-          now()+CASE WHEN r.kind='message' AND p.instance IS NOT NULL THEN interval '40 minutes' ELSE interval '10 minutes' END
+           CASE WHEN r.kind='message' AND p.instance IS NOT NULL
+                THEN CASE WHEN p.delivery_lease IS NULL THEN now()+$MANAGED_OFFER_AGE END
+                ELSE now()+interval '10 minutes' END,
+           CASE WHEN r.kind='message' THEN p.delivery_lease END
         FROM json_to_record($1::json) AS r(id uuid,target uuid,session text,text text,sender text,from_id text,
           kind text,directory text,fingerprint text,model text)
         JOIN machine_presence p ON p.source_id=r.target

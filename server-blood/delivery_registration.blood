@@ -65,12 +65,9 @@ priv fn register_delivery(source: str, input: DeliveryRegistration) -> str
         if required_text(delivery, 0, 3)? != "true" { fail ArchiveError.Http { status: 409, code: "session_offline" } }
     }
     if !reachable {
-        let live = query_on(connection, """
-            UPDATE machine_presence SET managed=array_append(managed,$2)
-            WHERE source_id=$1::uuid AND cardinality(managed)<100 RETURNING source_id
-            """, [source.clone(), session.clone()])?
-        defer Native.clear(live)
-        if Native.rows(live) == 0 { fail ArchiveError.Http { status: 409, code: "registration_conflict" } }
+        Native.clear(query_on(connection, """
+            UPDATE machine_presence SET managed=array_append(managed,$2) WHERE source_id=$1::uuid
+            """, [source.clone(), session.clone()])?)
     }
     let ref = query_on(connection, "SELECT session_ref($1::uuid,$2)", [source.clone(), session.clone()])?
     defer Native.clear(ref)
