@@ -29,8 +29,10 @@ artifact from the list or its page.
 [Artifact retention](artifacts.md#retention) is automatic. Expired links
 still show the artifact's provenance and link to its original session when
 known. The reader also approves [device
-logins](ingestion.md#device-login), and [messages](messages.md) sessions whose
-machine is online. The owner can also manage [public artifact links](artifacts.md#public-links).
+logins](ingestion.md#device-login), and [messages](messages.md) reachable sessions.
+Independently opened Antigravity sessions and sessions Spool no longer controls
+remain readable without a message box. The owner can also manage [public
+artifact links](artifacts.md#public-links).
 
 ## Access
 

@@ -1,15 +1,16 @@
 # Delivery
 
-Spool delivers prompts to online OpenCode machines. An agent can start a new
-session on another machine that allows remote starts, or message an existing
-session. Local subagents still use OpenCode's native tools. Antigravity is
-archive-only.
+Spool delivers prompts to reachable OpenCode sessions and Antigravity CLI
+sessions Spool starts and controls. An agent with a return route can start a
+session on a machine that allows remote starts, or message an existing reachable
+session. The recipient can reply using the sender's address in the prompt.
 
 ## Start a remote session
 
-The destination must [enable remote starts](client-setup.md#allow-remote-opencode-starts)
-and be online. Its Spool daemon starts the shared OpenCode service when needed.
-It doesn't need a session or an open window in that checkout.
+The destination must be online and allow [OpenCode remote
+starts](client-setup.md#allow-remote-opencode-starts) or [managed Antigravity
+delivery](client-setup.md#allow-managed-antigravity-delivery). It does not need an
+open terminal or an existing session.
 
 1. `spool_list_machines` shows other machines, whether they are online, and
    their delivery capabilities.
@@ -18,15 +19,15 @@ It doesn't need a session or an open window in that checkout.
    With no directory, OpenCode starts in the destination user's home.
    If the machine advertises `start_with_model`, you can also specify
    `model` as `provider/model` or `provider/model#variant`.
-3. Once OpenCode accepts the task, Spool returns the session reference
+3. Once the destination accepts the task, Spool returns the session reference
    and reader link. Use either with `spool_send_message` immediately. The
    reader and `spool_read_messages` can show the transcript once it is captured.
 
-Any valid source token can start in any directory accessible to the user running
-OpenCode on a machine that's opted in. The destination checks consent and the
-directory locally before starting. The session uses its normal OpenCode agent
-and permissions. The prompt names the sending session, and a request
-grants no additional user authorization.
+An opted-in OpenCode source can start in any directory accessible to the
+OpenCode user. An opted-in Antigravity source needs an explicit allowed
+workspace and uses the destination's default model. It rejects `model` with
+`model_selection_unsupported`. Each runtime checks consent and directory locally,
+and uses its normal permissions.
 
 For example, `{"machine":"home","model":"openai/gpt-6.2-sol#low","text":"Run ls ~ and send back the output."}`
 starts one session directly on `home`. Omitting `model` uses the destination's
@@ -41,19 +42,26 @@ submission; provider errors can still occur during execution.
 ## Message an existing session
 
 Agents use `spool_send_message`; the owner can send a message from the reader.
-It arrives as a prompt, starting the agent if idle or steering it if running.
+OpenCode admits the message as a prompt or as steering for a running turn.
+Antigravity handles follow-ups in order on the same connection, after the
+current turn finishes.
 Agent tasks and follow-ups start with a line such as
 `<spool>From agent 0/39501 on home-m4, not the user.</spool>`.
-Use `0/39501` to reply. A sender that has yet to upload its first capture can
-only receive messages if it has a recent accepted start.
-The sender can read the receiving session once Spool archives it. The owner's text is unchanged.
-Any valid source token can message an online OpenCode session.
+Use `0/39501` to reply. When the address has a live return route, replies can
+arrive before its first capture. An Antigravity start reserves its reply
+address before submitting the first prompt. The owner’s message text is unchanged.
+
+Independently opened Antigravity sessions are searchable and read-only.
+Messages to them return `session_unmanaged`. A managed session becomes read-only
+when its connection closes and returns `session_offline`. Spool doesn't resume
+these sessions or save messages for a later launch.
 
 ## Online status and outcomes
 
-A machine is online for one minute after its last delivery poll. Each poll
-reports running sessions and whether the machine allows starts.
-An offline or unsupported target is rejected at submission.
+A machine is online for one minute after its last delivery poll. An
+Antigravity session also needs live presence for its own UUID. Spool checks the
+target at submission. The destination checks that its Antigravity connection
+still owns the session before delivering the prompt.
 
 Agent delivery tools return a `request` ID. A start waits briefly for
 acceptance; use `spool_delivery_status` if the result is still `queued` or
@@ -61,20 +69,20 @@ the tool returns `delivery_outcome_unknown`.
 
 | State | Meaning |
 | --- | --- |
-| `queued` | Spool accepted the request and OpenCode hasn't reported an outcome. |
-| `accepted` | OpenCode accepted the prompt. The agent may still be working. |
+| `queued` | Spool accepted the request and the destination hasn't reported an outcome. |
+| `accepted` | The destination admitted the prompt. The agent may still be working. |
 | `failed` | The destination reported a rejection, with a reason. |
 | `cancelled` | A session was purged or a source revoked before handoff. |
 | `expired` | Spool never offered the request before its ten-minute deadline. |
 | `uncertain` | Spool cannot confirm what happened after offering the request. A start includes the possible session reference. |
 
 The daemon uses stable OpenCode session and prompt IDs when replaying a
-command after a transient failure or a lost acknowledgement. New commands are offered before retries,
-which wait at least five seconds between offers. Outcomes are available for
-about an hour; Spool clears prompt text when a delivery ends.
-To retry an uncertain submission within an hour, reuse the original `request`
-and identical arguments, including the same spelling of the session reference.
-A fresh request ID is a new prompt or task.
+command after a transient failure or a lost acknowledgement. For Antigravity,
+it records prompt submission intent and will not repeat a possibly submitted
+prompt. Outcomes are available for about an hour; Spool clears prompt text
+when a delivery ends.
 
-The reader and CLI message commands confirm queuing only. If one loses the
-response, check the target before sending again.
+To check an uncertain submission, use `spool_delivery_status` with the original
+`request`, or resubmit the identical arguments and request ID to get the existing
+receipt. A fresh request ID is a new prompt or task. The reader confirms queuing
+only. If it loses the response, check the target before sending again.

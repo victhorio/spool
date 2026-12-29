@@ -45,6 +45,7 @@ try {
   const sources: Record<string, Source> = {
     studio: await stack.source("studio"),
     laptop: await stack.source("laptop"),
+    agy: await stack.source("antigravity"),
   }
   for (const fixture of fixtures) {
     const response = await fetch(`${stack.url}/v1/sync/sessions/${fixture.id}/snapshot`, {

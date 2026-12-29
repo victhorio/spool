@@ -661,6 +661,11 @@ pre code {
   margin-right: 8px;
   font-weight: 500;
 }
+.read-only-note {
+  margin: 28px 0 0;
+  color: var(--muted);
+  font-size: var(--small);
+}
 .composer {
   position: sticky;
   bottom: 0;

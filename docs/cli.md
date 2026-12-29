@@ -78,22 +78,11 @@ destination, and prints a receipt. `renderings_without_capture_digest` counts
 historical renderings that the archive cannot check against capture. The
 archive keeps current revisions only.
 
-## Send one message
+## Send a message
 
-```sh
-bun run spool send <<'JSON'
-{"session":"0/39501","text":"Please summarize the rollback plan.","from":"ses_sender"}
-JSON
-```
-
-Supply `text` as a nonempty string of at most 64 KiB. Set `from` to the
-sending session's native ID on the source that owns the token. Spool names
-the authenticated source and the sender's Spool reference in the prompt.
-It checks the ID's format and trusts the caller to
-supply the correct session. If you have no sending session, use the reader
-for a message from the owner.
-
-The command returns a `request` ID and delivery state. `queued` confirms
-acceptance by Spool; `accepted` confirms that OpenCode accepted the prompt.
-An offline target returns `session_offline`. To retry uncertain acceptance,
-pass the original `request` with the same arguments. See [Messages](messages.md).
+`spool send` now returns `sender_unverified`. Supplying a `from` ID on stdin
+cannot prove that the command is running in that session. Use the reader to send
+a message as the owner, or `spool_send_message` from an OpenCode session or a
+live Spool-managed Antigravity session. The daemon verifies the agent's return
+route before forwarding the request. This is an application-level check for
+supported tools, not isolation from other processes running as the same OS user.

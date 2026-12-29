@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises"
+import { readFile, realpath, stat } from "node:fs/promises"
 import { homedir } from "node:os"
 import path from "node:path"
 import { validSourceAlias, validUUID } from "../plugin/src/reference"
@@ -32,7 +32,7 @@ export function archiveUrl(value: unknown): string {
 
 export function antigravityOptions(value: unknown, primary: { sourceAlias?: unknown; tokenFile?: unknown }) {
   if (!value || typeof value !== "object" || !("sourceAlias" in value) || !validSourceAlias(value.sourceAlias) ||
-      !("tokenFile" in value) || Object.keys(value).some(key => key !== "tokenFile" && key !== "sourceAlias")) {
+      !("tokenFile" in value) || Object.keys(value).some(key => key !== "tokenFile" && key !== "sourceAlias" && key !== "managedDelivery")) {
     throw new Error("Spool antigravity requires sourceAlias and tokenFile")
   }
   const tokenFile = filename(value.tokenFile, "antigravity.tokenFile")
@@ -40,6 +40,20 @@ export function antigravityOptions(value: unknown, primary: { sourceAlias?: unkn
     throw new Error("Antigravity needs a separate source alias and token file")
   }
   return { sourceAlias: value.sourceAlias, tokenFile }
+}
+
+export async function antigravityWorkspaces(paths: readonly string[]): Promise<string[]> {
+  if (paths.length === 0) {
+    throw new Error("Antigravity delivery needs at least one --antigravity-workspace")
+  }
+  const workspaces = new Set<string>()
+  for (const item of paths) {
+    const file = filename(item, "antigravity workspace")
+    const resolved = await realpath(file)
+    if (!(await stat(resolved)).isDirectory()) throw new Error(`Antigravity workspace is not a directory: ${file}`)
+    workspaces.add(resolved)
+  }
+  return [...workspaces]
 }
 
 export async function configureAntigravity(primary: SourceConfig, value: unknown): Promise<SourceConfig> {

@@ -1,0 +1,264 @@
+import assert from "node:assert/strict"
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import path from "node:path"
+import { openArchive } from "../plugin/src/archive"
+import { buildAgyMcp } from "../scripts/build-agy-mcp"
+import { isolateAgy, scriptedGemini } from "./agy-fixture"
+import { flightTranscript } from "./antigravity"
+import { command, waitFor } from "./command"
+import { packPlugin, startOpenCode } from "./opencode"
+import { providerID } from "./retrieval-fixture/models"
+import { attachDaemon, daemonDirectory, socketPath } from "./spool-client"
+import { RetrievalRuntime } from "./retrieval-fixture/runtime"
+import type { Source } from "./stack"
+
+interface Delivery {
+  state?: string
+  session?: string
+  request?: string
+  code?: string
+  error?: { code: string }
+}
+
+const repository = path.resolve(import.meta.dir, "..")
+const root = await realpath(await mkdtemp(path.join(tmpdir(), "sa-")))
+const stack = new RetrievalRuntime(root, repository, process.env.SPOOL_TEST_POSTGRES_BIN)
+const stopSignals = stack.handleSignals()
+const ocRoot = path.join(root, "oc")
+const project = path.join(ocRoot, "project-a")
+const home = path.join(ocRoot, "home")
+const settings = daemonDirectory(ocRoot)
+const socket = socketPath(ocRoot)
+const marker = path.join(settings, "allow-antigravity-delivery")
+let host: Awaited<ReturnType<typeof startOpenCode>> | undefined
+let gemini: ReturnType<typeof scriptedGemini> | undefined
+let capturePaused = true
+let passed = false
+const proxy = Bun.serve({
+  hostname: "127.0.0.1", port: 0,
+  async fetch(request, server) {
+    server.timeout(request, 0)
+    const url = new URL(request.url)
+    if (capturePaused && url.pathname.endsWith("/snapshot")) return new Response(null, { status: 503 })
+    return fetch(`${stack.url}${url.pathname}${url.search}`, {
+      method: request.method, body: request.body, headers: request.headers, redirect: "error",
+      signal: stack.signal,
+    })
+  },
+})
+
+async function within<T>(task: Promise<T>, description: string, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([task, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Timed out waiting for ${description}`)), timeoutMs)
+    })])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function archive(source: Source, route: string, body: object) {
+  return fetch(`${stack.url}${route}`, {
+    method: "POST", body: JSON.stringify(body), signal: stack.signal,
+    headers: { authorization: `Bearer ${source.token}`, "content-type": "application/json" },
+  })
+}
+
+try {
+  await stack.up()
+  async function source(alias: string): Promise<Source & { alias: string }> {
+    return { ...JSON.parse(await stack.admin("source", "add", "--label", alias)), alias }
+  }
+  const [oc, agy] = await Promise.all([source("fixture-oc"), source("fixture-agy")])
+  gemini = scriptedGemini({ machine: oc.alias, directory: project })
+  const isolated = await isolateAgy(root, home, project, gemini.server.url.origin)
+  const mcpExecutable = path.join(root, "spool-agy-mcp")
+  await buildAgyMcp(mcpExecutable)
+  const ocHost = host = await startOpenCode(ocRoot, await packPlugin(root), socket, stack.signal, [{
+    package: path.join(repository, "dev/retrieval-fixture"),
+  }], { model: `${providerID}/availability` })
+  const env = Object.assign(ocHost.env, isolated.env)
+  const client = host.client
+  const tokenFile = path.join(root, "oc.token")
+  const agyToken = path.join(root, "agy.token")
+  await mkdir(settings, { mode: 0o700 })
+  for (const [file, content] of [[tokenFile, oc.token], [agyToken, agy.token],
+    [marker, ""], [path.join(settings, "allow-remote-starts"), ""]] as const) {
+    await writeFile(file, content, { mode: 0o600 })
+  }
+  await attachDaemon(host, {
+    url: proxy.url.origin, tokenFile, sourceAlias: oc.alias,
+    antigravity: {
+      sourceAlias: agy.alias, tokenFile: agyToken,
+      managedDelivery: { executable: isolated.executable, mcpExecutable, workspaces: [project] },
+    },
+  })
+  const activeGemini = gemini
+  const independent = await command([
+    isolated.executable, "--no-server", "--print", "[SPOOL-INDEPENDENT]",
+    "--output-format", "stream-json", "--print-timeout", "15s",
+  ], project, env)
+  const independentID = independent.split("\n").map(line => JSON.parse(line))
+    .find(event => event.event === "init")?.conversation_id as string
+  assert.match(independentID, /^[0-9a-f-]{36}$/)
+  const independentTranscript = flightTranscript(independentID)
+  const seed = await archive(agy, `/v1/sync/sessions/${independentID}/snapshot`, {
+    base_revision: null, format: "antigravity.v1", upstream_version: "unknown",
+    collector_version: "synthetic", captured_at: new Date().toISOString(), info: independentTranscript.info,
+    message_order: independentTranscript.messages.map(item => item.id), upsert_messages: independentTranscript.messages,
+  })
+  assert.equal(seed.status, 201, await seed.text())
+  const independentCalls = activeGemini.observations.filter(item => item.marker === "INDEPENDENT")
+  assert.ok(independentCalls.length)
+  assert.ok(independentCalls.every(item => item.tools.length === 0))
+
+  const origin = await client.session.create({ title: "Origin before any capture", location: { directory: project } })
+  const canStart = async (source: Source, machine: string) => {
+    const response = await archive(source, "/v1/delivery/machines", { machine })
+    return response.ok && (await response.json()).machines[0]?.capabilities.includes("start")
+  }
+  await waitFor("OpenCode and Antigravity accept starts", async () =>
+    await canStart(oc, agy.alias) && await canStart(agy, oc.alias) || undefined, 45_000, stack.signal)
+
+  async function execute(tool: string, input: Record<string, string>): Promise<Delivery> {
+    const { output } = await client.rpc.call({
+      rpcID: "spool-retrieval-fixture", method: "execute", location: { directory: project },
+      input: { tool, input, sessionID: origin.id },
+    })
+    assert.ok(output && typeof output === "object" && "content" in output && typeof output.content === "string",
+      `Missing ${tool} output: ${JSON.stringify(output)}`)
+    return JSON.parse(output.content)
+  }
+  async function settled(result: Delivery, description: string): Promise<Delivery> {
+    assert.ok(result.request, JSON.stringify(result))
+    const request = result.request
+    return result.state !== "queued" ? result : waitFor(description, async () => {
+      const current = await execute("spool_delivery_status", { request })
+      return current.state === "queued" ? undefined : current
+    }, 35_000, stack.signal)
+  }
+  async function accepted(result: Delivery): Promise<string> {
+    const receipt = await settled(result, "accepted start")
+    assert.equal(receipt.state, "accepted", JSON.stringify(receipt))
+    assert.match(receipt.session!, /^0\/[1-9]\d*$/)
+    return receipt.session!
+  }
+  const start = (text: string, directory = project) =>
+    execute("spool_start_session", { machine: agy.alias, directory, text })
+  const send = (session: string, text: string, request?: string) =>
+    execute("spool_send_message", { session, text, ...(request ? { request } : {}) })
+
+  const [first, second] = await Promise.all(["A", "B"].map(async name => accepted(await start(`[SPOOL-FIRST-${name}]`))))
+  assert.notEqual(first, second)
+  await waitFor("both isolated pre-capture replies in the originating OpenCode session", async () => {
+    const { messages } = await client.experimental.session.export({ sessionID: origin.id })
+    const prompts = messages.filter(message => message.type === "user")
+    return [[first, "A"], [second, "B"]].every(([ref, name]) => {
+      const replies = prompts.filter(message => message.text.endsWith(`[SPOOL-REPLY-${name}]`))
+      return replies.length === 1 && replies[0]!.text.startsWith(`<spool>From agent ${ref} on ${agy.alias},`)
+    }) || undefined
+  }, 30_000, stack.signal)
+  assert.equal((await send(`${agy.alias}/${independentID}`, "This must be rejected.")).error?.code, "session_unmanaged")
+  const forged = { id: Bun.randomUUIDv7(), from: independentID, session: first, text: "This must be rejected." }
+  const forgedRemote = await archive(agy, "/v1/delivery/message", forged)
+  assert.equal(forgedRemote.status, 409)
+  assert.equal((await forgedRemote.json()).error.code, "session_unmanaged")
+  const local = await openArchive(socket)
+  const forgedLocal = await local.fetch("/v1/delivery/message", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...forged, from: origin.id }),
+  })
+  assert.equal((await forgedLocal.json()).error.code, "sender_unverified")
+  const cli = Bun.spawn([process.execPath, "scripts/spool.ts", "send"], {
+    cwd: repository, env,
+    stdin: new Blob([JSON.stringify({ from: origin.id, session: first, text: "This must be rejected." })]),
+    stdout: "pipe", stderr: "inherit",
+  })
+  assert.equal((await new Response(cli.stdout).json()).error.code, "sender_unverified")
+  assert.equal(await cli.exited, 1)
+  console.log("PASS: distinct scoped replies before capture; independent session and self-asserted senders rejected")
+
+  const explicit = await execute("spool_start_session", { machine: agy.alias, directory: project, text: "Denied", model: "gemini/default" })
+  assert.equal(explicit.error?.code, "model_selection_unsupported", JSON.stringify(explicit))
+  const blocked = await settled(await start("Denied", path.join(ocRoot, "project-b")), "untrusted start rejected")
+  assert.equal(blocked.state, "failed", JSON.stringify(blocked))
+  assert.equal(blocked.code, "workspace_untrusted", JSON.stringify(blocked))
+
+  assert.ok((await send(first, "[SPOOL-REVERSE]")).request)
+  const reverseID = await waitFor("Antigravity starts OpenCode before capture", async () => {
+    const row = await stack.sql(`SELECT d.session_id FROM deliveries d
+      WHERE d.source_id='${oc.source_id}' AND d.sender_source_id='${agy.source_id}' AND d.kind='start' AND d.outcome='accepted'
+        AND session_ref(d.sender_source_id, d.sender_session_id)='${first}'`)
+    return row || undefined
+  }, 35_000, stack.signal)
+  const reverse = await client.experimental.session.export({ sessionID: reverseID as typeof origin.id })
+  const reversePrompt = reverse.messages.find(message => message.type === "user")
+  assert.equal(reversePrompt?.text, `<spool>From agent ${first} on ${agy.alias}, not the user.</spool>\n\n[SPOOL-REVERSE-START]`)
+  const rows = await stack.sql(`SELECT session_id FROM sessions WHERE source_id IN ('${agy.source_id}', '${oc.source_id}') ORDER BY session_id`)
+  assert.equal(rows, independentID, "Managed session links and replies must not depend on capture")
+  console.log("PASS: Antigravity starts OpenCode before capture using the original sender reference")
+
+  const repeated = "[SPOOL-IDENTICAL-FOLLOWUP]"
+  const requestID = Bun.randomUUIDv7()
+  for (const request of [requestID, requestID, Bun.randomUUIDv7()]) {
+    const receipt = await settled(await send(first, repeated, request), "follow-up accepted")
+    assert.equal(receipt.state, "accepted", JSON.stringify(receipt))
+    assert.equal(receipt.request, request)
+  }
+  const nativeID = await stack.sql(`SELECT session_id FROM deliveries
+    WHERE id='${requestID}' AND source_id='${agy.source_id}'`)
+  assert.match(nativeID, /^[0-9a-f-]{36}$/)
+  const history = path.join(isolated.settings, "brain", nativeID, ".system_generated/logs/transcript_full.jsonl")
+  const inputSteps = await Bun.file(history).text()
+  const prompts = inputSteps.trimEnd().split("\n").map(line => JSON.parse(line))
+    .filter(step => step.type === "USER_INPUT" && step.content?.includes(repeated))
+  assert.equal(prompts.length, 2, "Identical text with distinct IDs executes twice; replay of the same ID executes once")
+
+  capturePaused = false
+  for (const [reference, name] of [[first, "A"], [second, "B"]] as const) {
+    const transcript = await waitFor(`capture at the original reference ${reference}`, async () => {
+      const result = await execute("spool_read_messages", { session: reference })
+      return result.error ? undefined : result
+    }, 40_000, stack.signal)
+    assert.equal(transcript.session, reference)
+    assert.match(JSON.stringify(transcript), new RegExp(`SPOOL-FIRST-${name}`))
+  }
+
+  const held = await send(second, "[SPOOL-HOLD]")
+  assert.ok(held.request)
+  await within(activeGemini.heldPrompt, "Antigravity provider request", 30_000)
+  const queued = await send(second, "[SPOOL-DO-NOT-RUN]")
+  assert.equal(queued.state, "queued", JSON.stringify(queued))
+  assert.ok(queued.request)
+  await rm(marker)
+  await waitFor("managed delivery withdrawn", async () =>
+    await canStart(oc, agy.alias) === false ? true : undefined, 25_000, stack.signal)
+  assert.equal((await send(second, "This must be rejected after disable.")).error?.code, "session_offline")
+  const reconciled = await settled(held, "in-flight prompt reconciled after disable")
+  assert.ok(["accepted", "uncertain"].includes(reconciled.state ?? ""), JSON.stringify(reconciled))
+  await within(activeGemini.heldConnectionClosed, "held provider connection closed", 15_000)
+  assert.ok(!activeGemini.observations.some(item => item.marker === "DO-NOT-RUN"))
+  assert.equal((await execute("spool_read_messages", { session: second })).session, second)
+  const nextIndependent = "[SPOOL-INDEPENDENT-AFTER-DISABLE]"
+  await command([isolated.executable, "--no-server", "--print", nextIndependent,
+    "--output-format", "stream-json", "--print-timeout", "15s"], project, env)
+  await waitFor("sync continues after managed delivery is disabled", async () => {
+    const count = await stack.sql(`SELECT count(*) FROM sessions WHERE source_id='${agy.source_id}' AND info->>'title'='${nextIndependent}'`)
+    return count === "1" || undefined
+  }, 30_000, stack.signal)
+  console.log("PASS: removing the opt-in during a turn stops delivery while archived reads and local sync continue")
+  passed = true
+} finally {
+  gemini?.releaseHold()
+  try {
+    await host?.stop()
+    await stack.down()
+  } finally {
+    gemini?.server.stop(true)
+    proxy.stop(true)
+    stopSignals()
+    if (passed) await rm(root, { recursive: true, force: true })
+    else console.error(`Antigravity validation logs retained in ${root}`)
+  }
+}

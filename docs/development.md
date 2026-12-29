@@ -38,6 +38,16 @@ receives a remote task with zero Locations loaded. It also checks Antigravity
 without OpenCode, tool calls from the packaged plugin, and verified export
 through the daemon socket.
 
+`bun run antigravity:validate` runs the installed Antigravity CLI with a
+disposable home and a loopback Gemini fixture. It uses the compiled MCP
+executable, two source aliases, and an isolated archive. It pauses capture to
+check both directions of delivery, confirms read-only and sender restrictions,
+then checks reference stability after capture and opt-out during a turn. It
+requires `agy` on `PATH`, with the ACP features from 1.6.5, on Apple Silicon
+macOS. It does not need Antigravity credentials. Set `SPOOL_TEST_POSTGRES_BIN`
+to a PostgreSQL 17 `bin` directory to use a disposable native PostgreSQL
+instead of Docker for this check.
+
 `bun run validate` builds a fresh sandbox and drives the daemon and packaged
 server through capture scenarios such as undo, conflicts, lost acknowledgements,
 outages and purge, using a local fault proxy. Only the missed-event fixture

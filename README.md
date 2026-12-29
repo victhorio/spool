@@ -15,8 +15,10 @@
 
 Agent sessions pile up on whichever laptop they ran on, then vanish. Spool
 captures them from [OpenCode](https://opencode.ai) as they happen and keeps
-them on a server you run. The same background service can also
-[archive Antigravity CLI conversations](docs/client-setup.md#optional-antigravity-cli-sync).
+them on a server you run. The same background service can
+[archive Antigravity CLI conversations](docs/client-setup.md#optional-antigravity-cli-sync)
+and [deliver messages](docs/client-setup.md#allow-managed-antigravity-delivery)
+to Antigravity sessions it starts.
 
 - **Archive.** Sessions from all your machines, grouped by repository, kept
   even after they're deleted locally.
@@ -39,7 +41,7 @@ OpenCode + plugin ◀─▶ Spool daemon ◀─▶ Spool server ◀─▶ reader
 ```
 
 The daemon runs at login and connects out to one Blood service with PostgreSQL.
-Model calls and tool execution stay in OpenCode on the target machine.
+Model calls and tool execution stay in OpenCode or Antigravity on the target machine.
 
 ## Get started
 
@@ -52,7 +54,7 @@ Model calls and tool execution stay in OpenCode on the target machine.
 
    It prints a code; approve it in the reader, and capture starts.
 
-Shell clients can search, read and send messages with the [Spool CLI](docs/cli.md).
+Shell clients can search and read with the [Spool CLI](docs/cli.md).
 
 More in [client setup](docs/client-setup.md) and
 [local development](docs/development.md).

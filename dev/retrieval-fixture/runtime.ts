@@ -4,6 +4,7 @@ import { mkdir } from "node:fs/promises"
 import path from "node:path"
 import { buildArchiveServer } from "../archive-server"
 import { command, waitFor } from "../command"
+import { startNativePostgres } from "../native-postgres"
 
 export class RetrievalRuntime {
   readonly container: string
@@ -15,8 +16,9 @@ export class RetrievalRuntime {
   stopServer: () => Promise<void> = async () => {}
   private database = ""
   private readonly binary: string
+  private native: Awaited<ReturnType<typeof startNativePostgres>> | undefined
 
-  constructor(readonly root: string, readonly repository: string) {
+  constructor(readonly root: string, readonly repository: string, private readonly postgresBin?: string) {
     this.container = `spool-${path.basename(root)}`.toLowerCase()
     this.binary = path.join(root, "spool-archive")
     this.env = {
@@ -47,25 +49,32 @@ export class RetrievalRuntime {
       buildArchiveServer(this.repository, this.binary),
       command([process.execPath, "build", "--compile", "scripts/timeline-worker.ts", "--outfile", path.join(this.root, "spool-timeline")], this.repository),
       command([process.execPath, "build", "--compile", "scripts/share-rewrite.ts", "--outfile", path.join(this.root, "spool-share-rewrite")], this.repository),
-      command(["docker", "run", "--detach", "--name", this.container,
+      this.postgresBin ? this.startNative(this.postgresBin) : command(["docker", "run", "--detach", "--name", this.container,
         "--publish", "127.0.0.1::5432", "--tmpfs", "/var/lib/postgresql/data:rw,nosuid",
         "--memory", "512m", "-e", "POSTGRES_USER=spool", "-e", "POSTGRES_DB=spool",
         "-e", "POSTGRES_PASSWORD=retrieval-validation-only", "postgres:17-alpine"], this.repository),
     ])
     for (const result of results) if (result.status === "rejected") throw result.reason
-    await waitFor("disposable PostgreSQL", async () => {
-      this.signal.throwIfAborted()
-      return command(["docker", "exec", this.container, "pg_isready", "-h", "127.0.0.1", "-U", "spool", "-d", "spool"], this.repository).then(() => true, () => undefined)
-    }, 30_000, this.signal)
-    const address = await command(["docker", "port", this.container, "5432/tcp"], this.repository)
-    assert.match(address, /^127\.0\.0\.1:\d+$/)
-    this.database = `postgres://spool:retrieval-validation-only@${address}/spool`
+    if (!this.native) {
+      await waitFor("disposable PostgreSQL", async () => {
+        this.signal.throwIfAborted()
+        return command(["docker", "exec", this.container, "pg_isready", "-h", "127.0.0.1", "-U", "spool", "-d", "spool"], this.repository).then(() => true, () => undefined)
+      }, 30_000, this.signal)
+      const address = await command(["docker", "port", this.container, "5432/tcp"], this.repository)
+      assert.match(address, /^127\.0\.0\.1:\d+$/)
+      this.database = `postgres://spool:retrieval-validation-only@${address}/spool`
+    }
     await this.admin("migrate")
     this.url = await this.start()
     await waitFor("Blood ingestion readiness", async () => {
       const response = await fetch(`${this.url}/healthz`, { signal: AbortSignal.any([this.signal, AbortSignal.timeout(2_000)]) }).catch(() => undefined)
       return response?.ok ? true : undefined
     }, 30_000, this.signal)
+  }
+
+  private async startNative(bin: string) {
+    this.native = await startNativePostgres(this.root, bin, this.env)
+    this.database = this.native.url
   }
 
   private async start() {
@@ -108,16 +117,21 @@ export class RetrievalRuntime {
 
   sql(query: string) {
     this.signal.throwIfAborted()
+    if (this.native) return this.native.sql(query)
     return command(["docker", "exec", this.container, "psql", "-U", "spool", "-d", "spool", "-X", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c", query], this.repository)
   }
 
   async down() {
     const results = await Promise.allSettled(this.stops.map((stop) => stop()))
-    await command(["docker", "rm", "--force", "--volumes", this.container], this.repository).catch(async (error) => {
-      const remaining = await command(["docker", "ps", "--all", "--filter", `name=^/${this.container}$`, "--format", "{{.Names}}"], this.repository)
-      if (remaining) throw error
-    })
-    assert.equal(await command(["docker", "ps", "--all", "--filter", `name=^/${this.container}$`, "--format", "{{.Names}}"], this.repository), "", "Disposable PostgreSQL leaked")
+    if (this.postgresBin) {
+      await this.native?.stop()
+    } else {
+      await command(["docker", "rm", "--force", "--volumes", this.container], this.repository).catch(async (error) => {
+        const remaining = await command(["docker", "ps", "--all", "--filter", `name=^/${this.container}$`, "--format", "{{.Names}}"], this.repository)
+        if (remaining) throw error
+      })
+      assert.equal(await command(["docker", "ps", "--all", "--filter", `name=^/${this.container}$`, "--format", "{{.Names}}"], this.repository), "", "Disposable PostgreSQL leaked")
+    }
     for (const result of results) if (result.status === "rejected") throw result.reason
   }
 }

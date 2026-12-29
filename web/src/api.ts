@@ -19,8 +19,8 @@ export interface Session {
   hit?: PassageHit
   info: Document
   received_at: string
-  /** Whether its machine is online, and if so whether the session is running there. */
-  status: "running" | "idle" | "offline"
+  /** Whether Spool can deliver to this session, and if so whether it is running. */
+  status: "running" | "idle" | "offline" | "unmanaged"
 }
 
 export interface SessionPage {
@@ -103,7 +103,7 @@ export async function request(path: string, init: RequestInit = {}): Promise<Res
   return response
 }
 
-/** Sends a message to a session on a machine that is online, as a prompt from the owner. */
+/** Queues a prompt from the owner to a reachable session. */
 export async function sendMessage(session: string, text: string): Promise<void> {
   await request("/api/messages", {
     method: "POST",

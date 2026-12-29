@@ -1,6 +1,7 @@
 // Installs the machine service and pins the thin OpenCode plugin to this commit.
 // Usage: bun run install-plugin [--url …] [--token-file …]
-// [--source-alias …] [--antigravity ALIAS | --no-antigravity] [--allow-remote-starts] [--dry-run].
+// [--source-alias …] [--antigravity ALIAS | --no-antigravity] [--allow-remote-starts]
+// [--allow-antigravity-delivery | --no-antigravity-delivery] [--antigravity-workspace ROOT …] [--dry-run].
 // Without a token file, it logs the machine in: the owner approves it in the reader.
 
 import { existsSync } from "node:fs"
@@ -12,7 +13,8 @@ import { setTimeout as delay } from "node:timers/promises"
 import { parseArgs } from "node:util"
 import { Service } from "@opencode/client/service"
 import { DeviceLoginError, deviceLogin } from "./device-login"
-import { antigravityOptions, archiveUrl, configure, configureAntigravity } from "./client-config"
+import { buildAgyMcp } from "./build-agy-mcp"
+import { antigravityOptions, antigravityWorkspaces, archiveUrl, configure, configureAntigravity } from "./client-config"
 import { restartLaunchAgent } from "./launch-agent"
 import { openArchive } from "../plugin/src/archive"
 import { validSourceAlias } from "../plugin/src/reference"
@@ -25,6 +27,7 @@ const spoolDirectory = path.join(home, ".config", "spool")
 const spoolConfig = path.join(spoolDirectory, "config.json")
 const socket = path.join(spoolDirectory, "spool.sock")
 const marker = path.join(spoolDirectory, "allow-remote-starts")
+const agyMarker = path.join(spoolDirectory, "allow-antigravity-delivery")
 const label = "app.spool.daemon"
 const { values: flags } = parseArgs({
   options: {
@@ -33,6 +36,9 @@ const { values: flags } = parseArgs({
     "source-alias": { type: "string" },
     antigravity: { type: "string" },
     "no-antigravity": { type: "boolean" },
+    "allow-antigravity-delivery": { type: "boolean" },
+    "no-antigravity-delivery": { type: "boolean" },
+    "antigravity-workspace": { type: "string", multiple: true },
     "allow-remote-starts": { type: "boolean" },
     "dry-run": { type: "boolean" },
   },
@@ -55,7 +61,7 @@ const expand = (file: string) => (file.startsWith("~/") ? path.join(homedir(), f
 // The installed commit must be fetchable, and must be what this checkout contains.
 const remote = await git("remote", "get-url", "origin")
 const slug = /github\.com[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?$/.exec(remote)?.[1] ?? fail(`origin is not a GitHub repository: ${remote}`)
-if (await git("status", "--porcelain", "--", "plugin", "client")) fail("commit the plugin and daemon changes before installing")
+if (await git("status", "--porcelain", "--", "plugin", "client", "scripts")) fail("commit the plugin and daemon changes before installing")
 const commit = await git("rev-parse", "HEAD")
 await git("fetch", "--quiet", "origin")
 if (!(await git("branch", "--remotes", "--contains", commit, "--list", "origin/*"))) fail(`commit ${commit.slice(0, 12)} is not on GitHub; push it first`)
@@ -119,12 +125,45 @@ try {
   if (antigravity !== undefined) agy = antigravityOptions(antigravity, { sourceAlias: options.sourceAlias, tokenFile: options.tokenFile })
 } catch (error) { fail((error as Error).message) }
 if (agy && alias !== undefined && agy.sourceAlias !== alias) fail("Antigravity source aliases are permanent; use the existing alias")
+const enableAgy = flags["allow-antigravity-delivery"]
+const disableAgy = flags["no-antigravity-delivery"] || flags["no-antigravity"]
+if (enableAgy && disableAgy) fail("choose whether to enable or disable Antigravity delivery")
+if (enableAgy && !agy) fail("enable Antigravity sync before allowing delivery: pass --antigravity ALIAS")
+const hadAgyMarker = await lstat(agyMarker).catch(error => {
+  if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+  return undefined
+})
+const agyMcp = path.join(spoolDirectory, "spool-agy-mcp")
+const workspaceFlags = flags["antigravity-workspace"]
+let managedDelivery
+if (agy && !disableAgy && (enableAgy || hadAgyMarker)) {
+  if (hadAgyMarker && !hadAgyMarker.isFile()) fail(`${agyMarker} must be a regular file`)
+  const executable = Bun.which("agy") ?? fail("Antigravity delivery requires agy on PATH")
+  const previousDelivery = (antigravity as { managedDelivery?: { workspaces?: unknown } }).managedDelivery
+  const saved = previousDelivery?.workspaces
+  try {
+    // Only newly approved paths can resolve to a different directory.
+    const workspaces = workspaceFlags ? await antigravityWorkspaces(workspaceFlags) : saved
+    if (!Array.isArray(workspaces) || !workspaces.length ||
+        !workspaces.every(item => typeof item === "string" && path.isAbsolute(item) && path.normalize(item) === item)) {
+      fail("Antigravity delivery needs at least one --antigravity-workspace")
+    }
+    managedDelivery = {
+      executable: await realpath(executable),
+      mcpExecutable: agyMcp,
+      workspaces,
+    }
+  } catch (error) { fail((error as Error).message) }
+} else if (workspaceFlags) {
+  fail("--antigravity-workspace requires Antigravity delivery; pass --allow-antigravity-delivery")
+}
 const opencode = Bun.which("opencode") ?? fail("OpenCode is not installed on PATH")
 if (process.platform !== "darwin" || process.arch !== "arm64") fail("Spool's daemon requires Apple Silicon macOS")
 if (Buffer.byteLength(socket) >= 104) fail(`Unix socket path is too long: ${socket}`)
 if (!flags["dry-run"] && typeof old.url === "string" && await Service.discover()) {
   fail("Stop the OpenCode service when it is idle before replacing the old Spool collector: opencode service stop")
 }
+if (disableAgy && !flags["dry-run"]) await rm(agyMarker, { force: true })
 
 async function ensureToken(file: string, alias: unknown): Promise<void> {
   if (!path.isAbsolute(expand(file))) fail("token file must be an absolute path or start with ~/")
@@ -179,6 +218,8 @@ for (const item of previous) console.log(`Replacing ${name(item)}`)
 console.log(`${flags["dry-run"] ? "Would write" : "Writing"} ${JSON.stringify(entry, null, 2)}\nto ${file}`)
 if (flags["dry-run"] && flags["allow-remote-starts"]) console.log(`Would enable remote starts by creating ${marker}`)
 if (flags["dry-run"]) {
+  if (managedDelivery) console.log(`Would install ${agyMcp} and enable Antigravity delivery for:\n${managedDelivery.workspaces.map(workspace => `  ${workspace}`).join("\n")}`)
+  if (disableAgy && hadAgyMarker) console.log(`Would disable Antigravity delivery by removing ${agyMarker}`)
   console.log(`Would install and start ${label} using ${spoolConfig}`)
   process.exit(0)
 }
@@ -192,27 +233,30 @@ await chmod(spoolDirectory, 0o700)
 const executable = path.join(spoolDirectory, "spool")
 const staging = `${executable}.${process.pid}`
 const stagingConfig = `${spoolConfig}.${process.pid}`
+const stagingMcp = `${agyMcp}.${process.pid}`
 const verified = await configure(primary)
 const settings = {
   url: verified.url, tokenFile: await realpath(expand(String(options.tokenFile))), sourceAlias: verified.sourceAlias, opencode,
   repositoryRemote: verified.repositoryRemote,
-  ...(agy ? { antigravity: { ...agy, tokenFile: await realpath(agy.tokenFile) } } : {}),
+  ...(agy ? { antigravity: { ...agy, tokenFile: await realpath(agy.tokenFile), managedDelivery } } : {}),
 }
 try {
   const build = Bun.spawn([blood, "build", "-o", staging], {
     cwd: path.join(repository, "client"), stdout: "inherit", stderr: "inherit",
   })
   if (await build.exited !== 0) throw new Error("could not build the Spool daemon")
+  if (managedDelivery) await buildAgyMcp(stagingMcp)
   await writeFile(stagingConfig, `${JSON.stringify(settings, null, 2)}\n`, { mode: 0o600, flag: "wx" })
   const checked = Bun.spawnSync([staging, "check-config", stagingConfig], { stderr: "pipe" })
   if (checked.exitCode !== 0) throw new Error(checked.stderr.toString().trim() || "the Spool daemon rejected its configuration")
+  if (managedDelivery) await rename(stagingMcp, agyMcp)
   await rename(staging, executable)
   await rename(stagingConfig, spoolConfig)
 } catch (error) {
   console.error(`install-plugin: ${(error as Error).message}`)
   process.exitCode = 1
 } finally {
-  await Promise.all([rm(staging, { force: true }), rm(stagingConfig, { force: true })])
+  await Promise.all([rm(staging, { force: true }), rm(stagingConfig, { force: true }), rm(stagingMcp, { force: true })])
 }
 if (process.exitCode) process.exit(process.exitCode)
 
@@ -232,15 +276,21 @@ async function replace(target: string, content: string, mode: number) {
     await rm(temporary, { force: true })
   }
 }
-if (flags["allow-remote-starts"]) {
-  await mkdir(path.dirname(marker), { recursive: true, mode: 0o700 })
+async function allow(file: string) {
   try {
-    await writeFile(marker, "", { flag: "wx", mode: 0o600 })
+    await writeFile(file, "", { flag: "wx", mode: 0o600 })
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
-    if (!(await lstat(marker)).isFile()) fail(`${marker} must be a regular file`)
+    if (!(await lstat(file)).isFile()) fail(`${file} must be a regular file`)
   }
+}
+if (flags["allow-remote-starts"]) {
+  await allow(marker)
   console.log(`Remote starts enabled. Any valid Spool source can start in a directory accessible to this user. Remove ${marker} to disable.`)
+}
+if (enableAgy) {
+  await allow(agyMarker)
+  console.log(`Antigravity delivery enabled for trusted workspaces. Remove ${agyMarker} to disable.`)
 }
 const agents = path.join(home, "Library", "LaunchAgents")
 await mkdir(agents, { recursive: true })

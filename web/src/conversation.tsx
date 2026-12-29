@@ -50,7 +50,8 @@ function linkedIndex(hash: string): number | null {
   return index ? Number(index) : null
 }
 
-const statusLabels = { running: "Running", idle: "Online" } as const
+const statusLabels = { running: "Running", idle: "Online", offline: undefined, unmanaged: undefined } as const
+const unmanagedNote = "This conversation was opened outside Spool. You can search and read it here."
 
 function errorText(error: unknown): string {
   if (error instanceof ArchiveError) {
@@ -90,6 +91,11 @@ export const Conversation = memo(function Conversation({
   const [attempt, setAttempt] = useState(0)
   const [loadingMore, setLoadingMore] = useState<"earlier" | "later">()
   const [stale, setStale] = useState(false)
+  const [unreachable, setUnreachable] = useState<{
+    session: string
+    status: "offline" | "unmanaged"
+    load: AbortController | null
+  }>()
   // The old page can stay visible while another citation loads, but its highlight cannot.
   const target = loaded?.citationQuery === citationQuery ? transcript?.anchor_index ?? linkedIndex(hash) : null
   const reached = useRef<HTMLElement | null>(null)
@@ -126,6 +132,7 @@ export const Conversation = memo(function Conversation({
     void read<Transcript>(`${sessionPath(requestReference())}?${citation}`, controller.signal)
       .then((transcript) => {
         if (controller.signal.aborted) return
+        setUnreachable(rejected => rejected?.load === controller ? rejected : undefined)
         setLoaded({ reference, citationQuery, transcript })
         onOpen(reference, transcript)
       })
@@ -200,8 +207,8 @@ export const Conversation = memo(function Conversation({
       setLoaded({
         reference, citationQuery,
         transcript: direction === "earlier"
-          ? { ...transcript, first_index: page.first_index, earlier_cursor: page.earlier_cursor, messages: [...page.messages, ...transcript.messages] }
-          : { ...transcript, later_cursor: page.later_cursor, messages: [...transcript.messages, ...page.messages] },
+          ? { ...transcript, status: page.status, first_index: page.first_index, earlier_cursor: page.earlier_cursor, messages: [...page.messages, ...transcript.messages] }
+          : { ...transcript, status: page.status, later_cursor: page.later_cursor, messages: [...transcript.messages, ...page.messages] },
       })
     } catch (error) {
       if (!signal.aborted) {
@@ -215,12 +222,12 @@ export const Conversation = memo(function Conversation({
 
   const related = !!(transcript?.parent_session || transcript?.fork_session || transcript?.children)
   const transcriptKey = transcript && `${sessionKey(transcript)}/${transcript.revision}`
+  const status = unreachable?.session === transcript?.session ? unreachable?.status : transcript?.status
+  const statusLabel = status && statusLabels[status]
   return <>
     <Topbar sidebar={sidebar} section="sessions" title={transcript && title(transcript)}>
       {transcript && <>
-        {transcript.status !== "offline" && (
-          <span className="session-status">{statusLabels[transcript.status]}</span>
-        )}
+        {statusLabel && <span className="session-status">{statusLabel}</span>}
         {transcript.anchor_index && target && (
           <a className="icon-button" aria-label="Latest conversation" data-tip="Latest conversation"
             href={sessionHref(transcript.session)} onClick={follow}>
@@ -338,17 +345,23 @@ export const Conversation = memo(function Conversation({
         )}
         {/* Keep the draft while a different reference resolves to the same session. */}
         <Composer key={loaded && sessionKey(loaded.transcript)}
-          session={transcript && transcript.status !== "offline" ? transcript.session : undefined} />
+          session={statusLabel ? transcript?.session : undefined}
+          unmanaged={status === "unmanaged"}
+          onUnreachable={(session, status) => setUnreachable({ session, status, load: lifetime.current })} />
       </div>
     </div>
   </>
 })
 
-/** Sends the owner's message to a session whose machine is online. */
-function Composer({ session }: { session?: string }) {
+function Composer({ session, unmanaged, onUnreachable }: {
+  session?: string
+  unmanaged: boolean
+  onUnreachable: (session: string, status: "offline" | "unmanaged") => void
+}) {
   const [text, setText] = useState("")
   const [busy, setBusy] = useState(false)
   const [outcome, setOutcome] = useState<{ error: boolean; text: string }>()
+  const [lostConnection, setLostConnection] = useState(false)
 
   async function submit(event: FormEvent) {
     event.preventDefault()
@@ -358,21 +371,24 @@ function Composer({ session }: { session?: string }) {
     try {
       await sendMessage(session, text)
       setText((current) => current === text ? "" : current)
-      setOutcome({ error: false, text: "Sent. Reload to see it once the session saves it." })
+      setOutcome({ error: false, text: "Queued. Reload to see the message once it’s saved." })
     } catch (error) {
-      setOutcome({
-        error: true,
-        text:
-          error instanceof ArchiveError && error.code === "session_offline"
-            ? "This session’s machine is offline."
-            : "Couldn’t send the message. Please try again.",
-      })
+      const code = error instanceof ArchiveError ? error.code : undefined
+      if (code === "session_offline" || code === "session_unmanaged") {
+        setLostConnection(true)
+        onUnreachable(session, code === "session_offline" ? "offline" : "unmanaged")
+      } else {
+        setOutcome({ error: true, text: "Couldn’t send the message. Please try again." })
+      }
     } finally {
       setBusy(false)
     }
   }
 
-  if (!session) return null
+  if (unmanaged) return <p className="read-only-note" role={lostConnection ? "alert" : undefined}>{unmanagedNote}</p>
+  if (!session) return lostConnection
+    ? <p className="read-only-note" role="alert">Message not sent. This session is no longer reachable.</p>
+    : null
   return (
     <form className="composer" onSubmit={submit}>
       <textarea
