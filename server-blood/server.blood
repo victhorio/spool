@@ -54,6 +54,7 @@ priv const PREVIEW_RAW: u32 = 51
 priv const PREVIEW_FRAME: u32 = 52
 priv const PREVIEW_IMAGE: u32 = 53
 priv const DELIVERY_REGISTER: u32 = 54
+priv const DELIVERY_OWNER: u32 = 55
 
 priv layer ArchiveExchange: http.Exchange needs { Downloads, ReaderAccess, PublicShares, ArtifactPreviews, ReaderAssets, DeliveryWaits } {
     fn routes(mut routes: http.RouterBuilder) fails { http.RouteConflict } {
@@ -210,12 +211,15 @@ priv fn bind_delivery(mut routes: http.RouterBuilder) fails { http.RouteConflict
     routes.add_with_plan(.Post, "/v1/delivery/poll", DELIVERY_POLL, body)?
     routes.add_with_plan(.Post, "/v1/delivery/start", DELIVERY_START, body)?
     routes.add_with_plan(.Post, "/v1/delivery/message", DELIVERY_MESSAGE, body)?
+    routes.add_with_plan(.Post, "/v1/delivery/owner", DELIVERY_OWNER, body)?
     routes.add_with_plan(.Post, "/v1/delivery/machines", DELIVERY_MACHINES, http.BodyPlan.Worker { max_bytes: .Some(1024) })?
     routes.add_with_plan(.Post, "/v1/delivery/register", DELIVERY_REGISTER, http.BodyPlan.Worker { max_bytes: .Some(512) })?
     routes.add_with_plan(.Get, "/v1/delivery/{id}", DELIVERY_STATUS, http.BodyPlan.Worker { max_bytes: .Some(0) })?
 }
 
-priv fn machine_delivery_route(route: u32) -> bool { (route >= DELIVERY_POLL && route <= DELIVERY_STATUS) || route == DELIVERY_REGISTER }
+priv fn machine_delivery_route(route: u32) -> bool {
+    (route >= DELIVERY_POLL && route <= DELIVERY_STATUS) || route == DELIVERY_REGISTER || route == DELIVERY_OWNER
+}
 
 priv fn bind_reader_artifacts(mut routes: http.RouterBuilder, sharing: bool) fails { http.RouteConflict } {
     let empty = http.BodyPlan.Worker { max_bytes: .Some(0) }
@@ -633,7 +637,9 @@ priv fn serve(url: str, port: u16, migrate_at_start: bool) -> u8
             // first snapshot. Never serve a restore under its previous epoch.
             let ready = query("""
                 SELECT 1 FROM archive_revision_state
-                WHERE epoch=$1::bigint AND to_regclass('managed_sessions') IS NOT NULL
+                WHERE epoch=$1::bigint AND EXISTS (
+                  SELECT FROM pg_attribute WHERE attrelid=to_regclass('deliveries') AND attname='offer_until' AND NOT attisdropped
+                )
                 """, ["$epoch"])?
             defer Native.clear(ready)
             if Native.rows(ready) != 1 {
