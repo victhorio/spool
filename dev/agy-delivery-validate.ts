@@ -402,17 +402,17 @@ try {
   await waitForReplies([[upgraded, "UPGRADED"]])
   console.log("PASS: older daemon configuration keeps the same source and supports scoped replies in a new worktree")
 
-  const offerSeconds = await stack.sql(`SELECT extract(epoch FROM offer_until-created_at)::int FROM deliveries WHERE id='${requestID}'`)
+  const followupID = followup.request!
+  const offerSeconds = await stack.sql(`SELECT extract(epoch FROM offer_until-receipt_since)::int FROM deliveries WHERE id='${followupID}'`)
   assert.equal(offerSeconds, "2400")
   // Simulate time after the local sweep but before the server forgets the result.
-  await rm(path.join(settings, `antigravity-delivery-${agy.source_id}`, `${requestID}.json`))
-  await stack.sql(`UPDATE deliveries SET created_at=now()-interval '46 minutes', offer_until=now()-interval '6 minutes'
-    WHERE id='${requestID}'`)
-  assert.deepEqual(await send(first, repeated, requestID), { request: requestID, state: "accepted" })
-  assert.equal((await nativeInputs(history)).filter(text => text.includes(repeated)).length, 2)
-  await stack.sql(`UPDATE deliveries SET created_at=created_at-interval '20 minutes', offer_until=offer_until-interval '20 minutes'
-    WHERE id='${requestID}'`)
-  assert.equal((await execute("spool_delivery_status", { request: requestID })).error?.code, "not_found")
+  await rm(path.join(settings, `antigravity-delivery-${agy.source_id}`, `${followupID}.json`))
+  await stack.sql(`UPDATE deliveries SET receipt_since=now()-interval '46 minutes', offer_until=now()-interval '6 minutes'
+    WHERE id='${followupID}'`)
+  assert.deepEqual(await send(second, "[SPOOL-AFTER-HOLD]", followupID), { request: followupID, state: "accepted" })
+  assert.equal((await nativeInputs(nativeLog(heldID))).filter(text => text.includes("[SPOOL-AFTER-HOLD]")).length, 1)
+  await stack.sql(`UPDATE deliveries SET receipt_since=now()-interval '66 minutes' WHERE id='${followupID}'`)
+  assert.equal((await execute("spool_delivery_status", { request: followupID })).error?.code, "not_found")
   console.log("PASS: the server replays the result after local journal removal without reopening the expired offer")
   passed = true
 } finally {
