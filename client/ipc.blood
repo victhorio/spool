@@ -4,6 +4,8 @@ priv struct LocalRequest {
     method: str,
     route: str,
     media: str,
+    capability: Option<str>,
+    conversation: Option<str>,
     size: u64,
     prefix: std.bytes.Bytes,
 }
@@ -11,6 +13,7 @@ priv struct LocalRequest {
 linear struct LocalJob {
     conn: std.os.Fd,
     input: LocalRequest,
+    route: ArchiveRoute,
 }
 
 linear struct LocalConnection {
@@ -19,6 +22,10 @@ linear struct LocalConnection {
 }
 
 priv const HEADER_BUDGET: u64 = 750000000
+priv const DELIVERY_BODY: u64 = 6 * (65536 + 4096 + 2048)
+
+@derive(Copy)
+priv enum ArchiveRoute { Relay, DeliveryRead, Message, Start }
 
 priv fn read_request(fd: std.os.Fd, deadline: u64) -> LocalRequest
     needs { Native, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Unavailable } {
@@ -50,6 +57,8 @@ priv fn read_request(fd: std.os.Fd, deadline: u64) -> LocalRequest
     if parts.len() != 3 || parts[2] != "HTTP/1.1" || parts[1].contains("\0") { fail Unavailable {} }
     let length: Option<u64> = .None
     let media = ""
+    let capability: Option<str> = .None
+    let conversation: Option<str> = .None
     for i in 1..lines.len() {
         if lines[i].is_empty() { break }
         let colon = lines[i].find(":") ?? 0
@@ -64,12 +73,20 @@ priv fn read_request(fd: std.os.Fd, deadline: u64) -> LocalRequest
             length = parsed
         }
         if name == "content-type" { media = value.clone() }
+        if name == "spool-agy-capability" {
+            if capability.is_some() { fail Unavailable {} }
+            capability = .Some(value.clone())
+        }
+        if name == "spool-agy-conversation" {
+            if conversation.is_some() { fail Unavailable {} }
+            conversation = .Some(value.clone())
+        }
     }
     let size = length ?? 0
     if size > 32 * 1024 * 1024 || input.len() - finish > size { fail Unavailable {} }
     let prefix = std.bytes.Bytes.new()
     prefix.push_bytes(input.view_of()[finish..input.len()])
-    LocalRequest { method: parts[0].clone(), route: parts[1].clone(), media, size, prefix }
+    LocalRequest { method: parts[0].clone(), route: parts[1].clone(), media, capability, conversation, size, prefix }
 }
 
 priv fn read_body(fd: std.os.Fd, input: LocalRequest) -> std.bytes.Bytes
@@ -88,30 +105,30 @@ priv fn reply(fd: std.os.Fd, status: i32, body: str, extra: str = "") needs { st
     std.sys.Net.send(fd, body)?
 }
 
-priv fn archive_route(route: str, method: str) -> bool {
+priv fn archive_route(route: str, method: str) -> Option<ArchiveRoute> {
     let end = route.find("?") ?? route.len()
     let path = route[0..end]
     if method == "POST" {
-        return path == "/v1/agent/discover" || path == "/v1/agent/search" || path == "/v1/agent/read" ||
-            path == "/v1/delivery/machines" || path == "/v1/delivery/start" || path == "/v1/delivery/message" ||
-            path == "/v1/artifacts"
+        if path == "/v1/delivery/message" { return .Some(.Message) }
+        if path == "/v1/delivery/start" { return .Some(.Start) }
+        if path == "/v1/delivery/machines" { return .Some(.DeliveryRead) }
+        if path == "/v1/agent/discover" || path == "/v1/agent/search" || path == "/v1/agent/read" ||
+            path == "/v1/artifacts" { return .Some(.Relay) }
     }
     if method == "GET" {
-        if path == "/v1/artifacts" || path == "/v1/transcript-export" { return true }
-        if path.starts_with("/v1/delivery/") {
-            return uuid(path[13..path.len()])
-        }
+        if path == "/v1/artifacts" || path == "/v1/transcript-export" { return .Some(.Relay) }
+        if path.starts_with("/v1/delivery/") && uuid(path[13..path.len()]) { return .Some(.DeliveryRead) }
     }
     if (method == "GET" || method == "PUT" || method == "PATCH") && path.starts_with("/v1/artifacts/art_") {
         let id = path[18..path.len()]
-        if id.len() != 12 { return false }
+        if id.len() != 12 { return .None }
         for i in 0..id.len() {
             let byte = id.byte(i)
-            if !(byte >= 'a' && byte <= 'z') && !(byte >= '0' && byte <= '9') { return false }
+            if !(byte >= 'a' && byte <= 'z') && !(byte >= '0' && byte <= '9') { return .None }
         }
-        return true
+        return .Some(.Relay)
     }
-    false
+    .None
 }
 
 priv fn relay(http: u64, endpoint: Endpoint, fd: std.os.Fd, input: LocalRequest, body: [u8]) -> bool
@@ -132,23 +149,102 @@ priv fn relay(http: u64, endpoint: Endpoint, fd: std.os.Fd, input: LocalRequest,
 @derive(std.Json)
 priv struct Status { url: str }
 
-priv fn serve(http: u64, config: Config, conn: std.os.Fd, input: LocalRequest)
-    needs { Native, std.sys.Net } fails { std.sys.IoError, std.Malformed, Unavailable } {
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OutboundMessage {
+    id: str,
+    session: str,
+    text: str,
+    from: str,
+    @std.Json(omit_empty)
+    verified_sender: Option<bool> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OutboundStart {
+    id: str,
+    machine: str,
+    text: str,
+    from: str,
+    @std.Json(omit_empty)
+    directory: Option<str> = .None,
+    @std.Json(omit_empty)
+    model: Option<str> = .None,
+    @std.Json(omit_empty)
+    verified_sender: Option<bool> = .None,
+}
+
+priv fn deny_sender(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    reply(fd, 403, r#"{"error":{"code":"sender_unverified"}}"#)?
+}
+
+priv fn sender_unavailable(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    reply(fd, 503, r#"{"error":{"code":"sender_unavailable"}}"#)?
+}
+
+priv fn verify_sender(http: u64, fd: std.os.Fd, service: Option<OpenCode>, agy: Option<str>, from: str) -> bool
+    needs { Native, std.sys.Net } fails { std.sys.IoError } {
+    if service is .Some(opencode) {
+        let checked: Option<bool> = try opencode_sender(http, opencode, from)
+        let .Some(matches) = checked else {
+            sender_unavailable(fd)?
+            return false
+        }
+        if matches { return true }
+    } else if agy == .Some(from.clone()) { return true }
+    deny_sender(fd)?
+    false
+}
+
+priv fn serve(http: u64, config: Config, conn: std.os.Fd, input: LocalRequest, route: ArchiveRoute)
+    needs { Native, std.sys.Net, std.sys.Fs } fails { std.sys.IoError, std.Malformed, Unavailable, std.json.Bad } {
+    let agy = input.capability.is_some() || input.conversation.is_some()
+    let writes = route is .Message || route is .Start
+    let service: Option<OpenCode> = if writes && !agy {
+        let peer = Native.peer_pid(conn.borrow().raw_fd())
+        let registration: Option<OpenCodeRegistration> = try read_opencode_registration(config)
+        let .Some(registered) = registration else { return deny_sender(conn)? }
+        if peer == 0 || registered.pid != peer { return deny_sender(conn)? }
+        let lookup: Option<OpenCode> = try verify_opencode(http, registered)
+        let .Some(opencode) = lookup else { return sender_unavailable(conn)? }
+        .Some(opencode)
+    } else { .None }
+    if agy && route is .Relay { return deny_sender(conn)? }
     if Native.socket_timeout(conn.borrow().raw_fd(), 5000) == 0 { fail Unavailable {} }
     let body = read_body(conn, input)?
-    if !relay(http, config.source.archive, conn, input, body.view_of())? {
+    let endpoint = if agy {
+        let .Some(capability) = input.capability else { return deny_sender(conn)? }
+        let .Some(conversation) = input.conversation else { return deny_sender(conn)? }
+        let .Some(bound) = agy_sender(config, conversation, capability) else { return deny_sender(conn)? }
+        bound
+    } else { config.source.archive.clone() }
+    let canonical = ""
+    let proof: Option<bool> = if agy { .None } else { .Some(true) }
+    if route is .Message {
+        let message = std.json.Cursor.new(body.view_of()).decode<OutboundMessage>()?
+        if !verify_sender(http, conn, service, input.conversation, message.from)? { return }
+        message.verified_sender = proof
+        canonical = std.json.encode(message)
+    } else if route is .Start {
+        let start = std.json.Cursor.new(body.view_of()).decode<OutboundStart>()?
+        if !verify_sender(http, conn, service, input.conversation, start.from)? { return }
+        start.verified_sender = proof
+        canonical = std.json.encode(start)
+    }
+    if !relay(http, endpoint, conn, input, if canonical.is_empty() { body.view_of() } else { canonical })? {
         reply(conn, 502, r#"{"error":{"code":"archive_unavailable"}}"#)?
     }
 }
 
 priv fn ipc_worker(config: Config, jobs: std.sync.Channel<LocalJob>)
-    needs { Native, std.sys.Net } fails { Unavailable } {
+    needs { Native, std.sys.Net, std.sys.Fs } fails { Unavailable } {
     let http = open_http()?
     defer Native.close(http)
     while (try jobs.recv()).ok() is .Some(job) {
-        let LocalJob { conn, input } = move job
+        let LocalJob { conn, input, route } = move job
         defer std.sys.Net.close_quiet(move conn)
-        let served: Option<()> = try serve(http, config, conn, input)
+        let served: Option<()> = try serve(http, config, conn, input, route)
         if served.is_none() {
             try { reply(conn, 400, r#"{"error":{"code":"malformed_request"}}"#)? } catch {
                 std.sys.IoError { .. } => continue,
@@ -194,11 +290,15 @@ priv fn route_clients(config: Config, ingress: std.sync.Channel<LocalConnection>
             }
             continue
         }
-        if !archive_route(input.route, input.method) {
+        let .Some(route) = archive_route(input.route, input.method) else {
             finish(move conn, 404, r#"{"error":{"code":"not_found"}}"#)
             continue
         }
-        let job = LocalJob { conn: move conn, input }
+        if (route is .Message || route is .Start) && input.size > DELIVERY_BODY {
+            finish(move conn, 413, r#"{"error":{"code":"body_too_large"}}"#)
+            continue
+        }
+        let job = LocalJob { conn: move conn, input, route }
         let dispatched = if is_bulk(job.input) { bulk.try_send(move job) } else { jobs.try_send(move job) }
         match move dispatched {
             .Ok(_) => (),
@@ -207,7 +307,7 @@ priv fn route_clients(config: Config, ingress: std.sync.Channel<LocalConnection>
                 return
             },
             .Err(.Full { item }) => {
-                let LocalJob { conn, input: _ } = move item
+                let LocalJob { conn, input: _, route: _ } = move item
                 busy(move conn)
             },
         }
@@ -248,13 +348,15 @@ priv fn discard_connection(move connection: LocalConnection) needs { std.sys.Net
 }
 
 priv fn discard_job(move job: LocalJob) needs { std.sys.Net } {
-    let LocalJob { conn, input: _ } = move job
+    let LocalJob { conn, input: _, route: _ } = move job
     std.sys.Net.close_quiet(move conn)
 }
 
 test "IPC exposes current tool operations, not a generic archive proxy" {
-    assert archive_route("/v1/delivery/01234567-0000-0000-0000-000000000001", "GET")
-    assert archive_route("/v1/artifacts/art_123456789abc?offset=42", "GET")
-    assert !archive_route("/v1/agent/find", "POST")
-    assert !archive_route("/v1/artifacts/../../delivery/poll", "PUT")
+    assert archive_route("/v1/delivery/01234567-0000-0000-0000-000000000001", "GET") is .Some(.DeliveryRead)
+    assert archive_route("/v1/artifacts/art_123456789abc?offset=42", "GET") is .Some(.Relay)
+    assert archive_route("/v1/delivery/message", "POST") is .Some(.Message)
+    assert archive_route("/v1/delivery/start", "POST") is .Some(.Start)
+    assert archive_route("/v1/agent/find", "POST").is_none()
+    assert archive_route("/v1/artifacts/../../delivery/poll", "PUT").is_none()
 }

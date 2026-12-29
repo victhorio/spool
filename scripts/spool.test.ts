@@ -110,32 +110,18 @@ test("CLI returns machine-readable errors for bad credentials and input", async 
     expect(await call("invalid", "{}")).toMatchObject({ code: 1, body: { error: { code: "invalid_command" } } })
     expect(await call("find", "{")).toEqual({ code: 1, body: { error: { code: "malformed_request" } } })
     expect(await call("search", "{}")).toEqual({ code: 1, body: { error: { code: "malformed_request" } } })
-    expect(await call("send", '{"session":"ses_target","text":"quartz"}')).toEqual({ code: 1, body: { error: { code: "malformed_request" } } })
     expect(await call("find", "{}", { SPOOL_SOCKET: "/missing-spool-daemon.sock" })).toMatchObject({ code: 1, body: { error: { code: "daemon_unavailable" } } })
     expect(await call("find", "{}")).toEqual({ code: 1, body: { error: { code: "unauthorized" } } })
     expect(requests).toEqual([{ path: "/v1/agent/discover?refs=short", input: {} }])
   }, () => error(401, "unauthorized"))
 })
 
-test("CLI sends once with the supplied sender and distinguishes rejection from unknown acceptance", async () => {
-  const id = Bun.randomUUIDv7()
-  const message = { from: "ses_sender", text: "A synthetic message.\nSecond line.", request: id }
+test("CLI cannot send as a claimed session", async () => {
   await fixture(async (call, url, requests) => {
-    expect(await call("send", JSON.stringify({ ...message, session: "ses_offline" }))).toEqual({
-      code: 1, body: { error: { code: "session_offline" } },
-    })
-    expect(await call("send", JSON.stringify({ ...message, session: `${url}/sessions/0/3950#2` }))).toEqual({
-      code: 0, body: { request: id, state: "queued" },
-    })
-    expect(await call("send", JSON.stringify({ ...message, session: "ses_redirect" }))).toEqual({
-      code: 1, body: { error: { code: "delivery_outcome_unknown", request: id } },
-    })
-    expect(requests).toEqual(["ses_offline", "0/3950", "ses_redirect"].map((session) => ({
-      path: "/v1/delivery/message", input: { from: message.from, text: message.text, id, session },
-    })))
-  }, (_pathname, input, url) => {
-    if (input.session === "ses_offline") return error(409, "session_offline")
-    if (input.session === "ses_redirect") return Response.redirect(`${url}/unexpected`, 307)
-    return Response.json({ request: id, state: "queued" })
-  })
+    for (const from of [undefined, "ses_sender", "73bdbeb4-cbcc-4bb8-ab9e-ff07f3578df7"]) {
+      const input = { from, session: `${url}/sessions/0/3950#2`, text: "Synthetic message", request: Bun.randomUUIDv7() }
+      expect(await call("send", JSON.stringify(input))).toMatchObject({ code: 1, body: { error: { code: "sender_unverified" } } })
+    }
+    expect(requests).toEqual([])
+  }, () => { throw new Error("Unverified CLI must not contact delivery") })
 })

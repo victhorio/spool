@@ -3,7 +3,8 @@ import { ambiguous, readerLink, sessionReferenceDescription, validCompactSession
 import { maxRemoteModelBytes, validRemoteModel, validRemoteDirectory } from "./remote-starts"
 import { type Tool, toolError } from "./tools"
 
-const passed = ["malformed_request", "not_found", "session_offline", "unauthorized"]
+const passed = ["malformed_request", "body_too_large", "not_found", "session_offline", "session_unmanaged",
+  "sender_unverified", "sender_unavailable", "unauthorized"]
 const trackedErrors = [...passed, "machine_not_found", "machine_offline", "start_unsupported", "start_disabled", "model_selection_unsupported", "same_machine",
   "target_unavailable", "request_conflict", "request_expired", "request_clock_skew", "session_purged"]
 
@@ -20,8 +21,7 @@ function machineInput(value: unknown): boolean {
   return validSourceAlias(value) || validUUID(value)
 }
 
-/** Submit a message through the same tracked delivery path in the CLI and plugin. */
-export async function requestMessage(archive: Archive, input: unknown, from: unknown, signal?: AbortSignal): Promise<string> {
+async function requestMessage(archive: Archive, input: unknown, from: unknown, signal?: AbortSignal): Promise<string> {
   const value = object(input, ["session", "text", "request"])
   const session = readerLink(archive, value?.session)?.session ?? value?.session
   const text = value?.text
@@ -81,7 +81,7 @@ const textProperty = { type: "string", minLength: 1, description: "Prompt text, 
 export function messageTools(): Tool[] {
   return [{
     name: "send_message",
-    description: "Send a prompt to another session on an online machine. It starts an idle agent or steers a running one. Send messages when they help the recipient make progress. Avoid unnecessary acknowledgements and low-value back-and-forth. Returns a request ID; queued means Spool accepted it, not OpenCode.",
+    description: "Send a prompt to a reachable session. It starts an idle agent or steers or queues a follow-up for a running one. Send messages when they help the recipient make progress. Avoid unnecessary acknowledgements and low-value back-and-forth. Returns a request ID; queued means Spool is waiting for the destination.",
     input: {
       type: "object", additionalProperties: false, required: ["session", "text"],
       properties: {
@@ -104,7 +104,7 @@ export function messageTools(): Tool[] {
     },
   }, {
     name: "start_session",
-    description: "Start a new OpenCode session with a task on another online machine that allows starts. Returns a session reference and link when OpenCode accepts the task, otherwise a request ID to check.",
+    description: "Start a session on another online machine that allows starts. Returns a session reference and link when the destination accepts the task, otherwise a request ID to check.",
     input: {
       type: "object", additionalProperties: false, required: ["machine", "text"],
       properties: {
@@ -126,7 +126,7 @@ export function messageTools(): Tool[] {
     },
   }, {
     name: "delivery_status",
-    description: "Check a Spool message or remote start by request ID. Accepted means OpenCode accepted the prompt; it does not mean the agent finished. If a start is accepted, returns its session reference and link.",
+    description: "Check a Spool message or remote start by request ID. Accepted means the destination accepted the prompt. If a start is accepted, returns its session reference and link.",
     input: { type: "object", additionalProperties: false, required: ["request"], properties: { request: { type: "string" } } },
     run: async (archive, input, context) => {
       const value = object(input, ["request"])

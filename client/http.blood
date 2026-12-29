@@ -15,6 +15,11 @@ priv shareable extern service Native {
     fn events_read(handle: u64, mut bytes: [u8]) -> i32 = "spool_events_read"
     fn events_close(handle: u64) = "spool_events_close"
     fn socket_timeout(fd: i32, millis: u64) -> i32 = "spool_socket_timeout"
+    fn peer_pid(fd: i32) -> u64 = "spool_peer_pid"
+    fn sender_random(mut bytes: [u8]) = "spool_sender_random"
+    fn sender_bind(session: [u8], capability: [u8]) -> i32 = "spool_sender_bind"
+    fn sender_matches(session: [u8], capability: [u8]) -> i32 = "spool_sender_matches"
+    fn sender_revoke(session: [u8], capability: [u8]) = "spool_sender_revoke"
 }
 
 @derive(Copy)
