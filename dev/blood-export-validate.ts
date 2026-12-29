@@ -36,11 +36,11 @@ let server: Bun.Subprocess | undefined
 let daemon: Bun.Subprocess | undefined
 let daemonRoot: string | undefined
 let access: Awaited<ReturnType<typeof startAccess>> | undefined
-let ingress: Bun.Subprocess | undefined
 let projectorServer: Bun.Subprocess | undefined
 let tlsAccess: Awaited<ReturnType<typeof startAccess>> | undefined
 const handoffContainers = new Set<string>()
 const slowClients: Socket[] = []
+const serverName = `${stack.project}-http`
 const publicHost = "shared.example.invalid"
 const publicOrigin = `https://${publicHost}`
 const readerUrl = "https://reader.example.invalid"
@@ -52,10 +52,14 @@ function freePort() {
   return port
 }
 
-function bloodCommand(args: string[], env: Record<string, string>) {
-  return ["docker", "run", "--rm", "--network", "host", "--entrypoint", "spool-archive",
+function imageCommand(options: string[], env: Record<string, string>, args: string[] = []) {
+  return ["docker", "run", "--rm", "--network", "host", ...options,
     "--mount", `type=bind,src=${root},dst=${root},readonly`,
     ...Object.entries(env).flatMap(([key, value]) => ["--env", `${key}=${value}`]), image, ...args]
+}
+
+function bloodCommand(args: string[], env: Record<string, string>) {
+  return imageCommand(["--entrypoint", "spool-archive"], env, args)
 }
 
 function runBlood(args: string[], env = pgEnv) {
@@ -113,32 +117,29 @@ async function holdDownload(origin: string, route: string, token: string) {
   return socket
 }
 
-function waitingUpload(origin: string, route: string, token: string, final = false) {
+function waitingUpload(origin: string, route: string, token: string, options: {
+  method?: string; type?: string; size?: number
+} = {}) {
   const url = new URL(origin)
+  const { method = "POST", type = "application/json", size = 2 * 1024 * 1024 } = options
   const socket = connect({ host: url.hostname, port: Number(url.port) })
   slowClients.push(socket)
   const status = new Promise<number>((resolve, reject) => {
     socket.once("error", reject)
+    socket.once("end", () => reject(Error("Upload connection ended before a response")))
     socket.setTimeout(3000, () => { socket.destroy(); reject(Error("Timed out awaiting upload admission")) })
     let prefix = ""
     socket.on("data", function receive(chunk: Buffer) {
       prefix += chunk.toString()
-      for (;;) {
-        const end = prefix.indexOf("\r\n\r\n")
-        if (end === -1) return
-        const line = /^HTTP\/1\.1 (\d+) /.exec(prefix)
-        if (!line) { reject(Error("Malformed admission response")); return }
-        const code = Number(line[1])
-        prefix = prefix.slice(end + 4)
-        if (final && code < 200) continue
-        socket.off("data", receive)
-        socket.setTimeout(0)
-        resolve(code)
-        return
-      }
+      if (!prefix.includes("\r\n\r\n")) return
+      const line = /^HTTP\/1\.1 (\d{3}) /.exec(prefix)
+      if (!line) { reject(Error("Malformed admission response")); return }
+      socket.off("data", receive)
+      socket.setTimeout(0)
+      resolve(Number(line[1]))
     })
   })
-  socket.write(`POST ${route} HTTP/1.1\r\nHost: ${url.host}\r\nAuthorization: Bearer ${token}\r\nContent-Type: application/json\r\nContent-Length: 2097152\r\nExpect: 100-continue\r\n\r\n`)
+  socket.write(`${method} ${route} HTTP/1.1\r\nHost: ${url.host}\r\nAuthorization: Bearer ${token}\r\nContent-Type: ${type}\r\nContent-Length: ${size}\r\nExpect: 100-continue\r\n\r\n`)
   return { socket, status }
 }
 
@@ -173,16 +174,16 @@ try {
   await stack.compose("--file", override, "up", "--no-build", "--detach", "--wait", "db", "server")
   await stack.ready()
   await stack.sql(`CREATE ROLE export_reader LOGIN PASSWORD 'local-export-only';
-    GRANT SELECT ON sessions, messages TO export_reader;
-     GRANT SELECT ON artifact_share_key, archive_revision_state, _sqlx_migrations TO export_reader;
-     GRANT SELECT, INSERT ON session_refs TO export_reader;
+    GRANT CREATE ON SCHEMA public TO export_reader;
+    GRANT SELECT ON _sqlx_migrations, archive_revision_state, artifact_page_attachments TO export_reader;
+    GRANT SELECT, INSERT ON session_refs TO export_reader;
     GRANT SELECT, INSERT ON delivery_instances, managed_sessions TO export_reader;
     GRANT UPDATE (instance, admitted) ON managed_sessions TO export_reader;
     GRANT USAGE ON SEQUENCE session_ref_number TO export_reader;
     GRANT UPDATE (epoch) ON archive_revision_state TO export_reader;
     GRANT SELECT, INSERT, UPDATE, DELETE ON sessions, messages, timeline_entries, sources,
-      artifacts, artifact_owner, artifact_reference_backfill, artifact_image_references, expired_artifacts,
-       machine_presence, deliveries, device_logins, artifact_previews TO export_reader;`)
+      artifacts, artifact_owner, artifact_pages, artifact_attachments, artifact_page_attachment_refs,
+      expired_artifacts, machine_presence, deliveries, device_logins, artifact_previews TO export_reader;`)
   assert.match(await stack.sql(`SELECT rolpassword FROM pg_authid WHERE rolname='export_reader'`), /^SCRAM-SHA-256\$/)
   const address = await stack.compose("port", "db", "5432")
   assert.match(address, /^127\.0\.0\.1:\d+$/)
@@ -205,9 +206,12 @@ try {
   // nor the repair of a historical parent may allocate from the backup's epoch.
   const migrations = path.resolve(import.meta.dir, "../server-blood/migrations")
   const legacy = path.join(root, "pre-refs")
+  const flatArtifacts = path.join(root, "pre-pages")
   await mkdir(legacy)
+  await mkdir(flatArtifacts)
   for (const file of await readdir(migrations)) {
     if (file.endsWith(".sql") && file < "0018") await copyFile(path.join(migrations, file), path.join(legacy, file))
+    if (file.endsWith(".sql") && file < "0025") await copyFile(path.join(migrations, file), path.join(flatArtifacts, file))
   }
   const baseline = await applyMigrations("1", { SPOOL_MIGRATIONS_DIR: legacy })
   assert.equal(baseline.code, 0, baseline.stderr)
@@ -248,7 +252,7 @@ try {
       UNION ALL SELECT source_id,gen_random_uuid()::text,gen_random_uuid(),instance FROM delivery_instances;
     INSERT INTO sessions (source_id,session_id,revision,format,info,info_sha256,upstream_version,collector_version,captured_at,parent_id)
       SELECT id,'${legacyAgy}',next_archive_revision(0),'antigravity.v1','{}',sha256('{}'),'fixture','fixture',now(),'' FROM sources;`)
-  const migrated = await applyMigrations("3")
+  const migrated = await applyMigrations("3", { SPOOL_MIGRATIONS_DIR: flatArtifacts })
   assert.equal(migrated.code, 0, migrated.stderr)
   assert.equal(await migrationSql("SELECT session_id FROM managed_sessions WHERE admitted"), legacyAgy)
   const registry = `SELECT session_id,ref FROM session_refs WHERE session_id<>'${legacyAgy}' ORDER BY session_id`
@@ -258,6 +262,13 @@ try {
     assert.match(row, /\|3\/[1-9]\d*$/)
     assert.equal(Number(row.split("/")[1]) % 11, 0)
   }
+  // The new schema refuses legacy artifacts. Discard the one synthetic row
+  // only after checking that its session reference survived the older upgrade.
+  assert.equal((await applyMigrations("3")).code, 1)
+  assert.equal(await migrationSql("SELECT id FROM expired_artifacts"), "art_123456789012")
+  await migrationSql("DELETE FROM expired_artifacts WHERE id='art_123456789012'")
+  const v1 = await applyMigrations("3")
+  assert.equal(v1.code, 0, v1.stderr)
   const repeated = await applyMigrations("3")
   assert.equal(repeated.code, 0, repeated.stderr)
   assert.equal(await migrationSql(registry), assigned)
@@ -328,19 +339,23 @@ try {
   await mkdir(path.join(assets, "assets"), { recursive: true })
   await Bun.write(path.join(assets, "index.html"), '<!doctype html><script src="/assets/test.js"></script>')
   await Bun.write(path.join(assets, "assets/test.js"), 'console.log("archive fixture")')
+  const ingressPort = freePort()
+  const uploadOrigin = `http://127.0.0.1:${ingressPort}`
   const serverEnv = {
     ...pgEnv, ...access.env, PUBLIC_SHARE_ORIGIN: publicOrigin,
     PUBLIC_SHARE_READER_ORIGIN: readerUrl, SPOOL_COMPRESS_DETAILS: "1", ASSETS_DIR: assets, SPOOL_TIMELINE_WORKER: "",
     ARTIFACT_PREVIEW_ORIGIN: "http://localhost:8099", ARTIFACT_READER_ORIGIN: readerUrl,
+    PORT: `127.0.0.1:${ingressPort}`, SPOOL_INTERNAL_PORT: `${freePort()}`,
   }
-  server = Bun.spawn(bloodCommand(["serve", "0"], serverEnv), {
+  server = Bun.spawn(imageCommand(["--name", serverName, "--memory", "512m"], serverEnv), {
     stdin: "ignore", stdout: "ignore", stderr: log,
   })
-  const origin = await waitFor("Blood HTTP listener", async () => {
+  const origin = await waitFor("packaged ingress and Blood HTTP listener", async () => {
     const text = await log.text()
     assert.equal(server?.exitCode, null, text)
     const bound = text.match(/spool-archive listening on (127\.0\.0\.1:\d+)/)
-    return bound ? `http://${bound[1]}` : undefined
+    const health = await fetch(uploadOrigin + "/healthz", { signal: AbortSignal.timeout(1000) }).catch(() => undefined)
+    return bound && health?.ok ? `http://${bound[1]}` : undefined
   }, 10000, stack.signal)
   const candidate = testArchive(origin, source.token)
   const route = `/v1/transcript-export?${new URLSearchParams({ session: reference, revision })}`
@@ -560,85 +575,41 @@ try {
   assert.equal(manifestBody.hashes.original, createHash("sha256").update(original).digest("hex"))
   console.log("PASS discovery scopes results and sync reads preserve cursors and exact message hashes")
 
-  async function uploadArtifact(type: string, body: BodyInit, endpoint = candidate) {
-    const response = await endpoint.fetch("/v1/artifacts?title=Share+fixture", {
-      method: "POST", headers: { "content-type": type }, body, signal: stack.signal,
-    })
-    assert.equal(response.status, 201, await response.clone().text())
-    return (await response.json()).artifact.id as string
-  }
-  const png = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 1, 2])
-  // The uploader supplies its native ID here, even if that ID looks like
-  // another session's compact reference. Keep the two identities separate.
-  const collision = await candidate.fetch(`/v1/artifacts?title=Native&session=${encodeURIComponent(compact)}`, {
-    method: "POST", headers: { "content-type": "text/plain" }, body: "Native ID with a slash",
-  })
-  assert.equal(collision.status, 201)
-  const { artifact: originArtifact } = await collision.json()
-  assert.equal(originArtifact.session, `${source.source_id}/${compact}`)
-  assert.match(originArtifact.session_ref, /^0\/[1-9]\d*$/)
-  assert.notEqual(originArtifact.session_ref, compact)
-  const imageId = await uploadArtifact("image/png", png)
-  const privatePath = `/artifacts/${imageId}/content`
-  const authored = `<!doctype html><p>雪</p><!-- <img src="${privatePath}"> -->
-<script>const sample = '<img src="${privatePath}">'</script>
-<picture><source srcset="data:image/png;base64,YQ== 1x, ${privatePath}?size=2 2x"><img src="${privatePath}"></picture>
-<a href="${readerUrl}${privatePath}#image">Open image</a>`
-  const documentId = await uploadArtifact("text/html", authored)
-  const grant = await fetch(`${origin}/api/artifacts/${documentId}/preview`, {
-    method: "POST", headers: readerHeaders, signal: stack.signal,
-  })
-  assert.equal(grant.status, 201, await grant.clone().text())
-  const preview = await grant.json()
-  const previewPath = new URL(preview.url).pathname
-  const previewHeaders = { host: "localhost:8099" }
-  const previewPage = await fetch(origin + previewPath, { headers: previewHeaders, signal: stack.signal })
-  assert.equal(previewPage.status, 200, await previewPage.clone().text())
-  assert.match(previewPage.headers.get("content-security-policy") ?? "", /frame-ancestors https:\/\/reader\.example\.invalid/)
-  const previewImage = previewPath.replace(/\/frame$/, `/image/${imageId}`)
-  assert.equal((await fetch(origin + previewImage, { headers: previewHeaders, signal: stack.signal })).status, 200)
-  await stack.sql(`UPDATE artifact_previews SET expires_at=now() WHERE artifact_id='${documentId}'`)
-  for (const path of [previewPath, previewImage]) {
-    assert.equal((await fetch(origin + path, { headers: previewHeaders, signal: stack.signal })).status, 404)
-  }
-  async function readerCall(base: string, suffix: string, method = "GET", body?: object) {
-    return fetch(base + suffix, { method, body: body && JSON.stringify(body), signal: stack.signal,
-      headers: body ? { ...readerHeaders, "content-type": "application/json" } : readerHeaders })
-  }
-  assert.equal((await readerCall(origin, `/api/artifacts/${documentId}/favorite`, "PUT", { favorite: true })).status, 204)
-  assert.equal((await readerCall(origin, `/api/artifacts/${documentId}/open`, "POST")).status, 204)
-  const document = await readJson(`/api/artifacts/${documentId}`)
-  assert.equal(document.artifact.id, documentId)
-  const privateImage = await readerCall(origin, privatePath)
-  assert.equal(privateImage.status, 200)
-  assert.equal(privateImage.headers.get("x-frame-options"), "SAMEORIGIN")
-  assert.deepEqual(new Uint8Array(await privateImage.arrayBuffer()), png)
-  const largeImage = new Uint8Array(1024 * 1024 + 1)
-  largeImage.set(png)
-  const largeImageId = await uploadArtifact("image/png", largeImage)
-  const streamedImage = await readerCall(origin, `/artifacts/${largeImageId}/content`)
-  assert.equal(streamedImage.status, 200)
-  assert.deepEqual(new Uint8Array(await streamedImage.arrayBuffer()), largeImage)
-  const editPath = `/v1/artifacts/${documentId}`
+  const writer = testArchive(uploadOrigin, source.token)
   async function jsonCall(endpoint: ReturnType<typeof testArchive>, url: string, body: object, method = "POST", status = 200) {
     const response = await endpoint.fetch(url, { method, body: JSON.stringify(body), headers: { "content-type": "application/json" },
       signal: stack.signal })
     assert.equal(response.status, status, await response.clone().text())
     return response.json()
   }
-  const changed = await jsonCall(candidate, editPath, { revision: "1", edits: [{ old: "Open image", new: "View image" }] }, "PATCH")
-  assert.equal(changed.artifact.revision, "2")
-  const conflictEdit = await jsonCall(candidate, editPath, { revision: "1", title: "Stale" }, "PATCH", 409)
-  assert.equal(conflictEdit.error.current_revision, "2")
-  assert.deepEqual(await jsonCall(candidate, editPath, { revision: "2", edits: [{ old: "img", new: "picture" }] }, "PATCH", 422),
-    { error: { code: "edit_not_unique", edit: 0 } })
-  const replaced = await candidate.fetch(`${editPath}?revision=2`, {
-    method: "PUT", body: authored, headers: { "content-type": "text/html; charset=utf-8" }, signal: stack.signal,
-  })
-  assert.equal(replaced.status, 200, await replaced.clone().text())
-  assert.equal((await replaced.json()).artifact.revision, "3")
-  assert.equal(await stack.sql(`SELECT embedded FROM artifact_image_references WHERE document_id='${documentId}' AND image_id='${imageId}'`), "t")
-  console.log("PASS the server creates, edits, replaces, and serves artifacts and their images")
+  async function createArtifact(title: string, nativeSession?: string) {
+    const suffix = nativeSession ? `?${new URLSearchParams({ session: nativeSession })}` : ""
+    return (await jsonCall(writer, `/v1/artifacts${suffix}`, { title }, "POST", 201)).artifact_id as string
+  }
+  function addPagePath(artifact: string, title: string) {
+    return `/v1/artifacts/${artifact}/pages?${new URLSearchParams({ title })}`
+  }
+  async function uploadPage(artifact: string, title: string, type: string, body: BodyInit) {
+    const response = await writer.fetch(addPagePath(artifact, title), {
+      method: "POST", headers: { "content-type": type }, body, signal: stack.signal,
+    })
+    assert.equal(response.status, 201, await response.clone().text())
+    return (await response.json()).page_id as string
+  }
+  // The uploader supplies its native ID here, even if that ID looks like
+  // another session's compact reference. Keep the two identities separate.
+  const collision = await createArtifact("Native session reference", compact)
+  const indexed = await writer.fetch(`/v1/artifacts/${collision}`, { signal: stack.signal })
+  assert.equal(indexed.status, 200, await indexed.clone().text())
+  const originArtifact = await indexed.json()
+  assert.match(originArtifact.session, /^0\/[1-9]\d*$/)
+  assert.notEqual(originArtifact.session, compact)
+  assert.equal(originArtifact.session, await stack.sql(`SELECT session_ref('${source.source_id}','${compact}')`))
+
+  async function readerCall(base: string, suffix: string, method = "GET", body?: object) {
+    return fetch(base + suffix, { method, body: body && JSON.stringify(body), signal: stack.signal,
+      headers: body ? { ...readerHeaders, "content-type": "application/json" } : readerHeaders })
+  }
 
   const device = await jsonCall(candidate, "/v1/device/code", { alias: "blood-device" })
   const pending = await jsonCall(candidate, "/v1/device/token", { device_code: device.device_code }, "POST", 400)
@@ -734,122 +705,73 @@ try {
     })
   console.log("PASS managed Antigravity routes replies before capture and separate registration from acceptance")
 
-  const shareManagement = `/api/artifacts/${documentId}/share`
-  const opened = await readerCall(origin, shareManagement, "PUT")
-  assert.equal(opened.status, 200, await opened.clone().text())
-  const share = (await opened.json()).share
-  const sharedPath = new URL(share.url).pathname
-  const publicHeaders = { host: publicHost }
-  const shared = await fetch(origin + sharedPath, { headers: publicHeaders, signal: stack.signal })
-  assert.equal(shared.status, 200, await shared.clone().text())
-  assert.equal(shared.headers.get("cache-control"), "no-store")
-  assert.equal(shared.headers.get("x-frame-options"), "DENY")
-  assert.match(shared.headers.get("content-security-policy") ?? "", /^sandbox /)
-  const actualHtml = await shared.text()
-  const imageUrl = actualHtml.match(/https:\/\/shared\.example\.invalid\/a\/[^/]+\/image\/[^/]+\/[A-Za-z0-9_-]{43}/)?.[0]
-  assert(imageUrl)
-  const imagePath = new URL(imageUrl).pathname
-  const imageResponse = await fetch(origin + imagePath, { headers: publicHeaders, signal: stack.signal })
-  assert.equal(imageResponse.status, 200)
-  assert.deepEqual(new Uint8Array(await imageResponse.arrayBuffer()), png)
-  for (const denied of ["/healthz", route, "/api/sessions", privatePath]) {
-    const response = await fetch(origin + denied, {
-      headers: { ...readerHeaders, ...publicHeaders, authorization: `Bearer ${source.token}` }, signal: stack.signal,
-    })
-    assert.equal(response.status, 404, denied)
-  }
-  assert.equal((await fetch(origin + sharedPath, { signal: stack.signal })).status, 404)
-  const ingressPort = freePort()
-  const ingressConfig = path.join(root, "ingress.conf")
-  const template = await Bun.file(path.resolve(import.meta.dir, "../server-blood/ingress.conf")).text()
-  await Bun.write(ingressConfig, template.replace("${PORT}", `127.0.0.1:${ingressPort}`)
-    .replaceAll("${SPOOL_INTERNAL_PORT}", new URL(origin).port))
-  const ingressLog = Bun.file(path.join(root, "blood-ingress.log"))
-  ingress = Bun.spawn(["docker", "run", "--rm", "--name", `${stack.project}-ingress`, "--network", "host",
-    "--mount", `type=bind,src=${ingressConfig},dst=/etc/nginx/conf.d/default.conf,readonly`,
-    "nginx:alpine"], { stdout: ingressLog, stderr: ingressLog, stdin: "ignore" })
-  const uploadOrigin = `http://127.0.0.1:${ingressPort}`
-  await waitFor("Blood ingress", async () => {
-    assert.equal(ingress?.exitCode, null, await ingressLog.text())
-    const health = await fetch(uploadOrigin + "/healthz", { signal: AbortSignal.timeout(1000) }).catch(() => undefined)
-    return health?.ok ? true : undefined
-  }, 10000, stack.signal)
-  for (const path of ["/v1/artifacts", "/v1/sync/sessions/writer-fixture/snapshot"]) {
-    const denied = await fetch(uploadOrigin + path, { method: "POST", headers: publicHeaders, signal: stack.signal })
-    assert.equal(denied.status, 404, await denied.clone().text())
-  }
-  const loadGrant = await readerCall(origin, `/api/artifacts/${documentId}/preview`, "POST")
-  assert.equal(loadGrant.status, 201, await loadGrant.clone().text())
-  const loadPreview = new URL((await loadGrant.json()).url).pathname
-  const shareLock = new SQL(`postgres://spool:local-spool-only@${address}/spool`)
-  const shareStatus = async (path: string) => {
-    const response = await fetch(uploadOrigin + path, { headers: publicHeaders, signal: AbortSignal.timeout(5000) })
-    await response.text()
-    return response.status
-  }
-  try {
-    const { pending, burst } = await shareLock.begin(async tx => {
-      await tx`LOCK TABLE artifact_share_key IN ACCESS EXCLUSIVE MODE`
-      const pending = [shareStatus(sharedPath), shareStatus(sharedPath)]
-      void Promise.allSettled(pending)
-      await waitFor("public request blocked on the share key", async () => {
-        return (await stack.sql(`SELECT count(*) FROM pg_stat_activity WHERE application_name='spool_blood_export'
-          AND wait_event_type='Lock' AND query LIKE '%FROM artifacts CROSS JOIN artifact_share_key%'`)) !== "0" || undefined
-      }, 3000, stack.signal)
-      const burst = Promise.all(Array.from({ length: 96 }, () => shareStatus("/a/not-a-token")))
-      void burst.catch(() => {})
-      const signal = AbortSignal.timeout(1500)
-      const responses = await Promise.all([
-        fetch(uploadOrigin + loadPreview, { headers: previewHeaders, signal }),
-        fetch(uploadOrigin + "/api/sessions", { headers: readerHeaders, signal }),
-        testArchive(uploadOrigin, source.token).fetch(`/v1/sync/sessions/${session}/manifest`, { signal }),
-      ])
-      assert.deepEqual(responses.map(response => response.status), [200, 200, 200])
-      await Promise.all(responses.map(response => response.text()))
-      return { pending, burst }
-    })
-    assert.deepEqual(await Promise.all(pending), [200, 200])
-    assert((await burst).includes(429), "ingress did not rate-limit the public burst")
-  } finally {
-    await shareLock.close()
-  }
-  console.log("PASS public requests are rate-limited and a blocked share leaves previews, reader downloads and manifests responsive")
-
-  const revoke = await fetch(origin + shareManagement, {
-    method: "DELETE", headers: { ...readerHeaders, "content-type": "application/json" },
-    body: JSON.stringify({ token: share.token }), signal: stack.signal,
-  })
-  assert.equal(revoke.status, 200, await revoke.clone().text())
-  assert.equal((await fetch(origin + sharedPath, { headers: publicHeaders, signal: stack.signal })).status, 404)
-  assert.equal((await fetch(origin + imagePath, { headers: publicHeaders, signal: stack.signal })).status, 404)
-  console.log("PASS the public hostname serves only shares and their scoped images, and revocation closes both")
-
   const capturePath = "/v1/sync/sessions/writer-fixture/snapshot"
   const invalidToken = await stack.source("revoked-upload-fixture")
   await stack.sql(`UPDATE sources SET revoked_at=now() WHERE id='${invalidToken.source_id}'`)
-  const deniedUpload = waitingUpload(uploadOrigin, capturePath, invalidToken.token, true)
+  const deniedUpload = waitingUpload(uploadOrigin, capturePath, invalidToken.token)
   assert.equal(await deniedUpload.status, 401)
   deniedUpload.socket.destroy()
   const firstUpload = waitingUpload(uploadOrigin, capturePath, source.token)
   const secondUpload = waitingUpload(uploadOrigin, capturePath, source.token)
   assert.deepEqual(await Promise.all([firstUpload.status, secondUpload.status]), [100, 100])
-  const refusedUpload = waitingUpload(uploadOrigin, capturePath, source.token, true)
+  const refusedUpload = waitingUpload(uploadOrigin, capturePath, source.token)
   assert.equal(await refusedUpload.status, 503)
   refusedUpload.socket.destroy()
   firstUpload.socket.destroy()
   secondUpload.socket.destroy()
   console.log("PASS ingress checks token revocation and upload capacity before accepting a snapshot body")
 
-  const writer = testArchive(uploadOrigin, source.token)
-  const largeArtifact = [waitingUpload(uploadOrigin, "/v1/artifacts?title=one", source.token),
-    waitingUpload(uploadOrigin, "/v1/artifacts?title=two", source.token)]
-  assert.deepEqual(await Promise.all(largeArtifact.map(upload => upload.status)), [100, 100])
-  const smallArtifact = await uploadArtifact("text/plain", "Small body while large uploads wait", writer)
-  assert(smallArtifact.startsWith("art_"))
-  const deniedArtifact = waitingUpload(uploadOrigin, "/v1/artifacts?title=three", source.token, true)
-  assert.equal(await deniedArtifact.status, 503)
-  deniedArtifact.socket.destroy()
-  for (const upload of largeArtifact) upload.socket.destroy()
+  const documentId = await createArtifact("Packaged artifact transfers")
+  const batchType = "application/vnd.spool.attachment-batch"
+  const attachmentPath = `/v1/artifacts/${documentId}/attachments`
+  const pagePath = addPagePath(documentId, "Image")
+  const transfers = [[pagePath, "image/png"], [attachmentPath, batchType]] as const
+  async function expectAdmission(path: string, token: string, status: number, size: number, type: string) {
+    const upload = waitingUpload(uploadOrigin, path, token, { type, size })
+    try {
+      assert.equal(await upload.status, status, path)
+    } finally {
+      upload.socket.destroy()
+    }
+  }
+  const smallBody = 1024 * 1024
+  for (const [path, type] of transfers) {
+    await expectAdmission(path, invalidToken.token, 401, smallBody + 1, type)
+    await expectAdmission(path, source.token, 413, 32 * smallBody + 1, type)
+  }
+  // These clients send headers only. A 100 on a denial would tell them to send
+  // the body even if Nginx subsequently discarded it without proxying it.
+  const held = transfers.map(([path, type]) => waitingUpload(uploadOrigin, path, source.token, { type, size: smallBody + 1 }))
+  try {
+    assert.deepEqual(await Promise.all(held.map(upload => upload.status)), [100, 100])
+    for (const [path, type] of transfers) {
+      await expectAdmission(path, source.token, 503, smallBody + 1, type)
+      await expectAdmission(path, source.token, 100, smallBody, type)
+    }
+  } finally {
+    for (const upload of held) upload.socket.destroy()
+  }
+  const png = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10)
+  const largeImage = new Uint8Array(smallBody + 1)
+  largeImage.set(png)
+  largeImage[largeImage.length - 1] = 42
+  const largeImageId = await uploadPage(documentId, "Image", "image/png", largeImage)
+  const rejectedReplacement = waitingUpload(uploadOrigin, `/v1/pages/${largeImageId}?expected_revision=1`, invalidToken.token, {
+    method: "PUT", type: "image/png", size: largeImage.length,
+  })
+  assert.equal(await rejectedReplacement.status, 401)
+  rejectedReplacement.socket.destroy()
+  const attachments = await writer.fetch(attachmentPath, {
+    method: "POST", headers: { "content-type": batchType },
+    body: new Blob([JSON.stringify([{ name: "image.png", type: "image/png", size: largeImage.length }]) + "\n", largeImage]),
+    signal: stack.signal,
+  })
+  assert.equal(attachments.status, 201, await attachments.clone().text())
+  const { attachments: [{ attachment_id: imageAttachment }] } = await attachments.json()
+  const attachment = await writer.fetch(`/v1/attachments/${imageAttachment}/content`, { signal: stack.signal })
+  assert.equal(attachment.status, 200)
+  assert.deepEqual(new Uint8Array(await attachment.arrayBuffer()), largeImage)
+  console.log("PASS packaged ingress rejects revoked and oversized page and attachment uploads before 100 Continue, enforces a shared budget, and serves completed transfers")
   const writerId = "writer-fixture"
   const writerInfo = `{ "id": "${writerId}", "title": "Writer 雪", "extra":"\\u0000" }`
   const firstOriginal = '{ "id": "a", "type": "user", "text":"verbatim 雪" }'
@@ -1023,7 +945,7 @@ try {
   })}`, { headers: readerHeaders, signal: stack.signal })
   assert.equal(largeDetail.status, 200)
   assert.equal(await largeDetail.text(), big.original)
-  const imageBody = await readerCall(origin, `/artifacts/${largeImageId}/content`)
+  const imageBody = await writer.fetch(`/v1/pages/${largeImageId}/content?revision=1`, { signal: stack.signal })
   assert.equal(imageBody.status, 200)
   assert.deepEqual(new Uint8Array(await imageBody.arrayBuffer()), largeImage)
   assert.equal(await stack.sql(`SELECT count(*) FROM pg_stat_activity
@@ -1124,12 +1046,14 @@ try {
   assert.equal(JSON.parse(unpack.stdout).converted, 1)
   console.log("PASS Blood operator commands rotate and revoke credentials, purge evidence, rebuild projection, and unpack verified evidence")
 
-  const expiredId = await uploadArtifact("text/plain", "Expire this fixture")
+  const expiredId = await createArtifact("Expire this fixture")
+  const expiredPage = await uploadPage(expiredId, "Guide", "text/plain", "Guide to the fixture")
+  await command(["docker", "stop", serverName])
+  assert.equal(await server.exited, 0)
   await stack.compose("stop", "server")
-  await stack.sql(`UPDATE artifacts SET created_at=now()-interval '3 days' WHERE id IN ('${expiredId}','${imageId}');
-    DELETE FROM artifact_image_references WHERE document_id='${documentId}';
-    INSERT INTO artifact_reference_backfill(document_id) VALUES ('${documentId}');`)
-  assert.equal((await operator("artifact", "sweep", "--dry-run")).references_pending, true)
+  await stack.sql(`UPDATE artifacts SET published_at=now()-interval '3 days' WHERE id='${expiredId}'`)
+  const sweep = await operator("artifact", "sweep", "--dry-run")
+  assert.deepEqual(sweep.eligible.map(({ id }: { id: string }) => id), [expiredId])
   const projectorLog = Bun.file(path.join(root, "blood-projector.log"))
   projectorServer = Bun.spawn(bloodCommand(["serve", "0"], pgEnv), {
     stdin: "ignore", stdout: "ignore", stderr: projectorLog,
@@ -1141,18 +1065,21 @@ try {
   }, 10000, stack.signal)
   assert.equal(await stack.sql(`SELECT invalid_evidence FROM timeline_entries WHERE message_id='packed'`), "f") // already published
   assert.equal(await stack.sql(`SELECT archive_title FROM sessions WHERE session_id='${laterSession}'`), "Reader snow")
-  await waitFor("artifact reference backfill and retention", async () => {
+  await waitFor("artifact retention", async () => {
     const found = await stack.sql(`SELECT count(*) FROM expired_artifacts WHERE id='${expiredId}'`)
     return found === "1" ? true : undefined
   }, 10000, stack.signal)
-  assert.equal(await stack.sql(`SELECT count(*) FROM artifacts WHERE id='${imageId}'`), "1")
-  const expired = await candidate.fetch(`/v1/artifacts/${expiredId}`, { signal: stack.signal })
+  const projectorAddress = (await projectorLog.text()).match(/spool-archive listening on (127\.0\.0\.1:\d+)/)?.[1]
+  assert(projectorAddress)
+  const projected = testArchive(`http://${projectorAddress}`, source.token)
+  const expired = await projected.fetch(`/v1/artifacts/${expiredId}`, { signal: stack.signal })
   assert.equal(expired.status, 200, await expired.clone().text())
   const tombstone = await expired.json()
-  assert(tombstone.artifact.expired_at)
-  assert.equal(tombstone.text, null)
+  assert(tombstone.expired_at)
+  assert.deepEqual(tombstone.pages, [])
+  assert.equal((await projected.fetch(`/v1/pages/${expiredPage}`, { signal: stack.signal })).status, 404)
   assert.deepEqual(await operator("artifact", "purge", expiredId), { id: expiredId, deleted: true })
-  console.log("PASS the Bun projector publishes historical evidence; retention backfills references, protects live images, and leaves tombstones")
+  console.log("PASS the Bun projector publishes historical evidence; artifact retention removes page content and leaves a tombstone")
 
   // Rehearse restoring the archive and switching writer epochs.
   {
@@ -1296,16 +1223,12 @@ try {
   }
   if (daemonRoot) await rm(daemonRoot, { recursive: true, force: true })
   if (server?.exitCode === null) {
-    server.kill()
+    await command(["docker", "stop", serverName]).catch(() => server?.kill())
     await server.exited
   }
   if (projectorServer?.exitCode === null) {
     projectorServer.kill()
     await projectorServer.exited
-  }
-  if (ingress?.exitCode === null) {
-    await command(["docker", "stop", `${stack.project}-ingress`]).catch(() => {})
-    await ingress.exited
   }
   exporters.abort()
   releaseSignals()

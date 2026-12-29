@@ -17,11 +17,11 @@ export async function validateSessionRefs(address: string) {
         VALUES (${owner},${id},next_archive_revision(0),'opencode.v2','{}',sha256('{}'),'fixture','fixture',now())`
     }
 
-    // Hold both transactions open where the server would be ingesting messages
-    // or parsing a document. An unrelated first capture must still commit.
+    // Hold open a new artifact and a snapshot. An unrelated first capture
+    // must still commit before either transaction reserves its reference.
     await db.begin(async upload => {
-      await upload`INSERT INTO artifacts (id,source_id,session_id,title,media_type,revision,size,text_content)
-        VALUES ('art_012345678901',${source},'upload','Fixture','text/markdown',1,1,'x')`
+      await upload`INSERT INTO artifacts (id,source_id,session_id,title)
+        VALUES ('art_aaaaaaaaaaaa',${source},'upload','Fixture')`
       await db.begin(async snapshot => {
         await capture(snapshot, source, "slow")
         await db.begin(tx => capture(tx, other, "slow"))
