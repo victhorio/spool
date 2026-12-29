@@ -16,6 +16,7 @@
     "antigravity:validate": "bun dev/agy-delivery-validate.ts",
     "artifact-model:validate": "bun dev/artifact-model-validate.ts",
     "artifact-attachments:validate": "bun dev/artifact-attachments-validate.ts",
+    "artifact-library:validate": "bun dev/artifact-library-validate.ts",
     "timeline:validate": "bun dev/timeline-validate.ts",
     "local:up": "bun dev/stack.ts up",
     "local:down": "bun dev/stack.ts down",

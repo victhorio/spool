@@ -413,11 +413,12 @@ priv fn archive_request(req: http.Request, meta: http.RequestMeta, epoch: u32, c
         return .Reply(json_response(200, discover(input, reader_url(req)?, agent_refs(req))?))
     }
     let query = std.bytes.to_str(req.query()) catch { _ => fail ArchiveError.Malformed }
-    let pairs = http.Form.parse(query)
-    if artifact_machine_route(meta.route_id) { return artifact_machine_request(req, meta, source, pairs)? }
     if meta.route_id == ARTIFACT_LIST || meta.route_id == READER_ARTIFACT_LIST {
+        let pairs = http.parse_query_pairs(query) catch { _ => fail ArchiveError.Malformed }
         return .Reply(json_response(200, artifact_list(pairs, meta.route_id == READER_ARTIFACT_LIST)?))
     }
+    let pairs = http.Form.parse(query)
+    if artifact_machine_route(meta.route_id) { return artifact_machine_request(req, meta, source, pairs)? }
     if meta.route_id == READER_ARTIFACT_READ {
         return .Reply(json_response(200, artifact_read(route_param(req, 0)?, pairs, true, PublicShares.enabled())?))
     }

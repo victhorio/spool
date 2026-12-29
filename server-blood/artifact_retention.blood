@@ -1,5 +1,30 @@
 namespace spool_archive
 
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Favorite { favorite: bool }
+
+priv fn record_artifact(id: str, favorite: Option<bool>) needs { Native, Database } fails { ArchiveError, std.Malformed } {
+    if !valid_artifact_id(id) { fail ArchiveError.Missing }
+    // The artifact lock orders owner activity with the retention sweep.
+    let result = if favorite is .Some(value) {
+        query("""
+            INSERT INTO artifact_owner (artifact_id,favorite)
+            SELECT id,$2::bool FROM artifacts WHERE id=$1 FOR KEY SHARE
+            ON CONFLICT (artifact_id) DO UPDATE SET favorite=excluded.favorite RETURNING artifact_id
+            """, [id.clone(), "$value"])?
+    } else {
+        query("""
+            INSERT INTO artifact_owner (artifact_id,last_opened_at)
+            SELECT id,statement_timestamp() FROM artifacts WHERE id=$1 FOR KEY SHARE
+            ON CONFLICT (artifact_id) DO UPDATE
+            SET last_opened_at=greatest(artifact_owner.last_opened_at,excluded.last_opened_at) RETURNING artifact_id
+            """, [id.clone()])?
+    }
+    defer Native.clear(result)
+    if Native.rows(result) == 0 { fail ArchiveError.Missing }
+}
+
 priv const RETENTION_RULE: str = """
     FROM artifacts a
     LEFT JOIN artifact_owner owner ON owner.artifact_id=a.id

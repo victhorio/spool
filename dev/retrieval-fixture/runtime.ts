@@ -43,7 +43,7 @@ export class RetrievalRuntime {
     return () => { process.off("SIGINT", sigint); process.off("SIGTERM", sigterm) }
   }
 
-  async up(beforeServe?: () => Promise<void>) {
+  async up(beforeServe?: () => Promise<void>, serveEnv: Record<string, string> = {}) {
     await Promise.all(["home", "config", "data", "state", "cache", "tmp"].map((name) => mkdir(path.join(this.root, name), { recursive: true })))
     const results = await Promise.allSettled([
       buildArchiveServer(this.repository, this.binary),
@@ -66,7 +66,7 @@ export class RetrievalRuntime {
     }
     await this.admin("migrate")
     await beforeServe?.()
-    this.url = await this.start()
+    this.url = await this.start(serveEnv)
     await waitFor("Blood ingestion readiness", async () => {
       const response = await fetch(`${this.url}/healthz`, { signal: AbortSignal.any([this.signal, AbortSignal.timeout(2_000)]) }).catch(() => undefined)
       return response?.ok ? true : undefined
@@ -78,12 +78,12 @@ export class RetrievalRuntime {
     this.database = this.native.url
   }
 
-  private async start() {
+  private async start(serveEnv: Record<string, string>) {
     const filename = path.join(this.root, "serve.log")
     const log = openSync(filename, "a", 0o600)
     const child = Bun.spawn([this.binary, "serve", "0"], {
       cwd: this.root, env: {
-        ...this.archiveEnv(), SPOOL_COMPRESS_DETAILS: "1",
+        ...this.archiveEnv(), ...serveEnv, SPOOL_COMPRESS_DETAILS: "1",
         SPOOL_TIMELINE_WORKER: path.join(this.root, "spool-timeline"),
       },
       stdin: "ignore", stdout: log, stderr: log,
