@@ -43,6 +43,33 @@ priv fn reader_page_content(req: http.Request, meta: http.RequestMeta, artifact:
     send_buffered(req, meta, move head, move body)?
 }
 
+priv fn reader_page_render(artifact: str, page: str, revision: str) -> (http.ResponseHead, DownloadBody)
+    needs { Native, Database, ArtifactRenderer } fails { ArchiveError, std.Malformed } {
+    require_page_path(artifact, page)?
+    let expected = page_revision(revision)?
+    let assets = bound_attachment_urls("$4::text")
+    let result = query("""
+        SELECT p.text_content,$assets FROM artifact_pages p
+        WHERE p.artifact_id=$1 AND p.id=$2 AND p.revision=$3::bigint
+            AND p.media_type='text/markdown' AND p.size<=2097152
+        """, [artifact.clone(), page.clone(), "$expected", "/artifacts/$artifact/attachments/"])?
+    defer Native.clear(result)
+    if Native.rows(result) == 0 { fail ArchiveError.Missing }
+    let rendered = ArtifactRenderer.markdown(required_text(result, 0, 0)?, required_text(result, 0, 1)?)?
+    (artifact_head("text/plain")?, .Json([move rendered]))
+}
+
+priv fn reader_attachment(artifact: str, id: str) -> (http.ResponseHead, DownloadBody)
+    needs { Native, Database } fails { ArchiveError, std.Malformed } {
+    if !valid_artifact_id(artifact) || !valid_attachment_id(id) { fail ArchiveError.Missing }
+    let result = query("""
+        SELECT name,media_type,content FROM artifact_attachments WHERE artifact_id=$1 AND id=$2
+        """, [artifact.clone(), id.clone()])?
+    defer Native.clear(result)
+    if Native.rows(result) == 0 { fail ArchiveError.Missing }
+    attachment_content(result, 0)?
+}
+
 priv fn require_page_path(artifact: str, page: str) fails { ArchiveError } {
     if !valid_artifact_id(artifact) || !valid_page_id(page) { fail ArchiveError.Missing }
 }

@@ -1,11 +1,9 @@
 namespace spool_archive
 
-
 priv struct ShareConfig {
     origin: str,
     host: str,
     reader: str,
-    rewrite: std.sys.Command,
 }
 
 @derive(Eq)
@@ -14,11 +12,11 @@ priv enum HostScope { Private, Preview, Share, Conflict }
 priv shareable service PublicShares {
     fn enabled() -> bool
     fn scope(req: http.Request) -> HostScope
-    fn read(req: http.Request, image: bool) -> (http.ResponseHead, DownloadBody) fails { ArchiveError, std.Malformed, std.Overflow }
+    fn read(req: http.Request, attachment: bool) -> (http.ResponseHead, DownloadBody) fails { ArchiveError, std.Malformed }
     fn manage(artifact: str, page: str, method: http.Method, token: Option<str>) -> str fails { ArchiveError, std.Malformed }
 }
 
-priv layer Shares(config: Option<ShareConfig>, preview_host: str): PublicShares needs { Native, Database, std.sys.Process } {
+priv layer Shares(config: Option<ShareConfig>, preview_host: str): PublicShares needs { Native, Database, ArtifactRenderer } {
     fn enabled() -> bool { config.is_some() }
 
     fn scope(req: http.Request) -> HostScope {
@@ -36,14 +34,14 @@ priv layer Shares(config: Option<ShareConfig>, preview_host: str): PublicShares 
         target_scope
     }
 
-    fn read(req: http.Request, image: bool) -> (http.ResponseHead, DownloadBody)
-        fails { ArchiveError, std.Malformed, std.Overflow } {
+    fn read(req: http.Request, attachment: bool) -> (http.ResponseHead, DownloadBody)
+        fails { ArchiveError, std.Malformed } {
         let .Some(settings) = config else { fail ArchiveError.Missing }
         let token = route_param(req, 0) catch { _ => fail ArchiveError.Missing }
         if !valid_source(token) { fail ArchiveError.Missing }
         let canonical = token.lower()
-        if image { return shared_image(req, canonical)? }
-        shared_artifact(canonical, settings)?
+        if attachment { return shared_attachment(req, canonical)? }
+        shared_page(canonical, settings)?
     }
 
     fn manage(artifact: str, page: str, method: http.Method, token: Option<str>) -> str fails { ArchiveError, std.Malformed } {
@@ -124,7 +122,7 @@ priv fn share_origin(value: str) -> std.url.Url fails { ArchiveError, std.Malfor
     move url
 }
 
-priv fn share_settings(worker: Option<std.sys.Command>) -> Option<ShareConfig> needs { std.sys.Env } fails { ArchiveError, std.Malformed } {
+priv fn share_settings(has_worker: bool) -> Option<ShareConfig> needs { std.sys.Env } fails { ArchiveError, std.Malformed } {
     let .Some(value) = std.sys.Env.var("PUBLIC_SHARE_ORIGIN") else { return .None }
     let public = share_origin(value)?
     let host = share_host(public.host)
@@ -133,104 +131,47 @@ priv fn share_settings(worker: Option<std.sys.Command>) -> Option<ShareConfig> n
         if share_host(url.host) == host { fail ArchiveError.Malformed }
         url.origin()
     } else { "" }
-    let .Some(rewrite) = worker else { fail ArchiveError.Malformed }
-    .Some(ShareConfig { origin: public.origin(), host: move host, reader: move reader, rewrite: rewrite.clone() })
+    if !has_worker { fail ArchiveError.Malformed }
+    .Some(ShareConfig { origin: public.origin(), host: move host, reader: move reader })
 }
 
-priv fn shared_artifact(token: str, config: ShareConfig) -> (http.ResponseHead, DownloadBody)
-    needs { Native, Database, std.sys.Process } fails { ArchiveError, std.Malformed } {
+priv fn shared_page(token: str, config: ShareConfig) -> (http.ResponseHead, DownloadBody)
+    needs { Native, Database, ArtifactRenderer } fails { ArchiveError, std.Malformed } {
+    let assets = bound_attachment_urls("($2::text || p.revision::text || '/')")
     let result = query("""
-        SELECT media_type,text_content,binary_content,revision::text,secret::text
-        FROM artifacts CROSS JOIN artifact_share_key WHERE share_token=$1::uuid
-        """, [token.clone()])?
+        SELECT p.media_type,p.text_content,p.binary_content,p.title,$assets
+        FROM artifact_pages p WHERE p.share_token=$1::uuid
+        """, [token.clone(), "${config.origin}/a/$token/attachments/"])?
     defer Native.clear(result)
     if Native.rows(result) == 0 { fail ArchiveError.Missing }
     let media = required_text(result, 0, 0)?
-    if media == "text/html" && read_text(result, 0, 1)? is .Some(html) {
-        let revision = required_text(result, 0, 3)?
-        let secret = required_text(result, 0, 4)?
-        let text = if html.contains("/artifacts/") {
-            rewrite_share(config, token, secret, revision, html) ?? html
-        } else { html.clone() }
-        return (artifact_head(media)?, DownloadBody.Json([move text]))
+    if media == "text/html" {
+        let output = ArtifactRenderer.html(required_text(result, 0, 1)?, required_text(result, 0, 4)?, config.reader, false)?
+        return (artifact_head(media)?, .Json([move output]))
+    }
+    if media == "text/markdown" {
+        let output = ArtifactRenderer.markdown(required_text(result, 0, 1)?, required_text(result, 0, 4)?)?
+        let title = required_text(result, 0, 3)?.replace("&", "&amp;").replace("<", "&lt;")
+        let intro = """
+            <!doctype html><html lang="en"><meta charset="utf-8">
+            <meta name="viewport" content="width=device-width,initial-scale=1"><title>$title</title>
+            <style>main{max-width:48rem;margin:auto;padding:1rem;font:1rem/1.6 system-ui}
+            img{max-width:100%;height:auto}pre{overflow:auto}</style><main>
+            """
+        let head = artifact_head("text/html")?.with_header("content-security-policy",
+            "sandbox allow-downloads; script-src 'none'; frame-ancestors 'none'") catch { _ => fail ArchiveError.InvalidEvidence }
+        return (move head, .Json([move intro, move output, "</main>"]))
     }
     artifact_content(media, result, 0)?
 }
 
-priv fn shared_image(req: http.Request, token: str) -> (http.ResponseHead, DownloadBody)
-    needs { Native, Database } fails { ArchiveError, std.Malformed, std.Overflow } {
-    let id = route_param(req, 1) catch { _ => fail ArchiveError.Missing }
-    let proof = route_param(req, 2) catch { _ => fail ArchiveError.Missing }
-    if !valid_artifact_id(id) || proof.len() != 43 { fail ArchiveError.Missing }
-    let decoded = std.enc.base64_decode_vec(proof, .UrlNoPad) catch { _ => fail ArchiveError.Missing }
-    let connection = Database.acquire()?
-    defer Database.release(connection)
-    execute_on(connection, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")?
-    let result = query_on(connection, """
-        SELECT revision::text,secret::text FROM artifacts CROSS JOIN artifact_share_key
-        WHERE share_token=$1::uuid AND media_type='text/html'
-        """, [token.clone()])?
-    defer Native.clear(result)
-    if Native.rows(result) == 0 { fail ArchiveError.Missing }
-    let secret = std.enc.hex_decode_vec(required_text(result, 0, 1)?.replace("-", ""))?
-    let revision = std.num.parse_i64(required_text(result, 0, 0)?)?
-    let message = std.bytes.Bytes.with_capacity(40)
-    message.push_bytes(std.enc.hex_decode_vec(token.replace("-", ""))?)
-    message.push_u64_be(revision.to_u64())
-    message.push_str(id)
-    if Native.share_matches(secret, message.view_of(), decoded) != 1 { fail ArchiveError.Missing }
-    let item = query_on(connection, """
-        SELECT media_type,text_content,binary_content FROM artifacts WHERE id=$1 AND media_type LIKE 'image/%'
-        """, [move id])?
-    defer Native.clear(item)
-    execute_on(connection, "COMMIT")?
-    if Native.rows(item) == 0 { fail ArchiveError.Missing }
-    artifact_content(required_text(item, 0, 0)?, item, 0)?
-}
-
-priv fn rewrite_share(config: ShareConfig, token: str, secret: str, revision: str, html: str) -> str
-    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, ArchiveError } {
-    let header = std.json.Writer.new()
-    header.begin_object()
-    header.field_str("origin", config.origin)
-    header.field_str("reader", config.reader)
-    header.field_str("token", token)
-    header.field_str("secret", secret)
-    header.field_str("revision", revision)
-    header.end_object()
-    run_artifact_worker(config.rewrite, std.json.Writer.finish(move header), html, 2 * ARTIFACT_LIMIT)?
-}
-
-priv fn artifact_worker() -> Option<std.sys.Command> needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var("SPOOL_SHARE_REWRITER") is .Some(path) {
-        if path.is_empty() { return .None }
-        return .Some(std.sys.command(path))
-    }
-    if !(std.sys.Fs.exists("scripts/share-rewrite.ts") ?? false) { return .None }
-    let command = std.sys.command("bun")
-    std.sys.arg(mut command, "--no-env-file")
-    std.sys.arg(mut command, "scripts/share-rewrite.ts")
-    .Some(move command)
-}
-
-priv fn run_artifact_worker(program: std.sys.Command, header: str, text: str, limit: u64) -> str
-    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, ArchiveError } {
-    let config_line = "$header\n"
-    let timeout: u64 = 5 * 1000 * 1000 * 1000
-    let command = program.clone()
-    command.timeout_ns = timeout
-    command.env = .Some([])
-    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
-    defer std.sys.IoChild.abort(move child)
-    child.write_all(config_line)?
-    child.write_all(text)?
-    child.close_stdin()
-    let output = std.bytes.Bytes.new()
-    while true {
-        let count = child.read_stdout_some(mut output)?
-        if output.len() > limit { fail ArchiveError.InvalidEvidence }
-        if count == 0 { break }
-    }
-    let .Some(.Code { code: 0 }) = child.wait_within(timeout)? else { fail ArchiveError.InvalidEvidence }
-    std.Vec.into_str(std.bytes.Bytes.into_vec(move output))?
+priv fn shared_attachment(req: http.Request, token: str) -> (http.ResponseHead, DownloadBody)
+    needs { Native, Database } fails { ArchiveError, std.Malformed } {
+    let raw = route_param(req, 1) catch { _ => fail ArchiveError.Missing }
+    let revision = page_revision(raw) catch { _ => fail ArchiveError.Missing }
+    let id = route_param(req, 2) catch { _ => fail ArchiveError.Missing }
+    if !valid_attachment_id(id) { fail ArchiveError.Missing }
+    bound_attachment_content("""
+        SELECT id,artifact_id FROM artifact_pages WHERE share_token=$2::uuid AND revision=$3::bigint
+        """, [move id, token.clone(), "$revision"])?
 }

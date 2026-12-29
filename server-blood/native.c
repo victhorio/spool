@@ -154,14 +154,3 @@ int32_t spool_archive_secret_matches(const unsigned char *secret, size_t size,
     OPENSSL_cleanse(digest, sizeof digest);
     return matches;
 }
-
-int32_t spool_archive_share_matches(const unsigned char *secret, size_t secret_len,
-                                    const unsigned char *message, size_t message_len,
-                                    const unsigned char *proof, size_t proof_len) {
-    unsigned char digest[32];
-    size_t actual = 0;
-    if (secret_len != 16 || message_len != 40 || proof_len != sizeof digest) return 0;
-    return EVP_Q_mac(NULL, "HMAC", NULL, "SHA256", NULL, secret, secret_len, message,
-                     message_len, digest, sizeof digest, &actual) != NULL
-        && actual == sizeof digest && CRYPTO_memcmp(digest, proof, sizeof digest) == 0;
-}

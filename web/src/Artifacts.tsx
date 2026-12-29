@@ -192,7 +192,7 @@ export function Artifacts({ library }: { library: ReturnType<typeof useArtifactL
                   ))}
                   {artifact.matching_attachments.map(file => (
                     <li key={file.attachment_id}>
-                      <a href={attachmentHref(artifact.artifact_id, file.attachment_id)} download>{file.name}</a>
+                      <a href={attachmentHref(artifact.artifact_id, file.attachment_id)}>{file.name}</a>
                     </li>
                   ))}
                   {(artifact.more_matching_pages || artifact.more_matching_attachments) && <li>More matches</li>}

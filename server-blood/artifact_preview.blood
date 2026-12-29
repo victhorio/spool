@@ -4,14 +4,10 @@ priv struct PreviewConfig {
     origin: str,
     host: str,
     reader: str,
-    rewrite: std.sys.Command,
 }
 
 @derive(std.Json)
 priv struct PreviewLink { url: str }
-
-@derive(std.Json)
-priv struct PreviewRewrite { operation: str, reader: str, images: str, frame: bool }
 
 priv shareable service ArtifactPreviews {
     fn origin() -> Option<str>
@@ -21,7 +17,7 @@ priv shareable service ArtifactPreviews {
         fails { ArchiveError, std.Malformed }
 }
 
-priv layer Previews(config: Option<PreviewConfig>): ArtifactPreviews needs { Native, Database, std.sys.Process } {
+priv layer Previews(config: Option<PreviewConfig>): ArtifactPreviews needs { Native, Database, ArtifactRenderer } {
     fn origin() -> Option<str> {
         if config is .Some(settings) { .Some(settings.origin.clone()) } else { .None }
     }
@@ -58,55 +54,42 @@ priv layer Previews(config: Option<PreviewConfig>): ArtifactPreviews needs { Nat
         let .Some(settings) = config else { fail ArchiveError.Missing }
         let token = route_param(req, 0) catch { _ => fail ArchiveError.Missing }
         if !valid_source(token) { fail ArchiveError.Missing }
-        if route == PREVIEW_IMAGE {
+        if route == PREVIEW_ATTACHMENT {
             let id = route_param(req, 1) catch { _ => fail ArchiveError.Missing }
-            if !valid_artifact_id(id) { fail ArchiveError.Missing }
-            let asset = query("""
-                SELECT image.media_type,image.text_content,image.binary_content
-                FROM artifact_previews p
-                JOIN artifacts document ON document.id=p.artifact_id AND document.revision=p.revision
-                JOIN artifact_image_references ref ON ref.document_id=document.id AND ref.embedded
-                JOIN artifacts image ON image.id=ref.image_id
-                WHERE p.token_hash=sha256(convert_to($1,'UTF8')) AND p.expires_at>now()
-                  AND image.id=$2 AND image.media_type LIKE 'image/%'
-                """, [move token, move id])?
-            defer Native.clear(asset)
-            if Native.rows(asset) == 0 { fail ArchiveError.Missing }
-            return artifact_content(required_text(asset, 0, 0)?, asset, 0)?
+            if !valid_attachment_id(id) { fail ArchiveError.Missing }
+            return bound_attachment_content("""
+                SELECT p.id,p.artifact_id FROM artifact_previews g
+                JOIN artifact_pages p ON p.id=g.page_id AND p.revision=g.revision
+                WHERE g.token_hash=sha256(convert_to($2,'UTF8')) AND g.expires_at>now()
+                """, [move id, move token])?
         }
+        let assets = bound_attachment_urls("$2::text")
         let document = query("""
-            SELECT a.media_type,a.text_content,a.binary_content
-            FROM artifact_previews p JOIN artifacts a ON a.id=p.artifact_id AND a.revision=p.revision
-            WHERE p.token_hash=sha256(convert_to($1,'UTF8')) AND p.expires_at>now()
-            """, [token.clone()])?
+            SELECT p.media_type,p.text_content,p.binary_content,$assets
+            FROM artifact_previews g
+            JOIN artifact_pages p ON p.id=g.page_id AND p.revision=g.revision
+            WHERE g.token_hash=sha256(convert_to($1,'UTF8')) AND g.expires_at>now()
+            """, [token.clone(), "${settings.origin}/p/$token/attachments/"])?
         defer Native.clear(document)
         if Native.rows(document) == 0 { fail ArchiveError.Missing }
         let media = required_text(document, 0, 0)?
         if media != "text/html" { return artifact_content(media, document, 0)? }
-        let html = required_text(document, 0, 1)?
-        let frame = route == PREVIEW_FRAME
-        if !frame && !html.contains("/artifacts") && !html.contains("/sessions/") {
-            return (artifact_head(media)?, .Json([move html]))
-        }
-        let header = PreviewRewrite { operation: "preview", reader: settings.reader.clone(),
-            images: "${settings.origin}/p/$token/image/", frame }
-        let output = run_artifact_worker(settings.rewrite, std.json.encode(header), html, 2 * ARTIFACT_LIMIT) catch {
-            _ => fail ArchiveError.Busy,
-        }
+        let output = ArtifactRenderer.html(required_text(document, 0, 1)?, required_text(document, 0, 3)?,
+            settings.reader, route == PREVIEW_FRAME)?
         (artifact_head(media)?, .Json([move output]))
     }
 }
 
-priv fn preview_settings(worker: Option<std.sys.Command>) -> Option<PreviewConfig>
+priv fn preview_settings(has_worker: bool) -> Option<PreviewConfig>
     needs { std.sys.Env } fails { ArchiveError, std.Malformed } {
     let .Some(value) = std.sys.Env.var("ARTIFACT_PREVIEW_ORIGIN") else { return .None }
     let .Some(reader_value) = std.sys.Env.var("ARTIFACT_READER_ORIGIN") else { fail ArchiveError.Malformed }
-    let .Some(rewrite) = worker else { fail ArchiveError.Malformed }
+    if !has_worker { fail ArchiveError.Malformed }
     let origin = share_origin(value)?
     let reader = share_origin(reader_value)?
     let host = share_host(origin.host)
     if host == share_host(reader.host) { fail ArchiveError.Malformed }
-    .Some(PreviewConfig { origin: origin.origin(), host: move host, reader: reader.origin(), rewrite: rewrite.clone() })
+    .Some(PreviewConfig { origin: origin.origin(), host: move host, reader: reader.origin() })
 }
 
 priv fn active_artifact(media: str) -> bool { media == "text/html" || media == "image/svg+xml" }

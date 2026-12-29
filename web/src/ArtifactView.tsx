@@ -176,7 +176,7 @@ export function ArtifactView({ selection, view, sidebar, load, onType, favorite,
               <summary>Attachments</summary>
               <ul>
                 {list.attachments.map(file => (
-                  <li key={file.attachment_id}><a href={attachmentHref(id, file.attachment_id)} download>{file.name}</a></li>
+                  <li key={file.attachment_id}><a href={attachmentHref(id, file.attachment_id)}>{file.name}</a></li>
                 ))}
               </ul>
             </details>
