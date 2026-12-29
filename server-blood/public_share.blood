@@ -1,6 +1,5 @@
 namespace spool_archive
 
-priv const ARTIFACT_LIMIT: u64 = 32 * 1024 * 1024
 
 priv struct ShareConfig {
     origin: str,
@@ -123,17 +122,6 @@ priv fn share_settings(worker: Option<std.sys.Command>) -> Option<ShareConfig> n
     .Some(ShareConfig { origin: public.origin(), host: move host, reader: move reader, rewrite: rewrite.clone() })
 }
 
-priv fn valid_artifact_id(id: str) -> bool {
-    if id.len() != 16 || !id.starts_with("art_") { return false }
-    let alphabet = "abcdefghijkmnpqrstuvwxyz23456789"
-    for i in 4..id.len() {
-        let byte = id.byte(i)
-        let letters: [u8] = alphabet
-        if std.bytes.find_byte(letters, 0, letters.len, byte) == letters.len { return false }
-    }
-    true
-}
-
 priv fn shared_artifact(token: str, config: ShareConfig) -> (http.ResponseHead, DownloadBody)
     needs { Native, Database, std.sys.Process } fails { ArchiveError, std.Malformed } {
     let result = query("""
@@ -183,25 +171,6 @@ priv fn shared_image(req: http.Request, token: str) -> (http.ResponseHead, Downl
     execute_on(connection, "COMMIT")?
     if Native.rows(item) == 0 { fail ArchiveError.Missing }
     artifact_content(required_text(item, 0, 0)?, item, 0)?
-}
-
-priv fn artifact_content(media: str, result: u64, row: i32) -> (http.ResponseHead, DownloadBody)
-    needs { Native } fails { ArchiveError, std.Malformed } {
-    let head = artifact_head(media)?
-    if read_text(result, row, 1)? is .Some(text) { return (move head, .Json([text.clone()])) }
-    let .Some(bytes) = read_cell(result, row, 2) else { fail ArchiveError.Missing }
-    (move head, .Binary(move bytes))
-}
-
-priv fn artifact_head(media: str) -> http.ResponseHead fails { ArchiveError } {
-    let content_type = match media {
-        "text/html" => "text/html; charset=utf-8",
-        "image/svg+xml" => "image/svg+xml; charset=utf-8",
-        "text/markdown" | "text/plain" => "text/plain; charset=utf-8",
-        "image/png" | "image/jpeg" | "image/gif" | "image/webp" => media.clone(),
-        _ => fail ArchiveError.InvalidEvidence,
-    }
-    http.ResponseHead.ok().with_content_type(content_type) catch { _ => fail ArchiveError.InvalidEvidence }
 }
 
 priv fn rewrite_share(config: ShareConfig, token: str, secret: str, revision: str, html: str) -> str

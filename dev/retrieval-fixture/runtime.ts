@@ -43,7 +43,7 @@ export class RetrievalRuntime {
     return () => { process.off("SIGINT", sigint); process.off("SIGTERM", sigterm) }
   }
 
-  async up() {
+  async up(beforeServe?: () => Promise<void>) {
     await Promise.all(["home", "config", "data", "state", "cache", "tmp"].map((name) => mkdir(path.join(this.root, name), { recursive: true })))
     const results = await Promise.allSettled([
       buildArchiveServer(this.repository, this.binary),
@@ -65,6 +65,7 @@ export class RetrievalRuntime {
       this.database = `postgres://spool:retrieval-validation-only@${address}/spool`
     }
     await this.admin("migrate")
+    await beforeServe?.()
     this.url = await this.start()
     await waitFor("Blood ingestion readiness", async () => {
       const response = await fetch(`${this.url}/healthz`, { signal: AbortSignal.any([this.signal, AbortSignal.timeout(2_000)]) }).catch(() => undefined)

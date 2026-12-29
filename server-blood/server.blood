@@ -41,8 +41,8 @@ priv const ARTIFACT_SHARE_STATUS: u32 = 38
 priv const ARTIFACT_SHARE_CREATE: u32 = 39
 priv const ARTIFACT_SHARE_REVOKE: u32 = 40
 priv const ARTIFACT_CREATE: u32 = 41
-priv const ARTIFACT_REPLACE: u32 = 42
-priv const ARTIFACT_CHANGE: u32 = 43
+priv const PAGE_REPLACE: u32 = 42
+priv const PAGE_CHANGE: u32 = 43
 priv const DELIVERY_POLL: u32 = 44
 priv const DELIVERY_MACHINES: u32 = 45
 priv const DELIVERY_START: u32 = 46
@@ -55,6 +55,10 @@ priv const PREVIEW_FRAME: u32 = 52
 priv const PREVIEW_IMAGE: u32 = 53
 priv const DELIVERY_REGISTER: u32 = 54
 priv const DELIVERY_OWNER: u32 = 55
+priv const ARTIFACT_RENAME: u32 = 58
+priv const PAGE_ADD: u32 = 59
+priv const PAGE_READ: u32 = 60
+priv const PAGE_CONTENT: u32 = 61
 
 priv layer ArchiveExchange: http.Exchange needs { Downloads, ReaderAccess, PublicShares, ArtifactPreviews, ReaderAssets, DeliveryWaits } {
     fn routes(mut routes: http.RouterBuilder) fails { http.RouteConflict } {
@@ -72,13 +76,7 @@ priv layer ArchiveExchange: http.Exchange needs { Downloads, ReaderAccess, Publi
         routes.add_with_plan(.Put, "/v1/sync/source", ASSIGN_ALIAS, http.BodyPlan.Worker { max_bytes: .Some(DEVICE_BODY) })?
         routes.add_with_plan(.Post, "/v1/device/code", DEVICE_CODE, http.BodyPlan.Worker { max_bytes: .Some(DEVICE_BODY) })?
         routes.add_with_plan(.Post, "/v1/device/token", DEVICE_TOKEN, http.BodyPlan.Worker { max_bytes: .Some(DEVICE_BODY) })?
-        let artifact_read = http.RoutePolicy { body_plan: .Worker { max_bytes: .Some(0) }, encoding: .Encoded }
-        routes.add(.Get, "/v1/artifacts", ARTIFACT_LIST, artifact_read)?
-        routes.add(.Get, "/v1/artifacts/{id}", ARTIFACT_READ, artifact_read)?
-        let artifact_upload = http.RoutePolicy { body_plan: .Worker { max_bytes: .Some(ARTIFACT_LIMIT) }, encoding: .Encoded }
-        routes.add(.Post, "/v1/artifacts", ARTIFACT_CREATE, artifact_upload)?
-        routes.add(.Put, "/v1/artifacts/{id}", ARTIFACT_REPLACE, artifact_upload)?
-        routes.add(.Patch, "/v1/artifacts/{id}", ARTIFACT_CHANGE, artifact_upload)?
+        bind_machine_artifacts(mut routes)?
         bind_delivery(mut routes)?
         if ReaderAccess.enabled() {
             routes.add_with_plan(.Get, "/api/transcript-export", READER_EXPORT, http.BodyPlan.Worker { max_bytes: .Some(0) })?
@@ -116,8 +114,8 @@ priv layer ArchiveExchange: http.Exchange needs { Downloads, ReaderAccess, Publi
         }
         if meta.route_id == EXPORT || meta.route_id == SYNC_MANIFEST || meta.route_id == SYNC_INVENTORY ||
             meta.route_id == UPLOAD_ADMISSION || meta.route_id == SYNC_SNAPSHOT || meta.route_id == ASSIGN_ALIAS ||
-            meta.route_id == ARTIFACT_LIST || meta.route_id == ARTIFACT_READ ||
-            artifact_write_route(meta.route_id) || agent_route(meta.route_id) || machine_delivery_route(meta.route_id) {
+            meta.route_id == ARTIFACT_LIST || artifact_machine_route(meta.route_id) ||
+            agent_route(meta.route_id) || machine_delivery_route(meta.route_id) {
             if header_count(req, "authorization") != 1 || req.bearer().is_none() {
                 return .Reply(api_error(401, "unauthorized"))
             }
@@ -254,8 +252,6 @@ priv fn static_reader_route(route: u32) -> bool {
 
 priv fn agent_route(route: u32) -> bool { route == AGENT_SEARCH || route == AGENT_READ || route == AGENT_DISCOVER }
 
-priv fn artifact_write_route(route: u32) -> bool { route >= ARTIFACT_CREATE && route <= ARTIFACT_CHANGE }
-
 priv fn request_body_limit(meta: http.RequestMeta) -> u64 {
     if meta.body_plan is .Worker { max_bytes } { return max_bytes ?? 0 }
     0
@@ -267,7 +263,7 @@ priv fn artifact_host_route(route: u32) -> bool { share_route(route) || preview_
 
 priv fn buffered_download_route(route: u32) -> bool {
     route == READER_ARTIFACT_CONTENT || artifact_host_route(route) || route == MESSAGE_DETAIL || route == READER_SESSION ||
-        route == READER_LISTING || route == SYNC_MANIFEST
+        route == READER_LISTING || route == SYNC_MANIFEST || route == PAGE_CONTENT
 }
 
 priv fn reader_route(route: u32) -> bool {
@@ -292,6 +288,10 @@ priv layer ArchiveRequests(epoch: u32, compress: bool): http.WorkerHandler
         archive_request(req, meta, epoch, compress) catch {
             ArchiveError.Http { status, code } => .Reply(api_error(status, code)),
             ArchiveError.Edit { code, index } => .Reply(json_response(422, "{\"error\":{\"code\":\"$code\",\"edit\":$index}}")),
+            ArchiveError.PageTitleConflict(title) => {
+                let name = std.json.encode(title)
+                .Reply(json_response(409, "{\"error\":{\"code\":\"page_title_conflict\",\"title\":$name}}"))
+            },
             ArchiveError.Unauthorized => .Reply(api_error(401, "unauthorized")),
             ArchiveError.Forbidden => .Reply(api_error(403, "forbidden")),
             ArchiveError.ForbiddenOrigin => .Reply(api_error(403, "forbidden_origin")),
@@ -408,21 +408,12 @@ priv fn archive_request(req: http.Request, meta: http.RequestMeta, epoch: u32, c
     }
     let query = std.bytes.to_str(req.query()) catch { _ => fail ArchiveError.Malformed }
     let pairs = http.Form.parse(query)
-    if meta.route_id == ARTIFACT_CREATE {
-        return .Reply(json_response(201, create_artifact(source, pairs, parse_artifact_upload(req)?)?))
-    }
-    if meta.route_id == ARTIFACT_REPLACE {
-        return .Reply(json_response(200, replace_artifact(route_param(req, 0)?, pairs, parse_artifact_upload(req)?)?))
-    }
-    if meta.route_id == ARTIFACT_CHANGE {
-        return .Reply(json_response(200, change_artifact(route_param(req, 0)?, json_body(req, ARTIFACT_LIMIT)?)?))
-    }
+    if artifact_machine_route(meta.route_id) { return artifact_machine_request(req, meta, source, pairs)? }
     if meta.route_id == ARTIFACT_LIST || meta.route_id == READER_ARTIFACT_LIST {
         return .Reply(json_response(200, artifact_list(pairs, meta.route_id == READER_ARTIFACT_LIST)?))
     }
-    if meta.route_id == ARTIFACT_READ || meta.route_id == READER_ARTIFACT_READ {
-        return .Reply(json_response(200, artifact_read(route_param(req, 0)?, pairs, meta.route_id == READER_ARTIFACT_READ,
-            PublicShares.enabled())?))
+    if meta.route_id == READER_ARTIFACT_READ {
+        return .Reply(json_response(200, artifact_read(route_param(req, 0)?, pairs, true, PublicShares.enabled())?))
     }
     if meta.route_id == SYNC_INVENTORY { return .Reply(json_response(200, sync_inventory(source, pairs)?)) }
     if meta.route_id == READER_SEARCH {

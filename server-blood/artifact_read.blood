@@ -1,0 +1,160 @@
+namespace spool_archive
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ArtifactIndexCursor { artifact_id: str, position: i64, name: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PageAttachmentCursor { page_id: str, revision: i64, attachment_id: str }
+
+priv fn decode_artifact_cursor<T:std.Json>(token: str) -> T fails { ArchiveError } {
+    if token.len() > 2048 { fail ArchiveError.Malformed }
+    let bytes = std.enc.hex_decode_vec(token) catch { _ => fail ArchiveError.Malformed }
+    let text = std.Vec.into_str(move bytes) catch { _ => fail ArchiveError.Malformed }
+    std.json.decode<T>(text) catch { _ => fail ArchiveError.Malformed }
+}
+
+priv fn artifact_index(id: str, origin: str, cursor: Option<str> = .None) -> str
+    needs { Native, Database } fails { ArchiveError, std.Malformed } {
+    if !valid_artifact_id(id) { fail ArchiveError.Missing }
+    let position: i64 = 0
+    let name = ""
+    if cursor is .Some(token) {
+        let after = decode_artifact_cursor<ArtifactIndexCursor>(token)?
+        if after.artifact_id != id || after.position < 0 || after.name.len() > 255 || after.name.contains("\0") {
+            fail ArchiveError.Malformed
+        }
+        position = after.position
+        name = after.name.clone()
+    }
+    let url = artifact_url(origin, id)
+    let result = query("""
+        WITH entry AS (
+            SELECT id,title,source_id,session_id,created_at,updated_at,NULL::timestamptz AS expired_at FROM artifacts WHERE id=$1
+            UNION ALL
+            SELECT id,title,source_id,session_id,created_at,updated_at,expired_at FROM expired_artifacts WHERE id=$1
+        ), pages AS (
+            SELECT json_agg(json_build_object(
+                    'page_id',p.id, 'title',p.title, 'revision',p.revision::text, 'size',p.size,
+                    'type',p.media_type, 'url',$2::text || '/pages/' || p.id
+                ) ORDER BY p.position) FILTER (WHERE n<=16) AS entries,
+                max(position) FILTER (WHERE n<=16) AS last_position, count(*)>16 AS more
+            FROM (
+                SELECT id,title,revision,size,media_type,position,row_number() OVER (ORDER BY position) AS n
+                FROM artifact_pages WHERE artifact_id=$1 AND position>$3::bigint ORDER BY position LIMIT 17
+            ) p
+        ), files AS (
+            SELECT json_agg(json_build_object('attachment_id',a.id,'name',a.name,'type',a.media_type,'size',a.size)
+                ORDER BY a.name) FILTER (WHERE n<=16) AS entries,
+                max(name) FILTER (WHERE n<=16) AS last_name, count(*)>16 AS more
+            FROM (
+                SELECT id,name,media_type,size,row_number() OVER (ORDER BY name) AS n
+                FROM artifact_attachments WHERE artifact_id=$1 AND name>$4 ORDER BY name LIMIT 17
+            ) a
+        )
+        SELECT json_build_object(
+            'artifact_id',entry.id, 'title',entry.title, 'url',$2::text,
+            'source',coalesce(src.alias,src.id::text), 'source_label',src.label,
+            'session',session_ref(entry.source_id,entry.session_id),
+            'created_at',${timestamp_sql("entry.created_at")}, 'updated_at',${timestamp_sql("entry.updated_at")},
+            'expired_at',${timestamp_sql("entry.expired_at")},
+            'favorite',coalesce(owner.favorite,false),
+            'pages',coalesce(pages.entries,'[]'::json),
+            'attachments',coalesce(files.entries,'[]'::json),
+            'next_cursor',CASE WHEN pages.more OR files.more THEN encode(convert_to(json_build_object(
+                'artifact_id',entry.id, 'position',coalesce(pages.last_position,$3::bigint),
+                'name',coalesce(files.last_name,$4)
+            )::text,'UTF8'),'hex') END
+        )::text
+        FROM entry JOIN sources src ON src.id=entry.source_id
+        LEFT JOIN artifact_owner owner ON owner.artifact_id=entry.id
+        CROSS JOIN pages CROSS JOIN files
+        """, [id.clone(), move url, "$position", move name])?
+    defer Native.clear(result)
+    if Native.rows(result) == 0 { fail ArchiveError.Missing }
+    required_text(result, 0, 0)?
+}
+
+priv fn read_page(id: str, origin: str, cursor: Option<str> = .None) -> str
+    needs { Native, Database } fails { ArchiveError, std.Malformed, std.Overflow } {
+    if !valid_page_id(id) { fail ArchiveError.Missing }
+    let revision: i64 = 0
+    let after = ""
+    if cursor is .Some(token) {
+        let pin = decode_artifact_cursor<PageAttachmentCursor>(token)?
+        if pin.page_id != id || pin.revision <= 0 || !valid_artifact_entity_id(pin.attachment_id, "att_") {
+            fail ArchiveError.Malformed
+        }
+        revision = pin.revision
+        after = pin.attachment_id.clone()
+    }
+    let result = query("""
+        SELECT p.revision::text,json_build_object(
+            'artifact_id',p.artifact_id, 'page_id',p.id, 'title',p.title,
+            'type',p.media_type, 'size',p.size, 'revision',p.revision::text,
+            'url',$2::text || '/artifacts/' || p.artifact_id || '/pages/' || p.id,
+            'has_public_link',p.share_token IS NOT NULL,
+            'content',CASE WHEN $3='' AND p.size<=8192 AND refs.attachments IS NULL THEN p.text_content END,
+            'attachments',coalesce(refs.attachments,'[]'::json),
+            'next_cursor',CASE WHEN refs.more THEN encode(convert_to(json_build_object(
+                'page_id',p.id, 'revision',p.revision, 'attachment_id',refs.last_id
+            )::text,'UTF8'),'hex') END
+        )::text
+        FROM artifact_pages p LEFT JOIN LATERAL (
+            SELECT json_agg(json_build_object(
+                    'attachment_id',a.attachment_id,'name',a.name,'type',a.media_type,'size',a.size
+                ) ORDER BY a.attachment_id) FILTER (WHERE n<=64) AS attachments,
+                max(attachment_id) FILTER (WHERE n<=64) AS last_id, count(*)>64 AS more
+            FROM (
+                SELECT a.*,row_number() OVER (ORDER BY attachment_id) AS n FROM artifact_page_attachments a
+                WHERE page_id=p.id AND attachment_id>$3 ORDER BY attachment_id LIMIT 65
+            ) a
+        ) refs ON true WHERE p.id=$1
+        """, [id.clone(), origin.clone(), move after])?
+    defer Native.clear(result)
+    if Native.rows(result) == 0 { fail ArchiveError.Missing }
+    let current = required_text(result, 0, 0)?
+    if revision != 0 && revision != std.num.parse_i64(current)? { fail ArchiveError.RevisionConflict(move current) }
+    required_text(result, 0, 1)?
+}
+
+priv fn download_page(id: str, expected: str) -> (http.ResponseHead, DownloadBody)
+    needs { Native, Database } fails { ArchiveError, std.Malformed, std.Overflow } {
+    if !valid_page_id(id) { fail ArchiveError.Missing }
+    let revision = page_revision(expected)?
+    let result = query("""
+        SELECT revision::text,
+            CASE WHEN revision=$2::bigint THEN text_content END,
+            CASE WHEN revision=$2::bigint THEN binary_content END
+        FROM artifact_pages WHERE id=$1
+        """, [id.clone(), "$revision"])?
+    defer Native.clear(result)
+    if Native.rows(result) == 0 { fail ArchiveError.Missing }
+    let current = required_text(result, 0, 0)?
+    if revision != std.num.parse_i64(current)? { fail ArchiveError.RevisionConflict(move current) }
+    let head = http.ResponseHead.ok().with_content_type("application/octet-stream") catch { _ => fail ArchiveError.InvalidEvidence }
+    let text = read_cell(result, 0, 1)
+    if move text is .Some(content) { return (move head, .Binary(move content)) }
+    let .Some(content) = read_cell(result, 0, 2) else { fail ArchiveError.InvalidEvidence }
+    (move head, .Binary(move content))
+}
+
+priv fn artifact_content(media: str, result: u64, row: i32) -> (http.ResponseHead, DownloadBody)
+    needs { Native } fails { ArchiveError, std.Malformed } {
+    let head = artifact_head(media)?
+    if read_text(result, row, 1)? is .Some(text) { return (move head, .Json([text.clone()])) }
+    let .Some(bytes) = read_cell(result, row, 2) else { fail ArchiveError.Missing }
+    (move head, .Binary(move bytes))
+}
+
+priv fn artifact_head(media: str) -> http.ResponseHead fails { ArchiveError } {
+    let content_type = match media {
+        "text/html" => "text/html; charset=utf-8",
+        "image/svg+xml" => "image/svg+xml; charset=utf-8",
+        "text/markdown" | "text/plain" => "text/plain; charset=utf-8",
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" => media.clone(),
+        _ => fail ArchiveError.InvalidEvidence,
+    }
+    http.ResponseHead.ok().with_content_type(content_type) catch { _ => fail ArchiveError.InvalidEvidence }
+}

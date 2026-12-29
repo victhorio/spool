@@ -1,7 +1,7 @@
 namespace spool_archive
 
 priv fn expensive_request(route: u32) -> bool {
-    route == SYNC_SNAPSHOT || artifact_write_route(route) || agent_route(route) || route == READER_SEARCH ||
+    route == SYNC_SNAPSHOT || artifact_machine_route(route) || route == ARTIFACT_LIST || agent_route(route) || route == READER_SEARCH ||
         (buffered_download_route(route) && route != SYNC_MANIFEST)
 }
 

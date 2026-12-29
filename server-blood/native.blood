@@ -27,6 +27,7 @@ priv shareable extern service Native {
 priv enum ArchiveError {
     Http { status: u16, code: str },
     Edit { code: str, index: u64 },
+    PageTitleConflict(str),
     Database,
     Missing,
     RevisionChanged(str),

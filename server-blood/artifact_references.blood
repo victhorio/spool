@@ -1,0 +1,31 @@
+namespace spool_archive
+
+priv shareable service ArtifactReferences {
+    fn names(media: str, text: str) -> str fails { ArchiveError, std.Malformed, std.sys.IoError }
+}
+
+priv layer ArtifactWorker(command: Option<std.sys.Command>): ArtifactReferences needs { std.sys.Process } {
+    fn names(media: str, text: str) -> str fails { ArchiveError, std.Malformed, std.sys.IoError } {
+        if !(media == "text/html" || media == "text/markdown" || media == "image/svg+xml") { return "[]" }
+        let .Some(worker) = command else { fail ArchiveError.Http { status: 503, code: "unavailable" } }
+        let request = "{\"operation\":\"references\",\"media\":\"$media\"}"
+        let names = run_artifact_worker(worker, request, text, ARTIFACT_LIMIT)?
+        try {
+            let cursor = std.json.Cursor.new(names)
+            while cursor.next_elem()? is .Some(value) { let _ = value.as_str()? }
+        } catch { _ => fail ArchiveError.InvalidEvidence }
+        move names
+    }
+}
+
+priv fn write_page_references(connection: u64, artifact: str, page: str, names: str)
+    needs { Native } fails { ArchiveError, std.Malformed } {
+    Native.clear(query_on(connection, "DELETE FROM artifact_page_attachment_refs WHERE page_id=$1", [page.clone()])?)
+    if names == "[]" { return }
+    Native.clear(query_on(connection, """
+        INSERT INTO artifact_page_attachment_refs (artifact_id,page_id,attachment_id)
+        SELECT $1,$2,file.id FROM artifact_attachments file WHERE file.artifact_id=$1 AND file.name IN (
+            SELECT json_array_elements_text($3::json)
+        )
+        """, [artifact.clone(), page.clone(), names.clone()])?)
+}
