@@ -213,6 +213,44 @@ test("raw SVG opens on the preview site", async ({ page }) => {
   expect(raw?.headers()["content-security-policy"]).toContain("sandbox")
 })
 
+test("an HTML preview retries after its grant becomes stale before loading", async ({ page }) => {
+  const { page: initial, path: direct } = await publishPage("Replace preview", "text/html", "<h1>Before the edit</h1>")
+  const stale = page.waitForResponse(response => response.url().startsWith(`${previewOrigin}/p/`) &&
+    response.url().endsWith("/frame") && response.status() === 404)
+  await page.route(`${previewOrigin}/p/*/frame`, async route => {
+    await fixtures.replace(initial, "text/html", "<h1>After the edit</h1>")
+    await route.continue()
+  }, { times: 1 })
+  await page.goto(direct)
+  await stale
+  await expect(page.getByRole("alert")).toContainText("Couldn’t load this page.")
+  await page.getByRole("button", { name: "Try again" }).click()
+  await expect(page.frameLocator(".artifact-frame").getByRole("heading", { name: "After the edit" })).toBeVisible()
+})
+
+test("sibling navigation keeps the library filter and the artifact root opens the current first page", async ({ page }) => {
+  const id = await fixtures.create("Changing first page")
+  const first = await fixtures.page(id, "First", "text/html", "<h1>First body</h1>")
+  const second = await fixtures.page(id, "Second", "text/markdown", "# Second body")
+  const root = artifactHref(id)
+  const search = page.getByRole("textbox", { name: "Find an artifact" })
+  await page.goto(root)
+  await expect(page.frameLocator(".artifact-frame").getByRole("heading", { name: "First body" })).toBeVisible()
+  await expect(search).toHaveAttribute("placeholder", "Search HTML")
+  await page.getByRole("navigation", { name: "Artifact pages" }).getByRole("link", { name: "Second" }).click()
+  await expect(page).toHaveURL(artifactHref(id, second.page_id))
+  await expect(page.getByRole("heading", { name: "Second body" })).toBeVisible()
+  await expect(search).toHaveAttribute("placeholder", "Search HTML")
+
+  await fixtures.remove(first)
+  await page.goBack()
+  await expect(page).toHaveURL(root)
+  await expect(page.getByRole("heading", { name: "Second body" })).toBeVisible()
+  await expect(page.getByRole("navigation", { name: "Artifact pages" })).toHaveCount(0)
+  await page.goto(artifactHref(id, first.page_id))
+  await expect(page.getByRole("alert")).toContainText("This page is no longer in the artifact.")
+})
+
 test("favorites work from the keyboard and remain independent of sharing on desktop and mobile", async ({ page }) => {
   const title = "Onboarding checklist"
   const id = await publish(title, "text/markdown", "# Welcome\n\nReview the walkthrough and launch notes.", "ses_paged")
@@ -512,6 +550,48 @@ test("a visit retry waits while hidden and is canceled when the reader changes a
   expect(writes).toBe(1)
 })
 
+test("returning to a sibling waits for the current body before recording a visit", async ({ page }) => {
+  const id = await fixtures.create("Sibling visit readiness")
+  const first = await fixtures.page(id, "Alpha", "text/plain", "Loaded alpha")
+  const second = await fixtures.page(id, "Beta", "text/plain", "Loaded beta")
+  const direct = artifactHref(id, first.page_id)
+  const beta = artifactHref(id, second.page_id)
+  const release = Promise.withResolvers<void>()
+  let visits = 0
+  page.on("request", request => {
+    if (request.method() === "POST" && request.url().endsWith(`/api/artifacts/${id}/open`)) visits++
+  })
+  await page.addInitScript(() => {
+    Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true })
+  })
+  await page.clock.install()
+  await page.goto(direct)
+  await expect(page.getByText("Loaded alpha")).toBeVisible()
+  for (const href of [beta, direct]) {
+    await page.route(`**${href}/content?*`, async route => {
+      await release.promise
+      await route.continue()
+    })
+  }
+  try {
+    await page.getByRole("link", { name: "Beta", exact: true }).click()
+    await expect(page).toHaveURL(beta)
+    await page.goBack()
+    await expect(page).toHaveURL(direct)
+    await expect(page.getByRole("status")).toContainText("Opening page…")
+    await page.evaluate(() => {
+      Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true })
+      document.dispatchEvent(new Event("visibilitychange"))
+    })
+    await page.clock.fastForward(100)
+    expect(visits).toBe(0)
+  } finally {
+    release.resolve()
+  }
+  await expect(page.getByText("Loaded alpha")).toBeVisible()
+  await expect.poll(() => visits).toBe(1)
+})
+
 test("HTML shares expose one live page and its bound attachments", async ({ page, request, browser }) => {
   const id = await fixtures.create("Shared report")
   const [image, siblingFile, unbound] = await fixtures.upload(id, [
@@ -706,8 +786,13 @@ test("direct links load pages beyond the first index slice", async ({ page }) =>
   await page.getByRole("button", { name: "Load more pages and attachments" }).click()
   await expect(nav.getByRole("link", { name: "Next slice" })).toHaveAttribute("href", artifactHref(id, next.page_id))
   await expect(nav.getByRole("link", { name: "Direct link" })).toHaveCount(1)
+  await page.route(`**${artifactHref(id, first.page_id)}/content?*`, route => route.fulfill({ status: 503 }), { times: 1 })
   await nav.getByRole("link", { name: first.title }).click()
   await expect(page).toHaveURL(artifactHref(id, first.page_id))
+  await expect(page.getByRole("alert")).toContainText("Couldn’t load this page.")
+  await page.getByRole("button", { name: "Try again" }).click()
+  await expect(page.getByText("The first page")).toBeVisible()
+  await expect(nav.getByRole("link", { name: "Next slice" })).toBeVisible()
   await page.goBack()
   await expect(page).toHaveURL(direct)
   await expect(page.getByText("Direct to the last page")).toBeVisible()
