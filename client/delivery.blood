@@ -138,10 +138,11 @@ priv fn prompt_state(http: u64, server: OpenCode, session_path: str, id: str, de
     if match_prompt(std.json.Cursor.new(history.body).field("data")?, id)? { .Accepted } else { .NotFound }
 }
 
-priv fn sender_prompt(sender: Sender, text: str) -> str {
+priv fn sender_prompt(sender: Sender, text: str, delivery_id: str = "") -> str {
     let address = if sender.ref is .Some(reference) { "$reference on ${sender.source}" }
         else { "${sender.source}/${escape(sender.session)}" }
-    "<spool>From agent $address, not the user.</spool>\n\n$text"
+    let tag = if delivery_id.is_empty() { "<spool>" } else { "<spool delivery=\"$delivery_id\">" }
+    "${tag}From agent $address, not the user.</spool>\n\n$text"
 }
 
 priv fn execute(local: u64, config: Config, server: OpenCode, command: Delivery, deadline: u64, model_deadline: u64) -> Result

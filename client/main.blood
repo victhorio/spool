@@ -1,7 +1,7 @@
 namespace spool
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } {
-    provide { Native } {
+    provide { Native, Acp } {
         if Native.init() != 0 { return 1 }
         std.sys.Process.ignore_sigpipe()
         let args = std.os.args()
@@ -26,12 +26,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
             std.sys.Stdio.eprintln("Spool: could not lock the daemon directory")
             return 1
         }
+        if config.managed_agy.is_some() && Acp.install_shutdown() == 0 { return 1 }
         provide { std.tasks.PoolTasks } { run(config) }
     }
 }
 
 priv fn run(config: Config) -> u8
-    needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.tasks.Tasks } {
+    needs { Native, Acp, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.tasks.Tasks } {
     let changes = std.sync.Channel.new<Change>(4096)
     defer std.sync.Channel.release(move changes)
     let repair = std.sync.Channel.new<bool>(1)
@@ -55,6 +56,11 @@ priv fn run(config: Config) -> u8
                 if started.is_none() { std.sys.Process.exit(1) }
             }
         }
+        let agy_delivery = fork {
+            if config.antigravity is .Some(source) && config.managed_agy is .Some(settings) {
+                managed_agy_worker(config, source, settings)
+            }
+        }
         let first = fork { ipc_worker(config, jobs) ?? std.sys.Process.exit(1) }
         let second = fork { ipc_worker(config, jobs) ?? std.sys.Process.exit(1) }
         let large = fork { ipc_worker(config, bulk) ?? std.sys.Process.exit(1) }
@@ -68,6 +74,7 @@ priv fn run(config: Config) -> u8
         let _ = std.tasks.Task.join_ok(move events)
         let _ = std.tasks.Task.join_ok(move capture)
         let _ = std.tasks.Task.join_ok(move agy)
+        let _ = std.tasks.Task.join_ok(move agy_delivery)
         let _ = std.tasks.Task.join_ok(move first)
         let _ = std.tasks.Task.join_ok(move second)
         let _ = std.tasks.Task.join_ok(move large)

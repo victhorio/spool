@@ -114,10 +114,10 @@ priv fn inventory(mut sync: Sync) needs { Native } fails { Unavailable, std.Malf
     sync.purged = purged
 }
 
-priv fn register_source(http: u64, source: Source) needs { Native } fails { Unavailable, std.Malformed } {
+priv fn register_source(http: u64, source: Source, timeout_ms: u64 = 15000) needs { Native } fails { Unavailable, std.Malformed } {
     if source.alias.is_empty() { return }
     let body = std.json.encode(SetAlias { alias: source.alias.clone() })
-    let reply = request(http, source.archive, "PUT", "/v1/sync/source", body, 15000, 16384)?
+    let reply = request(http, source.archive, "PUT", "/v1/sync/source", body, timeout_ms, 16384)?
     if !success(reply.status) { fail Unavailable {} }
 }
 
