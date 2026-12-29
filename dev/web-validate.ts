@@ -71,11 +71,10 @@ try {
   await waitFor("archive timeline projections", async () =>
     await stack.sql("SELECT count(*) FROM timeline_entries WHERE items IS NULL") === "0" || undefined,
     30_000, stack.signal)
-  // The first maintenance pass should expire this never-opened artifact.
-  await stack.sql(`INSERT INTO artifacts
-    (id, source_id, session_id, title, media_type, revision, size, text_content, created_at, updated_at)
+  await stack.sql(`INSERT INTO expired_artifacts
+    (id, source_id, session_id, title, created_at, updated_at, expired_at)
     VALUES ('art_aaaaaaaaaaaa', '${sources.laptop!.source_id}', 'ses_paged', 'Expired planning notes',
-            'text/plain', 1, 15, 'Removed payload', now() - interval '3 days', now() - interval '3 days')`)
+            now() - interval '3 days', now() - interval '3 days', now())`)
   const address = await stack.compose("port", "db", "5432")
   const log = path.join(root, "serve.log")
   access = await startAccess()
