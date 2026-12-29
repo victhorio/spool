@@ -1,7 +1,7 @@
 namespace spool
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } {
-    provide { Native, Acp } {
+    provide { Native, Acp, std.os.Libc } {
         if Native.init() != 0 { return 1 }
         std.sys.Process.ignore_sigpipe()
         let args = std.os.args()
@@ -32,7 +32,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
 }
 
 priv fn run(config: Config) -> u8
-    needs { Native, Acp, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.tasks.Tasks } {
+    needs { Native, Acp, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.tasks.Tasks, std.os.Libc } {
     let changes = std.sync.Channel.new<Change>(4096)
     defer std.sync.Channel.release(move changes)
     let repair = std.sync.Channel.new<bool>(1)

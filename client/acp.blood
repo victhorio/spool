@@ -13,10 +13,13 @@ priv shareable extern service Acp {
 }
 
 @derive(std.Json)
-priv struct McpEnv { name: str, value: str }
-
-@derive(std.Json)
-priv struct McpServer { name: str, command: str, args: Vec<str>, env: Vec<McpEnv> }
+priv struct McpServer {
+    name: str,
+    command: str,
+    args: Vec<str>,
+    @std.Json(raw)
+    env: str = "[]",
+}
 
 @derive(std.Json)
 priv struct AcpNew {
@@ -58,12 +61,11 @@ priv fn acp_initialize(handle: u64) -> bool needs { Acp } {
         r#"{"protocolVersion":1,"clientInfo":{"name":"Spool","version":"1"},"clientCapabilities":{}}"#) == 1
 }
 
-priv fn acp_new(handle: u64, settings: ManagedAgy, config: Config, cwd: str, capability: str) -> bool needs { Acp } {
+priv fn acp_new(handle: u64, settings: ManagedAgy, config: Config, cwd: str) -> bool needs { Acp } {
     let server = McpServer {
         name: "spool",
         command: settings.mcpExecutable.clone(),
         args: ["${config.directory}/spool.sock"],
-        env: [McpEnv { name: "SPOOL_AGY_CAPABILITY", value: capability.clone() }],
     }
     acp_request(handle, 2, "session/new", std.json.encode(AcpNew {
         cwd: cwd.clone(),
