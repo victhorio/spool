@@ -13,6 +13,7 @@ import { activate, seed } from "./fixtures"
 import { conversation, conversationLog } from "./antigravity"
 import { testArchive } from "./archive"
 import { command, waitFor } from "./command"
+import { validateManagedDelivery } from "./managed-delivery"
 import { validateSessionRefs } from "./session-refs"
 import { LocalStack } from "./stack"
 import { buildDaemon } from "./spool-client"
@@ -173,8 +174,9 @@ try {
   await stack.ready()
   await stack.sql(`CREATE ROLE export_reader LOGIN PASSWORD 'local-export-only';
     GRANT SELECT ON sessions, messages TO export_reader;
-    GRANT SELECT ON artifact_share_key, archive_revision_state TO export_reader;
-    GRANT SELECT, INSERT ON session_refs TO export_reader;
+     GRANT SELECT ON artifact_share_key, archive_revision_state TO export_reader;
+     GRANT SELECT, INSERT ON session_refs TO export_reader;
+    GRANT SELECT, INSERT ON delivery_instances, managed_sessions TO export_reader;
     GRANT USAGE ON SEQUENCE session_ref_number TO export_reader;
     GRANT UPDATE (epoch) ON archive_revision_state TO export_reader;
     GRANT SELECT, INSERT, UPDATE, DELETE ON sessions, messages, timeline_entries, sources,
@@ -636,7 +638,7 @@ try {
   const recipient = await stack.source("other-delivery-fixture")
   const receiving = testArchive(origin, recipient.token)
   const emptyPoll = { running: [], starts_enabled: true, model_selection: true, outcomes: [] }
-  const recipientPoll = jsonCall(receiving, "/v1/delivery/poll", emptyPoll)
+  const recipientPoll = jsonCall(receiving, "/v1/delivery/poll", { ...emptyPoll, running: ["local-fixture"] })
   // Keep another request waiting while normal request workers handle enrollment and sends.
   const senderPoll = jsonCall(candidate, "/v1/delivery/poll", { ...emptyPoll, running: [session] })
   await waitFor("Blood machine presence", async () => {
@@ -646,18 +648,14 @@ try {
       ? true : undefined
   }, 5000, stack.signal)
   const message = { id: Bun.randomUUIDv7(), from: "local-fixture", session: `${senderAlias}/${session}`, text: "Delivery 雪" }
+  assert.equal((await jsonCall(receiving, "/v1/delivery/message", { ...message, from: "unknown-fixture" }, "POST", 409))
+    .error.code, "session_offline")
   const queued = await jsonCall(receiving, "/v1/delivery/message", message)
   assert.deepEqual(queued, { request: message.id, state: "queued" })
   const offered = (await senderPoll).commands[0]
   assert.equal(offered.text, message.text)
   assert.match(offered.from.ref, /^0\/[1-9]\d*$/)
   assert.equal(offered.from.session, message.from)
-  // The sender has no capture or accepted start. Its reservation cannot
-  // authorize a new delivery, even when its source is online.
-  const reply = await jsonCall(candidate, "/v1/delivery/message", {
-    id: Bun.randomUUIDv7(), from: session, session: offered.from.ref, text: "Must not arrive",
-  }, "POST", 404)
-  assert.equal(reply.error.code, "not_found")
   const start = { id: Bun.randomUUIDv7(), from: session, text: "Start 雪", machine: recipient.source_id, directory: "/fixture", model: "provider/example#fast" }
   const started = jsonCall(candidate, "/v1/delivery/start", start)
   const startedCommand = (await recipientPoll).commands[0]
@@ -678,6 +676,14 @@ try {
   assert.equal(followup.status, 200, await followup.clone().text())
   assert.equal((await ack).commands[0].text, "Follow-up")
   console.log("PASS device enrollment and long-poll delivery work, including cross-server request replay")
+
+  await validateManagedDelivery(origin, await stack.source("routing-opencode"), await stack.source("routing-antigravity"),
+    stack.signal, statement => stack.sql(statement), async reference => {
+      const page = await readerCall(origin, `/api/sessions/${reference}`)
+      assert.equal(page.status, 200, await page.clone().text())
+      return (await page.json()).status
+    })
+  console.log("PASS managed Antigravity routes replies before capture and separate registration from acceptance")
 
   const shareManagement = `/api/artifacts/${documentId}/share`
   const opened = await readerCall(origin, shareManagement, "PUT")

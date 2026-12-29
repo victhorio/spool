@@ -1,0 +1,82 @@
+namespace spool_archive
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DeliveryRegistration { id: str, session: str, instance: str }
+
+priv fn canonical_delivery_uuid(id: str) -> bool {
+    valid_source(id) && id == id.lower()
+}
+
+// Order presence changes and registration on one source. This also excludes
+// revocation until the current operation commits.
+priv fn lock_presence_source(connection: u64, source: str) needs { Native } fails { ArchiveError, std.Malformed } {
+    let row = query_on(connection, "SELECT 1 FROM sources WHERE id=$1::uuid AND revoked_at IS NULL FOR NO KEY UPDATE",
+        [source.clone()])?
+    defer Native.clear(row)
+    if Native.rows(row) == 0 { fail ArchiveError.Http { status: 401, code: "unauthorized" } }
+}
+
+priv fn register_delivery(source: str, input: DeliveryRegistration) -> str
+    needs { Native, Database } fails { ArchiveError, std.Malformed } {
+    let id = delivery_uuid(input.id)?
+    if !canonical_delivery_uuid(input.session) || !canonical_delivery_uuid(input.instance) { fail ArchiveError.Malformed }
+    let session = input.session
+    let instance = input.instance
+    let params = [source.clone(), move id, session.clone(), instance.clone()]
+    let connection = Database.acquire()?
+    defer Database.release(connection)
+    execute_on(connection, "BEGIN")?
+    Native.clear(query_on(connection, """
+        SELECT pg_advisory_xact_lock_shared(${delivery_session_key("$1::uuid", "$2::text")})
+        """, [source.clone(), session.clone()])?)
+    lock_presence_source(connection, source)?
+    let delivery = query_on(connection, """
+        SELECT d.session_id,coalesce(s.alias,s.id::text),($3=ANY(p.managed))::text,
+          coalesce(m.instance::text,''),(d.outcome IS NULL)::text
+        FROM deliveries d JOIN machine_presence p USING (source_id) JOIN sources s ON s.id=d.source_id
+        LEFT JOIN managed_sessions m ON m.start_id=d.id
+        WHERE d.source_id=$1::uuid AND d.id=$2::uuid AND d.kind='start'
+          AND p.instance=$4::uuid AND p.starts_enabled AND p.polled_at>now()-interval '60 seconds'
+          AND d.offered_instance=p.instance AND d.created_at>now()-$DELIVERY_AGE
+          AND (d.outcome IS NULL OR d.outcome='accepted')
+          AND NOT EXISTS (SELECT FROM sessions WHERE (source_id,session_id)=($1::uuid,$3) AND deleted_at IS NOT NULL)
+        FOR UPDATE OF d
+        """, params)?
+    defer Native.clear(delivery)
+    if Native.rows(delivery) == 0 { fail ArchiveError.Http { status: 409, code: "registration_unavailable" } }
+    let assigned = required_text(delivery, 0, 0)?
+    let qualifier = required_text(delivery, 0, 1)?
+    let reachable = required_text(delivery, 0, 2)? == "true"
+    if assigned.is_empty() {
+        let claimed = query_on(connection, """
+            INSERT INTO managed_sessions (source_id,session_id,start_id,instance)
+            SELECT $1::uuid,$3,$2::uuid,$4::uuid
+            WHERE NOT EXISTS (SELECT FROM sessions WHERE (source_id,session_id)=($1::uuid,$3) AND format<>'antigravity.v1')
+            ON CONFLICT DO NOTHING RETURNING start_id
+            """, params)?
+        defer Native.clear(claimed)
+        if Native.rows(claimed) == 0 { fail ArchiveError.Http { status: 409, code: "registration_conflict" } }
+        Native.clear(query_on(connection, "UPDATE deliveries SET session_id=$2 WHERE id=$1::uuid",
+            [params[1].clone(), session.clone()])?)
+        Native.clear(query_on(connection, "SELECT reserve_session_ref($1::uuid,$2)", [source.clone(), session.clone()])?)
+    } else {
+        if assigned != session { fail ArchiveError.Http { status: 409, code: "registration_conflict" } }
+        let owner = required_text(delivery, 0, 3)?
+        let pending = required_text(delivery, 0, 4)? == "true"
+        if owner != instance || (!reachable && !pending) { fail ArchiveError.Http { status: 409, code: "session_offline" } }
+    }
+    if !reachable {
+        let live = query_on(connection, """
+            UPDATE machine_presence SET managed=array_append(managed,$2)
+            WHERE source_id=$1::uuid AND cardinality(managed)<100 RETURNING source_id
+            """, [source.clone(), session.clone()])?
+        defer Native.clear(live)
+        if Native.rows(live) == 0 { fail ArchiveError.Http { status: 409, code: "registration_conflict" } }
+    }
+    let ref = query_on(connection, "SELECT session_ref($1::uuid,$2)", [source.clone(), session.clone()])?
+    defer Native.clear(ref)
+    let compact = required_text(ref, 0, 0)?
+    execute_on(connection, "COMMIT")?
+    "{\"session\":\"$qualifier/$session\",\"session_ref\":\"$compact\"}"
+}

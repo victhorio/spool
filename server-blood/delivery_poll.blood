@@ -15,67 +15,175 @@ priv struct MachinePoll {
     starts_enabled: bool,
     model_selection: bool = false,
     outcomes: Vec<DeliveryAck>,
+    runtime: str = "opencode",
+    instance: Option<str> = .None,
+    managed: Vec<str> = [],
+    wait_ms: Option<u64> = .None,
 }
 
-priv fn delivery_heartbeat(source: str, poll: MachinePoll) needs { Native, Database, DeliveryWaits }
-    fails { ArchiveError, std.Malformed } {
-    if poll.running.len() > 100 || poll.outcomes.len() > 100 { fail ArchiveError.Malformed }
-    for id in poll.running { if !valid_id(id) { fail ArchiveError.Malformed } }
+priv fn validate_machine_poll(poll: MachinePoll) -> Vec<DeliveryAck> fails { ArchiveError } {
+    if poll.running.len() > 100 || poll.managed.len() > 100 || poll.outcomes.len() > 100 { fail ArchiveError.Malformed }
+    let antigravity = poll.runtime == "antigravity"
+    if antigravity {
+        let instance = poll.instance.clone() ?? ""
+        if !canonical_delivery_uuid(instance) || poll.model_selection || (poll.wait_ms ?? 0) > 25000 {
+            fail ArchiveError.Malformed
+        }
+        let managed = Set.new<str>()
+        for id in poll.managed {
+            if !canonical_delivery_uuid(id) || !managed.insert(id.clone()) { fail ArchiveError.Malformed }
+        }
+        for id in poll.running { if !managed.contains(id) { fail ArchiveError.Malformed } }
+    } else {
+        if poll.runtime != "opencode" || poll.instance.is_some() || !poll.managed.is_empty() || poll.wait_ms.is_some() {
+            fail ArchiveError.Malformed
+        }
+        for id in poll.running { if !valid_id(id) { fail ArchiveError.Malformed } }
+    }
+    let seen = Set.new<str>()
     let acknowledged: Vec<DeliveryAck> = []
     for item in poll.outcomes {
         let id = delivery_uuid(item.id)?
+        if !seen.insert(id.clone()) { fail ArchiveError.Malformed }
         let state = item.result.state
         if state == "accepted" {
             if item.result.code.is_some() { fail ArchiveError.Malformed }
         } else {
             if state != "failed" && state != "uncertain" { fail ArchiveError.Malformed }
             let code = item.result.code.clone() ?? ""
-            if code != "start_disabled" && code != "model_unavailable" && code != "directory_unavailable" &&
-                code != "directory_changed" && code != "session_not_found" && code != "open_code_rejected" &&
-                code != "open_code_outcome_unknown" { fail ArchiveError.Malformed }
+            let shared = code == "start_disabled" || code == "directory_unavailable" || code == "directory_changed"
+            let supported = if antigravity {
+                code == "session_offline" || code == "workspace_untrusted" || code == "antigravity_rejected" ||
+                    code == "antigravity_outcome_unknown"
+            } else {
+                code == "model_unavailable" || code == "session_not_found" || code == "opencode_rejected" ||
+                    code == "opencode_outcome_unknown" || code == "open_code_rejected" || code == "open_code_outcome_unknown"
+            }
+            if !shared && !supported { fail ArchiveError.Malformed }
         }
         acknowledged.push(DeliveryAck { id: move id, result: item.result.clone() })
     }
-    Native.clear(query("""
-        INSERT INTO machine_presence (source_id,protocol,running,starts_enabled,model_selection)
-        VALUES ($1::uuid,2,ARRAY(SELECT json_array_elements_text($2::json)),$3::bool,$4::bool)
+    move acknowledged
+}
+
+priv fn delivery_heartbeat(source: str, poll: MachinePoll) needs { Native, Database, DeliveryWaits }
+    fails { ArchiveError, std.Malformed } {
+    let acknowledged = validate_machine_poll(poll)?
+    let connection = Database.acquire()?
+    defer Database.release(connection)
+    execute_on(connection, "BEGIN")?
+    lock_presence_source(connection, source)?
+    let instance = poll.instance.clone() ?? ""
+    let updated = query_on(connection, """
+        WITH boot AS (
+          INSERT INTO delivery_instances (source_id,instance)
+          SELECT $1::uuid,nullif($5,'')::uuid WHERE $5<>'' ON CONFLICT DO NOTHING RETURNING instance
+        ), sessions AS (
+          SELECT ARRAY(SELECT json_array_elements_text($6::json)) AS ids
+        )
+        INSERT INTO machine_presence (source_id,protocol,running,starts_enabled,model_selection,instance,managed)
+        SELECT $1::uuid,2,ARRAY(SELECT json_array_elements_text($2::json)),$3::bool,$4::bool,nullif($5,'')::uuid,ids
+        FROM sessions WHERE NOT EXISTS (
+          SELECT FROM unnest(ids) AS id WHERE NOT EXISTS (
+            SELECT FROM managed_sessions WHERE source_id=$1::uuid AND instance=nullif($5,'')::uuid AND session_id=id
+          )
+        )
         ON CONFLICT (source_id) DO UPDATE SET polled_at=now(),protocol=2,running=excluded.running,
-          starts_enabled=excluded.starts_enabled,model_selection=excluded.model_selection
-        """, [source.clone(), std.json.encode(poll.running), "${poll.starts_enabled}", "${poll.model_selection}"])?)
-    if !acknowledged.is_empty() {
-        let applied = query("""
+          starts_enabled=excluded.starts_enabled,model_selection=excluded.model_selection,
+          instance=excluded.instance,managed=excluded.managed
+        WHERE machine_presence.instance IS NOT DISTINCT FROM excluded.instance
+          OR (excluded.instance IS NOT NULL AND EXISTS (SELECT FROM boot)
+              AND (machine_presence.instance IS NOT NULL OR machine_presence.protocol=1))
+        RETURNING instance
+        """, [source.clone(), std.json.encode(poll.running), "${poll.starts_enabled}", "${poll.model_selection}",
+            instance.clone(), std.json.encode(poll.managed)])?
+    defer Native.clear(updated)
+    if Native.rows(updated) == 0 { fail ArchiveError.Http { status: 409, code: "presence_conflict" } }
+    let ids = apply_delivery_outcomes(connection, source, instance, acknowledged)?
+    if !instance.is_empty() {
+        let refused = query_on(connection, """
+            WITH withdrawn AS (
+              SELECT d.id,CASE WHEN d.kind='start' THEN 'start_disabled' ELSE 'session_offline' END AS code
+              FROM deliveries d JOIN machine_presence p USING (source_id)
+              WHERE d.source_id=$1::uuid AND d.outcome IS NULL AND d.offered_protocol IS NULL
+                AND d.created_at>now()-$DELIVERY_AGE
+                AND CASE WHEN d.kind='start' THEN NOT p.starts_enabled ELSE NOT d.session_id=ANY(p.managed) END
+              ORDER BY d.id FOR UPDATE OF d SKIP LOCKED
+            ), refused AS (
+              UPDATE deliveries d SET outcome='failed',failure=w.code,text=NULL,directory=NULL,model=NULL
+              FROM withdrawn w WHERE d.id=w.id RETURNING d.id,d.kind
+            )
+            SELECT id::text FROM refused WHERE kind='start'
+            """, [source.clone()])?
+        defer Native.clear(refused)
+        for i in 0..Native.rows(refused).to_u64() { ids.push(required_text(refused, i.to_i32(), 0)?) }
+    }
+    execute_on(connection, "COMMIT")?
+    if !ids.is_empty() { DeliveryWaits.acknowledged(ids) }
+}
+
+priv fn apply_delivery_outcomes(connection: u64, source: str, instance: str, acknowledged: Vec<DeliveryAck>) -> Vec<str>
+    needs { Native } fails { ArchiveError, std.Malformed } {
+    if acknowledged.is_empty() { return [] }
+    let applied = query_on(connection, """
             WITH acknowledged AS (
-              SELECT d.id,o.result FROM deliveries d
+              SELECT d.id,o.result,($3<>'' AND d.kind='start' AND d.session_id='' AND o.result->>'state'='accepted') AS invalid
+              FROM deliveries d
               JOIN jsonb_to_recordset($2::jsonb) AS o(id uuid,result jsonb) USING (id)
               WHERE d.source_id=$1::uuid AND d.offered_protocol=2 AND d.outcome IS NULL
+                AND d.offered_instance IS NOT DISTINCT FROM nullif($3,'')::uuid
+                AND ($3='' OR ($DELIVERY_ACK_DEADLINE)>now())
               ORDER BY d.id FOR UPDATE OF d
+            ), saved AS (
+              UPDATE deliveries d SET outcome=a.result->>'state',failure=a.result->>'code',
+                text=NULL,directory=NULL,model=NULL FROM acknowledged a WHERE d.id=a.id AND NOT a.invalid RETURNING d.id
             )
-            UPDATE deliveries d SET outcome=a.result->>'state',failure=a.result->>'code',
-              text=NULL,directory=NULL,model=NULL FROM acknowledged a WHERE d.id=a.id RETURNING d.id::text
-            """, [source.clone(), std.json.encode(acknowledged)])?
-        defer Native.clear(applied)
-        let ids: Vec<str> = []
-        for i in 0..Native.rows(applied).to_u64() { ids.push(required_text(applied, i.to_i32(), 0)?) }
-        if !ids.is_empty() { DeliveryWaits.acknowledged(ids) }
+            SELECT id::text FROM saved UNION ALL SELECT NULL FROM acknowledged WHERE invalid
+            """, [source.clone(), std.json.encode(acknowledged), instance.clone()])?
+    defer Native.clear(applied)
+    let ids: Vec<str> = []
+    for i in 0..Native.rows(applied).to_u64() {
+        let .Some(id) = read_text(applied, i.to_i32(), 0)? else {
+            fail ArchiveError.Http { status: 409, code: "registration_required" }
+        }
+        ids.push(move id)
     }
+    move ids
 }
 
 priv struct PollResult { json: Option<str>, retry_ns: u64 }
 
-priv fn collect_delivery(source: str, model_selection: bool) -> PollResult
+priv fn collect_delivery(source: str, instance: str) -> PollResult
     needs { Native, Database } fails { ArchiveError, std.Malformed, std.Overflow } {
     let result = query("""
-        WITH pending AS (
-          SELECT d.id,d.offered_protocol IS NOT NULL AS replayed
-          FROM deliveries d JOIN machine_presence p USING (source_id) JOIN sources s ON s.id=d.source_id
-          WHERE d.source_id=$1::uuid AND p.protocol=2 AND s.revoked_at IS NULL
-            AND NOT EXISTS (SELECT FROM sources WHERE id=d.sender_source_id AND revoked_at IS NOT NULL)
+        WITH live AS MATERIALIZED (
+          SELECT p.source_id,p.instance,p.model_selection,p.starts_enabled,p.running,p.managed
+          FROM machine_presence p JOIN sources s ON s.id=p.source_id
+          WHERE p.source_id=$1::uuid AND p.protocol=2 AND p.polled_at>now()-interval '60 seconds'
+            AND p.instance IS NOT DISTINCT FROM nullif($2,'')::uuid AND s.revoked_at IS NULL
+          FOR SHARE OF p
+        ), eligible AS (
+          SELECT d.id,d.session_id,d.kind,d.offered_at,d.offered_protocol,d.created_at,p.instance
+          FROM live p JOIN deliveries d USING (source_id)
+          WHERE NOT EXISTS (SELECT FROM sources WHERE id=d.sender_source_id AND revoked_at IS NOT NULL)
             AND (d.offered_protocol IS NULL OR d.offered_protocol=2)
-            AND (d.offered_at IS NULL OR d.offered_at<=now()-interval '5 seconds')
-            AND d.outcome IS NULL AND ($2::bool OR d.model IS NULL) AND d.created_at>now()-$DELIVERY_AGE
-          ORDER BY d.offered_at NULLS FIRST,d.created_at,d.id LIMIT 5 FOR UPDATE OF d SKIP LOCKED
+            AND d.outcome IS NULL AND (p.model_selection OR d.model IS NULL) AND d.created_at>now()-$DELIVERY_AGE
+            AND (p.instance IS NULL OR d.kind<>'start' OR p.starts_enabled OR d.offered_protocol IS NOT NULL)
+            AND (p.instance IS NULL OR d.kind<>'message' OR (NOT d.session_id=ANY(p.running)
+                AND (d.offered_protocol IS NOT NULL OR d.session_id=ANY(p.managed))))
+        ), ready AS (
+          SELECT * FROM eligible WHERE instance IS NULL OR kind<>'message'
+          UNION ALL (
+            SELECT DISTINCT ON (session_id) * FROM eligible WHERE instance IS NOT NULL AND kind='message'
+            ORDER BY session_id,created_at,id
+          )
+        ), pending AS (
+          SELECT r.id,r.offered_protocol IS NOT NULL AS replayed,r.instance
+          FROM ready r JOIN deliveries d USING (id)
+          WHERE d.outcome IS NULL AND (d.offered_at IS NULL OR d.offered_at<=now()-interval '5 seconds')
+          ORDER BY r.offered_at NULLS FIRST,r.created_at,r.id LIMIT 5 FOR UPDATE OF d SKIP LOCKED
         ), offered AS (
-          UPDATE deliveries d SET offered_protocol=2,offered_at=now() FROM pending
+          UPDATE deliveries d SET offered_protocol=2,offered_at=now(),offered_instance=pending.instance FROM pending
           WHERE d.id=pending.id RETURNING d.*,pending.replayed
         ), commands AS (
           SELECT jsonb_agg(jsonb_build_object('id',d.id,'kind',d.kind,'session',d.session_id,'text',d.text,
@@ -91,12 +199,10 @@ priv fn collect_delivery(source: str, model_selection: bool) -> PollResult
         )
         SELECT CASE WHEN value IS NOT NULL THEN jsonb_build_object('commands',value)::text END,
           CASE WHEN value IS NULL THEN (
-            SELECT ceil(extract(epoch FROM min(offered_at)+interval '5 seconds'-now())*1000)::bigint::text
-            FROM deliveries WHERE source_id=$1::uuid AND offered_protocol=2 AND outcome IS NULL
-              AND offered_at>now()-interval '5 seconds' AND created_at>now()-$DELIVERY_AGE
-              AND ($2::bool OR model IS NULL)
-          ) END FROM commands
-        """, [source.clone(), "$model_selection"])?
+             SELECT ceil(extract(epoch FROM min(offered_at)+interval '5 seconds'-now())*1000)::bigint::text
+             FROM ready WHERE offered_at>now()-interval '5 seconds'
+           ) END FROM commands
+        """, [source.clone(), instance.clone()])?
     defer Native.clear(result)
     let retry = if read_text(result, 0, 1)? is .Some(ms) { std.num.parse_u64(ms)? * 1000000 } else { 25 * 1000000000 }
     PollResult { json: read_text(result, 0, 0)?, retry_ns: retry }
@@ -108,8 +214,9 @@ priv fn cleanup_deliveries() needs { Native, Database } fails { ArchiveError, st
           SELECT id FROM deliveries WHERE created_at<=now()-$RECEIPT_AGE
           ORDER BY created_at LIMIT 1000 FOR UPDATE SKIP LOCKED
         )), expired AS (
-          SELECT id FROM deliveries WHERE outcome IS NULL AND created_at>now()-$RECEIPT_AGE
-            AND created_at<=now()-$DELIVERY_AGE ORDER BY created_at LIMIT 1000 FOR UPDATE SKIP LOCKED
+          SELECT id FROM deliveries d WHERE outcome IS NULL AND created_at>now()-$RECEIPT_AGE
+            AND created_at<=now()-$DELIVERY_AGE AND ($DELIVERY_ACK_DEADLINE)<=now()
+            ORDER BY created_at LIMIT 1000 FOR UPDATE SKIP LOCKED
         )
         UPDATE deliveries d SET text=NULL,directory=NULL,model=NULL,
           outcome=CASE WHEN d.offered_protocol IS NULL THEN 'expired' ELSE 'uncertain' END
