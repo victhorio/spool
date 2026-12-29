@@ -1,121 +1,123 @@
 # Artifacts
 
-An artifact is a document an agent publishes to Spool for a person to read: a
-plan, report, chart or image. The agent gets back a stable link, such as
-`https://spool.example.com/artifacts/art_k3x9m2p7q4wd`, that opens it in the
-reader. Agents write and revise artifacts through the plugin's `spool_*_artifact`
-tools. The bundled `publishing-artifacts` skill tells
-agents when to publish. Artifacts are separate from archived sessions, with
-their own list and search.
+An artifact is an ordered set of pages an agent publishes for people to read.
+Each artifact has a stable reader link and one row in the library. Its pages
+can reuse the same attachments.
 
-Each artifact is one Markdown, HTML, plain text, SVG or raster image document of
-at most 32 MiB. Text types are stored as text so agents can search and edit them
-in place, and are stored uncompressed so a chunked read fetches only the slices
-it needs. An image is its own artifact, which Markdown and HTML artifacts embed
-by its content URL.
+## Publish and revise
 
-Only the current version is kept. Every change names the revision it is based
-on, so a concurrent change fails with `revision_conflict` instead of being lost.
-Any source may update any artifact, and there is no agent delete. The artifacts
-a source created count against its 1 GiB quota, whoever updates them later.
+1. Create an empty artifact with `spool_create_artifact`. Keep its `artifact_id`.
+2. If the pages use supporting files, upload them with `spool_upload_attachments`.
+3. Publish the first page with `spool_add_page`. Send the returned `url` to open
+   that page directly. Add later pages to the same artifact in reading order.
+
+Use `spool_read_artifact` to list page and attachment IDs. A result contains up
+to 16 of each. If it has a `next_cursor`, pass that cursor with the same
+`artifact_id` to read more. Use `spool_update_artifact` to rename the library
+entry. Renaming the artifact leaves its pages and links in place.
+
+`spool_find_artifacts` lists recent entries or searches artifact and page
+titles, page text, and attachment names. Each result groups up to three
+matching pages and three matching attachments under its artifact. A search
+cursor continues to other artifacts. Pass the cursor alone to continue.
+
+Page content can come from an absolute or `~/` path. Spool infers the type
+from its extension unless you supply a type. Inline content requires
+`markdown`, `html`, `text`, or `svg`. Page files also support PNG, JPEG, GIF
+and WebP. A page can be up to 32 MiB.
+
+`spool_read_page` returns text inline when the page is at most 8 KiB and has
+no bound attachments. It returns a local path for larger text, binary pages,
+and pages with attachments. Spool puts the page and its bound files in one
+private temporary directory so relative links work.
+
+Use `spool_update_page` to rename, replace, edit or delete a page. Supply the
+last known `expected_revision`. If it changed, Spool returns
+`revision_conflict`; read the page before retrying. Exact edits run in order.
+Each `old` string must match once at the time of its edit, or the entire
+change fails. A page keeps its link and position through edits, and
+Spool keeps only its current content. Page titles must be unique within the
+artifact. To delete a page, supply only `page_id`, `expected_revision` and
+`delete: true`.
+
+## Attachment references
+
+Upload supporting files before publishing the page that uses them. Reference
+each file by its name or `./name`, with matching case. Percent-encode URL
+characters in a name when needed, such as `%23` for `#`.
+
+Spool recognizes Markdown links and images, HTML links and image sources, and
+`srcset` on HTML images and picture sources. A query or fragment does not change
+which file the URL refers to. An HTML page that sets `<base href>` uses its own
+URL base. CSS, scripts and paths in subdirectories are outside this syntax.
+
+A page binds only to files that exist when its content is published. Uploading
+a missing file later does not change the bindings. Write the page content again
+to bind that file. A title-only change keeps the same bindings.
+
+Each upload can contain up to 64 files and 32 MiB including the batch metadata.
+A duplicate filename rejects the whole batch. `spool_download_attachments`
+downloads up to 64 files by ID. When names collide on the local filesystem,
+such as case variants on many Macs, a standalone download puts the conflicting
+files in subdirectories. A page bundle must keep all filenames beside its page,
+so such a collision returns `file_name_conflict` and leaves no partial bundle.
 
 ## Personal library
 
 **Recent** shows the latest published and updated artifacts. **Favorites**
-shows starred artifacts. **Shared** shows artifacts with public links.
-You can star an artifact from the list or its page, independently of sharing.
+shows starred artifacts. **Shared** shows an artifact once if any of its pages
+has a public link. A star applies to the entire artifact.
 
-Use the filter beside Search to show only HTML, Markdown, plain text, or
-images. The filter and search stay active when you switch views. **Recent**
-normally hides images embedded in other artifacts unless you star or share
-them. Choose **Images** or search by title to find them.
-
-## Attachment references
-
-Upload supporting files to the artifact, then publish the page. Every page in
-that artifact can link to the same files. Use the uploaded filename or
-`./filename`, with matching case. Percent-encode URL characters in a filename
-when needed, such as `%23` for `#`.
-
-Spool recognizes Markdown links and images, HTML links and image sources, and
-`srcset` on HTML images and picture sources. A URL with a query or fragment
-still refers to the same filename. An HTML page that sets `<base href>` uses
-its own URL base. CSS, scripts, and paths in subdirectories are outside this
-attachment syntax.
-
-A page binds only to files that exist when its content is published. If you
-upload a missing file later, publish the page content again to bind it. A
-title change keeps the same bindings. The local page bundle, private preview,
-and public link all use these bindings. An attachment upload rejects the
-entire batch if a filename already exists in the artifact.
-
-## Retention
-
-A never-opened artifact is eligible to expire 48 hours after publication.
-Opening its page in the signed-in reader keeps it for 60 days from its latest
-visit. A visit counts when the artifact page is visible and has loaded
-successfully; raw links, embedded images, public links, and agent reads don't
-count. Visits and favorites don't change the artifact's revision or its position
-in Recent.
-
-Artifacts already in Spool when the library migration runs get 60 days of
-grace without being marked opened. Favorites and artifacts with active public
-links don't expire. Images referenced by surviving artifacts remain available
-for as long as their documents need them, even when an image has never been
-opened directly. Markdown image references and HTML image attributes,
-including `srcset`, are indexed. The service also conservatively retains
-literal artifact IDs in Markdown, HTML and SVG, including HTML CSS or scripts.
-That index never grants public access.
-
-When an artifact expires, Spool removes its content and its quota usage. The
-original private link still shows its title, source, creation and expiration
-dates, and a link to its originating session when known. Agent reads at that
-ID return metadata with `expired_at` and no content; an unknown ID still
-returns `not_found`. Expired artifacts don't appear in library or agent search
-results. They can't be updated, shared or restored.
-
-Spool indexes existing image references on startup in bounded batches. Once
-the index is ready, it checks once a minute and expires up to 100 eligible
-artifacts per pass. Run `spool-server artifact sweep --dry-run` to inspect the
-next batch without changing the archive. If it reports `references_pending`,
-cleanup is waiting for the index. An aged image may become eligible on a later
-pass after its last referring document expires.
-
-## Trust
-
-The reader serves active HTML and SVG on a separate preview site. The embedded
-preview and **Open in new tab** grant access to one artifact revision for 15 minutes. A
-report can still load public resources and display its embedded Spool images.
-Its scripts cannot act with the reader's sign-in. Scripts do see the report
-they run in, so use self-contained reports for sensitive content. Copy the
-stable reader link to reopen a private artifact later.
-
-Creating an artifact from a `path` reads the file with the OpenCode process's
-own access, outside OpenCode's file permissions, and any source token can then
-read it.
-
-`spool-server artifact purge <id>` permanently removes a live or expired
-artifact, including its identity and provenance. Purging a session also
-permanently removes the artifacts it created. These explicit operations
-bypass grace periods, favorites, shares, and image reference protection.
-They can invalidate links and break images in surviving documents.
+An artifact link opens its first surviving page. A direct page link opens that
+page, with sibling navigation when there is more than one page. Deleting the
+last page hides the artifact from the library. Its index and attachments
+remain available, and adding a page publishes it again.
 
 ## Public links
 
 When the [public hostname](deployment.md#public-artifact-links) is configured,
-the owner can use **Share** on an artifact to create, copy, or revoke one public
-link. Anyone with that URL can open the latest raw content without signing in.
-Artifact metadata reports `has_public_link` without exposing the link itself.
-This flag covers direct links only. An image can also appear in shared HTML.
-Creating a link twice returns the same UUID; revoking it or purging the artifact
-invalidates it. Creating another link after revocation uses a new UUID.
+the owner can share one page. Anyone with its URL can read the latest revision
+without signing in. The public link does not include other pages. The page's
+`has_public_link` flag tells agents it is shared without revealing the URL.
 
-Shared HTML includes the Spool images referenced by `img` and `picture`,
-including `srcset`. A link directly to an embedded image works too. These
-images use URLs scoped to the report's share and revision; removing an image
-from the report or revoking the share invalidates its old URL. Other private
-artifact links still require sign-in. Use public assets or self-contained HTML
-for resources loaded by scripts or CSS.
+A shared page can serve the attachments bound to its current revision.
+Editing a page invalidates attachment URLs for the old revision. Revoking a
+share or deleting its page invalidates the public page and attachment URLs.
+Sharing a page again after revocation creates a new URL.
 
-Shared HTML can run scripts in an isolated browser origin. Shared Markdown
-opens as raw text.
+Shared Markdown is rendered as sanitized HTML. Active HTML and SVG can run on
+the isolated share origin. Copies of the private page link still require
+sign-in.
+
+## Private previews and access
+
+The reader uses a separate preview site for active HTML and SVG. Preview
+grants last 15 minutes and cover one page revision and only its bound
+attachments. Scripts cannot act with the reader's sign-in. A report can still
+load public resources, and scripts can see the report they run in.
+
+Downloading an attachment from the artifact index requires the reader's
+sign-in. Agent tools read local files with the OpenCode process's own access,
+outside OpenCode's file permissions. Any authorized Spool source can read the
+archive's artifacts and edit their pages. Page and attachment bytes count
+against the creator's 1 GiB quota.
+
+## Retention
+
+A never-opened artifact is eligible to expire 48 hours after publication.
+Opening a page in the signed-in reader keeps the artifact for 60 days from its
+latest visit. A page must be visible and load successfully to count as a visit.
+Raw links, public links, attachment downloads and agent reads do not count.
+Visits and stars do not change page revisions or Recent order.
+
+Favorites and artifacts with an active page share do not expire. Unpublished
+artifacts and unreferenced attachments do not trigger cleanup of their own.
+When an artifact expires, Spool removes its pages and attachments, frees their
+quota, and retains its identity and provenance at the original artifact link.
+It disappears from library and agent search results.
+
+The service checks retention once a minute, up to 100 artifacts per pass.
+`spool-server artifact sweep --dry-run` shows the next eligible batch.
+`spool-server artifact purge <id>` permanently removes a live or expired
+artifact, and purging a session removes the artifacts that session created.
+These explicit operations bypass retention protection.
