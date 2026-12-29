@@ -1,5 +1,6 @@
 import { useId, useRef, useState } from "react"
-import { ArchiveError, request, type Artifact } from "./api"
+import { ArchiveError, request } from "./api"
+import { artifactHref, type ArtifactPage } from "./artifact"
 import "./artifact-share.css"
 import { Icon } from "./icons"
 
@@ -7,12 +8,16 @@ type Action = { method: "GET" | "PUT" } | { method: "DELETE"; token: string }
 type Link = { token: string; url: string }
 
 const errors: Record<Action["method"], string> = {
-  GET: "Couldn’t check this artifact’s link. Try again.",
+  GET: "Couldn’t check this page’s link. Try again.",
   PUT: "Couldn’t create a link. Try again.",
   DELETE: "Couldn’t revoke the link. Try again.",
 }
 
-export function ArtifactShare({ artifact, onChange }: { artifact: Artifact; onChange: () => void }) {
+export function ArtifactShare({ artifact, page, onChange }: {
+  artifact: string
+  page: ArtifactPage
+  onChange: () => void
+}) {
   const dialog = useRef<HTMLDialogElement>(null)
   const titleID = useId()
   const [link, setLink] = useState<Link | null>()
@@ -27,7 +32,7 @@ export function ArtifactShare({ artifact, onChange }: { artifact: Artifact; onCh
     setError("")
     try {
       const { method } = action
-      const response = await request(`/api/artifacts/${artifact.id}/share`, method === "DELETE" ? {
+      const response = await request(`/api${artifactHref(artifact, page.page_id)}/share`, method === "DELETE" ? {
         method,
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ token: action.token }),
@@ -92,8 +97,8 @@ export function ArtifactShare({ artifact, onChange }: { artifact: Artifact; onCh
       <dialog ref={dialog} className="share-dialog" aria-labelledby={titleID}>
         <header className="share-dialog-heading">
           <div>
-            <h2 id={titleID}>{confirmRevoke ? "Revoke public link?" : "Share artifact"}</h2>
-            <p>{artifact.title}</p>
+            <h2 id={titleID}>{confirmRevoke ? "Revoke public link?" : "Share page"}</h2>
+            <p>{page.title}</p>
           </div>
           <button
             className="icon-button share-close"
@@ -116,7 +121,7 @@ export function ArtifactShare({ artifact, onChange }: { artifact: Artifact; onCh
                 </span>
                 <div>
                   <strong>{link ? "Anyone with the link" : "Private"}</strong>
-                  {!link && <p>Creating a public link lets anyone with it view this artifact{artifact.type === "text/html" ? " and its embedded images" : ""}.</p>}
+                  {!link && <p>Anyone with the link can view this page and its referenced attachments.</p>}
                 </div>
               </div>
               {link && (

@@ -1,5 +1,6 @@
 import { useContext, useEffect, useEffectEvent, useRef, useState } from "react"
-import { read, sessionLink, title, type Artifact, type SessionPage } from "./api"
+import { read, sessionLink, title, type SessionPage } from "./api"
+import { artifactHref, type ArtifactResults } from "./artifact"
 import { fileIcon, Icon, type IconName } from "./icons"
 import { ReaderSection, type ReaderRoute } from "./sections"
 import "./navigation.css"
@@ -137,14 +138,14 @@ function Palette({ actions, view, close }: { actions: Action[]; view?: LibraryVi
     const params = new URLSearchParams({ q, limit: "6" })
     const timer = setTimeout(async () => {
       const [files, sessions] = await Promise.allSettled([
-        read<{ artifacts: Artifact[] }>(`/api/artifacts?${params}`, signal),
+        read<ArtifactResults>(`/api/artifacts?${params}`, signal),
         read<SessionPage>(`/api/sessions?${params}`, signal),
       ])
       if (signal.aborted) return
       const matches: Action[] = []
       if (files.status === "fulfilled") for (const file of files.value.artifacts) {
-        matches.push({ group: "Artifacts", icon: fileIcon(file.type), label: file.title, hint: file.source_label,
-          run: () => navigate(`/artifacts/${file.id}`, { state: view ? { view } : undefined }) })
+        matches.push({ group: "Artifacts", icon: fileIcon(file.default_page.type), label: file.title, hint: file.source_label,
+          run: () => navigate(artifactHref(file.artifact_id, file.matching_pages[0]?.page_id), { state: view ? { view } : undefined }) })
       }
       if (sessions.status === "fulfilled") for (const session of sessions.value.sessions) {
         matches.push({ group: "Sessions", icon: "sessions", label: title(session), hint: session.source_label,

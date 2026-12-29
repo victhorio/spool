@@ -63,24 +63,6 @@ export class ArchiveError extends Error {
   }
 }
 
-export interface Artifact {
-  id: string
-  title: string
-  type: string
-  revision: string
-  size: number
-  source: string
-  source_id: string
-  source_label: string
-  session: string | null
-  session_id: string | null
-  created_at: string
-  updated_at: string
-  expired_at?: undefined
-}
-
-export type ExpiredArtifact = Omit<Artifact, "expired_at"> & { expired_at: string }
-
 /**
  * Calls the reader's own API. An expired Cloudflare Access session redirects
  * to its login, which only a navigation can follow, so the page reloads.
