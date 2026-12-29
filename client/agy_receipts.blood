@@ -1,11 +1,25 @@
 namespace spool
 
+// Keep records beyond the archive's 40-minute offer window and one-minute ack grace.
+priv const AGY_RECEIPT_NS: u64 = 2700000000000
+
+@derive(std.Json)
+priv struct AgyReceiptTime { instance: str, written_at: u64 }
+
 @derive(std.Json)
 priv struct AgyReceipt {
     workspace: str,
     session: str = "",
     submitted: bool = false,
     outcome: Option<Result> = .None,
+    time: Option<AgyReceiptTime> = .None,
+}
+
+priv linear struct AgyReceiptSweep {
+    directory: std.os.DirFd,
+    cursor: std.os.DirCursor,
+    buffer: std.bytes.Bytes,
+    next: u64,
 }
 
 priv fn agy_receipts(config: Config, source: Source) -> str needs { std.sys.Fs }
@@ -25,9 +39,12 @@ priv fn agy_receipt(path: str, id: str) -> Option<AgyReceipt> needs { std.sys.Fs
     .Some(std.json.Cursor.new(bytes.view_of()).decode<AgyReceipt>()?)
 }
 
-priv fn save_agy_receipt(path: str, id: str, receipt: AgyReceipt) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+priv fn save_agy_receipt(path: str, instance: str, id: str, receipt: AgyReceipt) -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     try {
-        let payload = std.json.encode(receipt)
+        let record = receipt.clone()
+        record.time = .Some(AgyReceiptTime { instance: instance.clone(), written_at: std.sys.Clock.now() })
+        let payload = std.json.encode(record)
         std.sys.Fs.write_durable("$path/$id.json", payload, .Stable)?
         true
     } catch {
@@ -36,6 +53,56 @@ priv fn save_agy_receipt(path: str, id: str, receipt: AgyReceipt) -> bool needs 
             false
         },
     }
+}
+
+priv fn agy_receipt_expired(receipt: AgyReceipt, instance: str, cutoff: u64) -> bool {
+    let .Some(time) = receipt.time else { return true }
+    time.instance != instance || time.written_at <= cutoff
+}
+
+priv fn open_agy_receipt_sweep(path: str, now: u64) -> AgyReceiptSweep needs { std.os.Libc } fails { std.os.Errno } {
+    // First scan waits a full retry window after startup. All older boot records
+    // are then stale independently of local wall-clock changes.
+    AgyReceiptSweep {
+        directory: std.os.DirFd.open_dir_nofollow(path)?,
+        cursor: std.os.DirCursor.new(), buffer: std.bytes.Bytes.new(),
+        next: now + AGY_RECEIPT_NS,
+    }
+}
+
+priv fn close_agy_receipt_sweep(move sweep: AgyReceiptSweep) needs { std.os.Libc } {
+    match sweep { AgyReceiptSweep { directory, .. } => std.os.DirFd.close_quiet(move directory) }
+}
+
+priv fn prune_agy_receipts(path: str, instance: str, mut sweep: AgyReceiptSweep, now: u64)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    if now < sweep.next { return }
+    let scanned: Option<bool> = try sweep_agy_receipts(path, instance, mut sweep, now - AGY_RECEIPT_NS)
+    if scanned == .Some(false) { return }
+    if scanned.is_none() { std.sys.Stdio.eprintln("Spool: could not prune Antigravity delivery receipts") }
+    sweep.next = now + 300000000000
+}
+
+priv fn sweep_agy_receipts(path: str, instance: str, mut sweep: AgyReceiptSweep, cutoff: u64) -> bool
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    for _ in 0..32 {
+        let .Some(entry) = sweep.cursor.next(sweep.directory, mut sweep.buffer, 4096)? else {
+            let _ = provide { std.os.FdAtSys } {
+                std.os.FdAtSys.lseek(sweep.directory.raw_fd(), 0, std.os.SEEK_SET)?
+            }
+            sweep.cursor = std.os.DirCursor.new()
+            return true
+        }
+        if entry.name_len != 41 { continue }
+        let bytes = sweep.buffer.view_of()
+        let file = std.text.from_utf8_slice(bytes[entry.name_off..entry.name_off + entry.name_len]) ?? ""
+        if !file.ends_with(".json") || !uuid(file[0..36]) { continue }
+        let record: Option<Option<AgyReceipt>> = try agy_receipt(path, file[0..36])
+        if record is .Some(.Some(receipt)) && agy_receipt_expired(receipt, instance, cutoff) {
+            std.sys.Fs.remove("$path/$file")?
+        }
+    }
+    false
 }
 
 priv struct AgyEvidence {
@@ -91,4 +158,39 @@ test "Antigravity admission checks complete native user input" {
     let row = std.json.Cursor.new(r#"{"content":"<USER_REQUEST>\nline 1\nline 2\n</USER_REQUEST>\n<ADDITIONAL_METADATA>test</ADDITIONAL_METADATA>"}"#)
     assert agy_input_matches(row, "line 1\nline 2")?
     assert !agy_input_matches(row, "line 1")?
+}
+
+test "Antigravity receipts are pruned in bounded batches after their retry window" {
+    provide { std.sys.Host, std.os.Libc } {
+        let directory = std.r#test.TempDir.with_prefix("spool-receipts")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let path = directory.path()
+        let now = AGY_RECEIPT_NS + 100
+        let sweep = open_agy_receipt_sweep(path, 100)?
+        defer close_agy_receipt_sweep(move sweep)
+        let legacy = r#"{"workspace":"/workspace","session":"","submitted":false,"outcome":null}"#
+        for i in 0..96 {
+            let id = "00000000-0000-0000-0000-${100000000000 + i}"
+            std.sys.Fs.write_atomic("$path/$id.json", legacy)?
+        }
+        let fresh = "$path/00000000-0000-0000-0000-200000000000.json"
+        let expired = "$path/00000000-0000-0000-0000-200000000001.json"
+        let receipt = AgyReceipt { workspace: "/workspace", time: .Some(AgyReceiptTime { instance: "current", written_at: 101 }) }
+        std.sys.Fs.write_atomic(fresh, std.json.encode(receipt))?
+        receipt.time = .Some(AgyReceiptTime { instance: "current", written_at: 100 })
+        std.sys.Fs.write_atomic(expired, std.json.encode(receipt))?
+        std.sys.Fs.write_atomic("$path/unrelated", "")?
+        prune_agy_receipts(path, "current", mut sweep, now - 1)
+        assert std.sys.Fs.list(path)?.len() == 99
+        prune_agy_receipts(path, "current", mut sweep, now)
+        let remaining = std.sys.Fs.list(path)?.len()
+        assert remaining >= 67 && remaining < 99
+        for _ in 0..8 { prune_agy_receipts(path, "current", mut sweep, now) }
+        assert std.sys.Fs.list(path)?.len() == 2
+        assert std.sys.Fs.exists(fresh)?
+        assert std.sys.Fs.exists("$path/unrelated")?
+        let next = sweep.next
+        prune_agy_receipts(path, "current", mut sweep, next)
+        assert !std.sys.Fs.exists(fresh)?
+    }
 }

@@ -108,6 +108,10 @@ priv fn starts_enabled(config: Config) -> bool needs { std.sys.Fs } {
     config_marker(config, "allow-remote-starts")
 }
 
+priv fn agy_delivery_marker(config: Config) -> bool needs { std.sys.Fs } {
+    config_marker(config, "allow-antigravity-delivery")
+}
+
 priv fn config_marker(config: Config, name: str) -> bool needs { std.sys.Fs } {
     try {
         std.sys.Fs.lstat("${config.directory}/$name")?.kind == .File
