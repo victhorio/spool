@@ -14,11 +14,7 @@ priv struct ReaderSession {
 }
 
 priv const SESSION_STATUS: str = """
-    CASE WHEN s.format='opencode.v2' AND src.revoked_at IS NULL THEN
-      coalesce((SELECT CASE WHEN s.session_id=ANY(p.running) THEN 'running' ELSE 'idle' END
-                FROM machine_presence p WHERE p.source_id=s.source_id AND p.polled_at>now()-interval '60 seconds'),
-               'offline')
-      ELSE 'offline' END
+    delivery_session_status(s.source_id,s.session_id,s.format,src.revoked_at IS NOT NULL)
     """
 
 // Preserve the reader's UTC timestamp format with 0, 3, or 6 fractional digits.

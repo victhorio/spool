@@ -138,10 +138,16 @@ try {
     const result = await machines()
     return result.machines?.[0]?.capabilities?.includes("start_with_model") ? true : undefined
   }, 30_000, abort)
+  const localSender = "synthetic_sender"
+  void archive("/v1/delivery/poll", { running: [localSender], starts_enabled: false, outcomes: [] }).catch(() => {})
+  await waitFor("synthetic sender return route", async () => {
+    const result = await archive("/v1/delivery/machines", { machine: sender.source_id }, receiver.token)
+    return result.machines?.[0]?.online || undefined
+  }, 5_000, abort)
   assert.deepEqual(await client.debug.location.list(), [])
   const text = "Synthetic Blood cold-start transcript 🚀"
   const id = Bun.randomUUIDv7()
-  const input = { id, from: "synthetic_sender", machine: receiver.source_id, directory: project, text, model: remoteModelRef }
+  const input = { id, from: localSender, machine: receiver.source_id, directory: project, text, model: remoteModelRef }
   const sentAt = performance.now()
   const offered = await archive("/v1/delivery/start", input)
   const started = offered.state === "queued" ? await waitFor("cold model after a delivery retry", async () => {

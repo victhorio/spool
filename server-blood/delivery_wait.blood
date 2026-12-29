@@ -1,7 +1,7 @@
 namespace spool_archive
 
 priv enum DeliveryWait {
-    Poll { source: str, model_selection: bool },
+    Poll { source: str, instance: str },
     Start { source: str, id: str },
 }
 
@@ -163,8 +163,8 @@ priv fn delivery_worker(queue: std.sync.Shared<std.sync.Mutex<DeliveryQueue>>, w
 priv fn recheck_delivery(job: DeliveryWait, expired: bool) -> PollResult
     needs { Native, Database } fails { ArchiveError, std.Malformed, std.Overflow } {
     match job {
-        .Poll { source, model_selection } => {
-            let result = collect_delivery(source, model_selection)?
+        .Poll { source, instance } => {
+            let result = collect_delivery(source, instance)?
             if expired && result.json.is_none() { result.json = .Some("{\"commands\":[]}") }
             move result
         },
@@ -206,12 +206,19 @@ priv fn delivery_request(req: http.Request, meta: http.RequestMeta, source: str)
         let until = now + 12 * 1000000000
         return delivery_wait(meta, .Start { source: source.clone(), id: move id }, until, until, before)?
     }
+    if meta.route_id == DELIVERY_REGISTER {
+        let input = std.json.decode<DeliveryRegistration>(body) catch { _ => fail ArchiveError.Malformed }
+        return .Reply(json_response(200, register_delivery(source, input)?))
+    }
     let poll = std.json.decode<MachinePoll>(body) catch { _ => fail ArchiveError.Malformed }
     delivery_heartbeat(source, poll)?
     let before = DeliveryWaits.generation()
-    let commands = collect_delivery(source, poll.model_selection)?
+    let instance = poll.instance.clone() ?? ""
+    let commands = collect_delivery(source, instance)?
     if commands.json is .Some(value) { return .Reply(json_response(200, value.clone())) }
+    let wait = (poll.wait_ms ?? 25000) * 1000000
+    if wait == 0 { return .Reply(json_response(200, "{\"commands\":[]}")) }
     let now = std.sys.Clock.now()
-    return delivery_wait(meta, .Poll { source: source.clone(), model_selection: poll.model_selection },
-        now + 25 * 1000000000, now + commands.retry_ns, before)?
+    return delivery_wait(meta, .Poll { source: source.clone(), instance: move instance },
+        now + wait, now + std.num.min(wait, commands.retry_ns), before)?
 }

@@ -136,12 +136,12 @@ try {
   assert.deepEqual(records.filter(r => r.session === conversation).map(r => r.supplied), [3, 2])
   // Even an accidental poll with this source must never make an Antigravity session messageable.
   await stack.sql(`INSERT INTO machine_presence (source_id, protocol) VALUES ('${agy.source_id}', 1)`)
-  assert.equal((await find("liftoff"))[0].status, "offline")
+  assert.equal((await find("liftoff"))[0].status, "unmanaged")
   const sent = await fetch(`${stack.url}/v1/delivery/message`, { method: "POST",
     headers: { authorization: `Bearer ${source.token}`, "content-type": "application/json" },
     body: JSON.stringify({ id: Bun.randomUUIDv7(), from: id, session: captured.ref, text: "Must not deliver" }) })
   assert.equal(sent.status, 409)
-  assert.deepEqual(await sent.json(), { error: { code: "session_offline" } })
+  assert.deepEqual(await sent.json(), { error: { code: "session_unmanaged" } })
   pass("Antigravity source backfills, updates sparsely, supports search and read, and rejects delivery")
 
   const complete = await archived(agy, conversation)
