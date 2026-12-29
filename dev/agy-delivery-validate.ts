@@ -369,6 +369,19 @@ try {
   assert.equal((await nativeInputs(nativeLog(registeredID))).filter(text => text.includes("[SPOOL-CRASH-ACK]")).length, 1)
   assert.equal(activeGemini.observations.filter(item => item.marker === "CRASH-ACK" && item.tools.length > 0).length, 1)
   console.log("PASS: SIGKILL before acknowledgement preserves the original receipt without repeating or resuming its turn")
+
+  const offerSeconds = await stack.sql(`SELECT extract(epoch FROM offer_until-created_at)::int FROM deliveries WHERE id='${requestID}'`)
+  assert.equal(offerSeconds, "2400")
+  // Simulate time after the local sweep but before the server forgets the result.
+  await rm(path.join(settings, `antigravity-delivery-${agy.source_id}`, `${requestID}.json`))
+  await stack.sql(`UPDATE deliveries SET created_at=now()-interval '46 minutes', offer_until=now()-interval '6 minutes'
+    WHERE id='${requestID}'`)
+  assert.deepEqual(await send(first, repeated, requestID), { request: requestID, state: "accepted" })
+  assert.equal((await nativeInputs(history)).filter(text => text.includes(repeated)).length, 2)
+  await stack.sql(`UPDATE deliveries SET created_at=created_at-interval '20 minutes', offer_until=offer_until-interval '20 minutes'
+    WHERE id='${requestID}'`)
+  assert.equal((await execute("spool_delivery_status", { request: requestID })).error?.code, "not_found")
+  console.log("PASS: the server replays the result after local journal removal without reopening the expired offer")
   passed = true
 } finally {
   gemini?.releaseHold()
