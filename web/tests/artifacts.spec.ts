@@ -527,18 +527,21 @@ test("HTML shares expose one live page and its bound attachments", async ({ page
       <source srcset="result.png 1x, result.png?density=2 2x">
       <img src="result.png" alt="Responsive image">
     </picture>
+    <a id="late" href="late.png">Late attachment</a>
     <a id="other-origin" href="https://example.invalid/result.png">Other site</a>
     <script>
       try { localStorage.setItem("probe", "yes"); }
       catch { document.querySelector("#result").textContent = "Running in an isolated origin"; }
     </script>`)
   const direct = artifactHref(id, sharedPage.page_id)
+  const shareEndpoint = `/api${direct}/share`
   const sibling = await fixtures.page(id, "Private notes", "text/markdown", "## Internal details\n\n![Private](sibling-only.png)")
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"])
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto(direct)
   const share = page.getByRole("button", { name: "Share", exact: true })
   const dialog = page.getByRole("dialog")
+  expect((await request.head(shareEndpoint)).status()).toBe(200)
   await share.click()
   await expect(dialog.getByText("Private", { exact: true })).toBeVisible()
   await dialog.getByRole("button", { name: "Create public link" }).click()
@@ -548,7 +551,6 @@ test("HTML shares expose one live page and its bound attachments", async ({ page
   const url = await page.evaluate(() => navigator.clipboard.readText())
   expect(new URL(url).origin).toBe(process.env.SPOOL_WEB_SHARE_ORIGIN)
   expect(new URL(url).pathname).toMatch(/^\/a\/[a-f0-9-]{36}$/)
-  const shareEndpoint = `/api${direct}/share`
   const existing = await (await request.put(shareEndpoint)).json()
   expect(existing.share.url).toBe(url)
   await expect(dialog.getByRole("link", { name: "Open link" })).toHaveAttribute("href", url)
@@ -584,6 +586,12 @@ test("HTML shares expose one live page and its bound attachments", async ({ page
     for (const file of [siblingFile!, unbound!, foreign!]) {
       expect((await guest.request.get(imageURL.replace(image!.attachment_id, file.attachment_id))).status()).toBe(404)
     }
+    await expect(raw.locator("#late")).toHaveAttribute("href", "late.png")
+    const [late] = await fixtures.upload(id, [{ name: "late.png", type: "image/png", body: png }])
+    expect((await raw.reload())?.status()).toBe(200)
+    await expect(raw.locator("#late")).toHaveAttribute("href", "late.png")
+    expect((await guest.request.get(imageURL)).status()).toBe(200)
+    expect((await guest.request.get(imageURL.replace(image!.attachment_id, late!.attachment_id))).status()).toBe(404)
     const siblingPath = artifactHref(id, sibling.page_id)
     expect((await guest.request.get(new URL(siblingPath, url).href)).status()).toBe(404)
     expect((await guest.request.get(`${origin}${siblingPath}`)).status()).toBe(403)

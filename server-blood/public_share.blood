@@ -15,7 +15,7 @@ priv shareable service PublicShares {
     fn enabled() -> bool
     fn scope(req: http.Request) -> HostScope
     fn read(req: http.Request, image: bool) -> (http.ResponseHead, DownloadBody) fails { ArchiveError, std.Malformed, std.Overflow }
-    fn manage(id: str, method: http.Method, token: Option<str>) -> str fails { ArchiveError, std.Malformed }
+    fn manage(artifact: str, page: str, method: http.Method, token: Option<str>) -> str fails { ArchiveError, std.Malformed }
 }
 
 priv layer Shares(config: Option<ShareConfig>, preview_host: str): PublicShares needs { Native, Database, std.sys.Process } {
@@ -46,33 +46,48 @@ priv layer Shares(config: Option<ShareConfig>, preview_host: str): PublicShares 
         shared_artifact(canonical, settings)?
     }
 
-    fn manage(id: str, method: http.Method, token: Option<str>) -> str fails { ArchiveError, std.Malformed } {
+    fn manage(artifact: str, page: str, method: http.Method, token: Option<str>) -> str fails { ArchiveError, std.Malformed } {
         let .Some(settings) = config else { fail ArchiveError.Missing }
-        if !valid_artifact_id(id) { fail ArchiveError.Missing }
-        let result = if method is .Delete {
+        require_page_path(artifact, page)?
+        let revoke: Option<str> = if method is .Delete {
             let .Some(current) = token else { fail ArchiveError.Malformed }
             if !valid_source(current) { fail ArchiveError.Malformed }
-            query("""
-                UPDATE artifacts SET share_token=NULL WHERE id=$1 AND (share_token IS NULL OR share_token=$2::uuid)
-                RETURNING share_token::text
-                """, [id.clone(), current.clone()])?
-        } else if method is .Put {
-            query("""
-                UPDATE artifacts SET share_token=coalesce(share_token,gen_random_uuid()) WHERE id=$1 RETURNING share_token::text
-                """, [id.clone()])?
+            .Some(current.lower())
+        } else { .None }
+        let share = if method is .Put || method is .Delete {
+            change_page_share(artifact, page, revoke)?
         } else {
-            query("SELECT share_token::text FROM artifacts WHERE id=$1", [id.clone()])?
+            let result = query("SELECT share_token::text FROM artifact_pages WHERE artifact_id=$1 AND id=$2",
+                [artifact.clone(), page.clone()])?
+            defer Native.clear(result)
+            if Native.rows(result) == 0 { fail ArchiveError.Missing }
+            read_text(result, 0, 0)?
         }
-        defer Native.clear(result)
-        if Native.rows(result) == 0 {
-            if method is .Delete { fail ArchiveError.Http { status: 409, code: "share_changed" } }
-            fail ArchiveError.Missing
-        }
-        if read_text(result, 0, 0)? is .Some(value) {
+        if share is .Some(value) {
             return "{\"share\":{\"token\":\"$value\",\"url\":\"${settings.origin}/a/$value\"}}"
         }
         "{\"share\":null}"
     }
+}
+
+priv fn change_page_share(artifact: str, page: str, revoke: Option<str>) -> Option<str>
+    needs { Native, Database } fails { ArchiveError, std.Malformed } {
+    let connection = Database.acquire()?
+    defer Database.release(connection)
+    execute_on(connection, "BEGIN")?
+    lock_artifact(connection, artifact)?
+    let result = query_on(connection, """
+        UPDATE artifact_pages
+        SET share_token=CASE WHEN $3='' THEN coalesce(share_token,gen_random_uuid())
+            WHEN share_token=nullif($3,'')::uuid THEN NULL ELSE share_token END
+        WHERE artifact_id=$1 AND id=$2 RETURNING share_token::text
+        """, [artifact.clone(), page.clone(), revoke.clone() ?? ""])?
+    defer Native.clear(result)
+    if Native.rows(result) == 0 { fail ArchiveError.Missing }
+    let current = read_text(result, 0, 0)?
+    if revoke.is_some() && current.is_some() { fail ArchiveError.Http { status: 409, code: "share_changed" } }
+    execute_on(connection, "COMMIT")?
+    move current
 }
 
 priv fn artifact_host(name: str, share: str, preview: str) -> HostScope {

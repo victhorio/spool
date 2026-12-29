@@ -220,23 +220,3 @@ priv fn record_artifact(id: str, favorite: Option<bool>) needs { Native, Databas
     defer Native.clear(result)
     if Native.rows(result) == 0 { fail ArchiveError.Missing }
 }
-
-priv fn reader_artifact_response(req: http.Request, meta: http.RequestMeta, id: str) -> http.Outcome
-    needs { Native, Database, ArtifactPreviews, Downloads } fails { ArchiveError, std.Malformed } {
-    if !valid_artifact_id(id) { fail ArchiveError.Missing }
-    let preview_enabled = ArtifactPreviews.origin().is_some()
-    let result = query("""
-        SELECT media_type,
-          CASE WHEN $2::bool AND media_type IN ('text/html','image/svg+xml') THEN NULL ELSE text_content END,
-          binary_content FROM artifacts WHERE id=$1
-        """, [id.clone(), "$preview_enabled"])?
-    defer Native.clear(result)
-    if Native.rows(result) == 0 { fail ArchiveError.Missing }
-    let media = required_text(result, 0, 0)?
-    if preview_enabled && active_artifact(media) {
-        let url = ArtifactPreviews.issue(id, false)?
-        return .Reply(http.Response.with_header(http.Response.status(303), "location", url))
-    }
-    let (head, body) = artifact_content(if active_artifact(media) { "text/plain" } else { media.clone() }, result, 0)?
-    send_buffered(req, meta, move head, move body)?
-}

@@ -16,7 +16,7 @@ priv struct PreviewRewrite { operation: str, reader: str, images: str, frame: bo
 priv shareable service ArtifactPreviews {
     fn origin() -> Option<str>
     fn reader() -> Option<str>
-    fn issue(id: str, frame: bool) -> str fails { ArchiveError, std.Malformed }
+    fn issue(artifact: str, page: str, revision: str, frame: bool) -> str fails { ArchiveError, std.Malformed }
     fn read(req: http.Request, route: u32) -> (http.ResponseHead, DownloadBody)
         fails { ArchiveError, std.Malformed }
 }
@@ -30,18 +30,22 @@ priv layer Previews(config: Option<PreviewConfig>): ArtifactPreviews needs { Nat
         if config is .Some(settings) { .Some(settings.reader.clone()) } else { .None }
     }
 
-    fn issue(id: str, frame: bool) -> str fails { ArchiveError, std.Malformed } {
+    fn issue(artifact: str, page: str, revision: str, frame: bool) -> str fails { ArchiveError, std.Malformed } {
         let .Some(settings) = config else { fail ArchiveError.Missing }
+        require_page_path(artifact, page)?
+        let expected = page_revision(revision)?
         let result = query("""
             WITH grant_data AS MATERIALIZED (SELECT gen_random_uuid()::text AS token),
             inserted AS (
-                INSERT INTO artifact_previews(token_hash,artifact_id,revision,expires_at)
+                INSERT INTO artifact_previews(token_hash,page_id,revision,expires_at)
                 SELECT sha256(convert_to(token,'UTF8')),id,revision,now()+interval '15 minutes'
-                FROM artifacts CROSS JOIN grant_data WHERE id=$1 AND media_type IN ('text/html','image/svg+xml')
+                FROM artifact_pages CROSS JOIN grant_data
+                WHERE artifact_id=$1 AND id=$2 AND revision=$3::bigint
+                  AND media_type IN ('text/html','image/svg+xml')
                 RETURNING token_hash
             )
             SELECT token FROM grant_data JOIN inserted ON token_hash=sha256(convert_to(token,'UTF8'))
-            """, [id.clone()])?
+            """, [artifact.clone(), page.clone(), "$expected"])?
         defer Native.clear(result)
         if Native.rows(result) != 1 { fail ArchiveError.Missing }
         let token = required_text(result, 0, 0)?
