@@ -58,12 +58,12 @@ export function scriptedGemini(opencode: { machine: string; directory: string })
       const scoped = tools.map(tool => tool.name).filter(name => spoolTools.some(tool => name === `mcp_spool_${tool}`))
       if (marker) observations.push({ marker, tools: scoped, response: response?.response })
       if (marker && tools.length) {
-        if ((marker === "BLOCKER" || marker === "NATIVE-ALLOW") && !response) {
+        if ((marker === "NATIVE-ASK" || marker === "NATIVE-ALLOW") && !response) {
           const tool = tools.find(tool => tool.name.endsWith("run_command"))
           const properties = tool?.parametersJsonSchema?.properties
           assert.ok(tool && properties, "Antigravity must expose its native command tool")
           // Use the session's working directory rather than supplying one to the tool.
-          const command = marker === "BLOCKER" ? `/usr/bin/touch ${deniedMarker}` : `/bin/mkdir ${allowedMarker}`
+          const command = marker === "NATIVE-ASK" ? `/usr/bin/touch ${deniedMarker}` : `/bin/mkdir ${allowedMarker}`
           const args = {
             CommandLine: command, Command: command, WaitMsBeforeAsync: 500,
             SafeToAutoRun: false, Blocking: true, toolSummary: "Write a marker only if permission is granted.",
@@ -72,25 +72,16 @@ export function scriptedGemini(opencode: { machine: string; directory: string })
             name: tool.name,
             args: Object.fromEntries(Object.entries(args).filter(([key]) => key in properties)),
           } }
-        } else if (!response && (marker.startsWith("FIRST-") || marker === "REPORT-BLOCKER")) {
-          const startingPrompt = marker === "REPORT-BLOCKER"
-            ? parts.slice(0, prompt).find(part => part.text?.includes("[SPOOL-BLOCKER]"))?.text ?? ""
-            : promptText
-          const address = /<spool(?: delivery="[0-9a-f-]{36}")?>From agent (\S+)(?: on [^,]+)?, not the user\.<\/spool>/.exec(startingPrompt)?.[1]
+        } else if (!response && marker.startsWith("FIRST-")) {
+          const address = /<spool(?: delivery="[0-9a-f-]{36}")?>From agent (\S+)(?: on [^,]+)?, not the user\.<\/spool>/.exec(promptText)?.[1]
           assert.ok(address, "The starting prompt must carry a return address")
           assert.ok(scoped.includes("mcp_spool_send_message"), "Managed session is missing its reply tool")
-          if (marker === "REPORT-BLOCKER") {
-            const guidance = startingPrompt.split("</spool>")[1] ?? ""
-            assert.match(guidance, /Spool send-message tool/)
-            assert.match(guidance, /block|permission|user input/i)
-            assert.ok(guidance.includes(address), "Blocker guidance must name the originating session")
-          }
           output = {
             functionCall: {
               name: "mcp_spool_send_message",
               args: {
                 session: address,
-                text: marker === "REPORT-BLOCKER" ? "[SPOOL-PERMISSION-BLOCKER] Approval is required to write the marker." : `[SPOOL-REPLY-${marker.slice("FIRST-".length)}]`,
+                text: `[SPOOL-REPLY-${marker.slice("FIRST-".length)}]`,
                 toolSummary: "Reply to the originating session.",
               },
             },

@@ -41,12 +41,12 @@ through the daemon socket.
 `bun run antigravity:validate` runs the installed Antigravity CLI with a
 disposable home and a loopback Gemini fixture. It uses the compiled MCP
 executable, two source aliases, and an isolated archive. It pauses capture to
-check both directions of delivery, then checks owner messages from the CLI,
-read-only independent conversations, five live sessions, permissions in a
-Git worktree, and delivery after a 31-minute daemon clock advance. It also
-checks legacy settings and receipt replay after a crash and journal removal.
-It requires `agy` on
-`PATH`, with the ACP features from 1.6.5, on Apple Silicon macOS. It does not
+check both directions of delivery, exact sender attribution, and original text.
+It then checks CLI owner messages, read-only independent conversations, five
+live sessions, permissions in a Git worktree, and delivery after a 31-minute
+daemon clock advance. It also checks legacy settings and receipt replay after a
+crash and journal removal. It requires `agy` on `PATH`, with the ACP features
+from 1.6.5, on Apple Silicon macOS. It does not
 need Antigravity credentials. Set `SPOOL_TEST_POSTGRES_BIN`
 to a PostgreSQL 17 `bin` directory to use a disposable native PostgreSQL
 instead of Docker for this check and `retrieval:validate`.

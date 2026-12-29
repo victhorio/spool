@@ -110,7 +110,10 @@ async function nativeInputs(log: string): Promise<string[]> {
   return (await Bun.file(log).text()).split("\n").slice(0, -1)
     .flatMap(line => {
       const { type, content } = JSON.parse(line)
-      return type === "USER_INPUT" && typeof content === "string" ? [content] : []
+      if (type !== "USER_INPUT" || typeof content !== "string") return []
+      const request = /^<USER_REQUEST>\n([\s\S]*)\n<\/USER_REQUEST>(?:\n<ADDITIONAL_METADATA>[\s\S]*)?$/.exec(content)
+      assert.ok(request?.[1] !== undefined, "Antigravity must record the input separately from its own metadata")
+      return [request[1]]
     })
 }
 
@@ -203,8 +206,8 @@ try {
     assert.match(receipt.session!, /^0\/[1-9]\d*$/)
     return receipt.session!
   }
-  const start = (text: string, directory = project) =>
-    execute("spool_start_session", { machine: agy.alias, directory, text })
+  const start = (text: string, directory = project, request?: string) =>
+    execute("spool_start_session", { machine: agy.alias, directory, text, ...(request ? { request } : {}) })
   const startAccepted = async (text: string, directory?: string) => accepted(await start(text, directory))
   const send = (session: string, text: string, request?: string) =>
     execute("spool_send_message", { session, text, ...(request ? { request } : {}) })
@@ -226,23 +229,34 @@ try {
     markers.every(marker => activeGemini.observations.some(item => item.marker === marker && item.tools.length > 0)) || undefined,
   20_000, stack.signal)
 
-  const [first, second] = await Promise.all([startAccepted("[SPOOL-FIRST-A]"), startAccepted("[SPOOL-FIRST-B]")])
+  const firstTask = "[SPOOL-FIRST-A]\n\nReply to the synthetic task."
+  const firstRequest = Bun.randomUUIDv7()
+  const [first, second] = await Promise.all([
+    start(firstTask, project, firstRequest).then(accepted), startAccepted("[SPOOL-FIRST-B]"),
+  ])
   assert.notEqual(first, second)
   assert.ok(lostRegistration?.polled, "Antigravity must keep polling while registration is pending")
   assert.ok(lostRegistration.confirmed, "Antigravity must retry registration after losing the response")
   await waitForReplies([[first, "A"], [second, "B"]])
+  const originRef = await stack.sql(`SELECT session_ref('${oc.source_id}', '${origin.id}')`)
+  assert.match(originRef, /^0\/[1-9]\d*$/)
+  const agentPrompt = (request: string, text: string, sender = originRef) =>
+    `<spool delivery="${request}">From agent ${sender} on ${oc.alias}, not the user.</spool>\n\n${text}`
+  const nativeID = await managedNativeID(first)
+  const history = nativeLog(nativeID)
+  assert.deepEqual(await nativeInputs(history), [agentPrompt(firstRequest, firstTask)])
   assert.equal((await send(`${agy.alias}/${independentID}`, "This must be rejected.")).error?.code, "session_unmanaged")
   const independentSend = await archive(agy, "/v1/delivery/message", {
     id: Bun.randomUUIDv7(), from: independentID, session: first, text: "This must be rejected.",
   })
   assert.equal(independentSend.status, 409)
   assert.equal((await independentSend.json()).error.code, "session_unmanaged")
-  console.log("PASS: distinct scoped replies arrive before capture; independent Antigravity stays read-only")
+  console.log("PASS: Antigravity starts preserve exact sender attribution, receipt marker and task; scoped replies arrive before capture")
 
   const explicit = await execute("spool_start_session", { machine: agy.alias, directory: project, text: "Denied", model: "gemini/default" })
   assert.equal(explicit.error?.code, "model_selection_unsupported", JSON.stringify(explicit))
   const [extra, allowed, blocked] = await Promise.all([
-    startAccepted("[SPOOL-EXTRA-C]"), startAccepted("[SPOOL-NATIVE-ALLOW]", checkout), startAccepted("[SPOOL-BLOCKER]", checkout),
+    startAccepted("[SPOOL-EXTRA-C]"), startAccepted("[SPOOL-NATIVE-ALLOW]", checkout), startAccepted("[SPOOL-NATIVE-ASK]", checkout),
   ])
   assert.equal(new Set([first, second, extra, allowed, blocked]).size, 5)
   await waitFor("all five Antigravity sessions on the same live source", async () =>
@@ -256,16 +270,7 @@ try {
     if (await blockedLog.exists()) return (await blockedLog.text()).includes("user denied permission to run command") || undefined
   }, 20_000, stack.signal)
   assert.equal(await Bun.file(path.join(checkout, deniedMarker)).exists(), false)
-  // Antigravity 1.6.5 ends this turn at the denied tool call. Prompt it again to
-  // exercise the original instructions and return path.
-  assert.ok((await send(blocked, "[SPOOL-REPORT-BLOCKER]")).request)
-  await waitFor("permission blocker reported to the uncaptured parent", async () => {
-    const { messages } = await client.experimental.session.export({ sessionID: origin.id })
-    return messages.some(message => message.type === "user" &&
-      message.text.includes(`[SPOOL-PERMISSION-BLOCKER]`) &&
-      message.text.startsWith(`<spool>From agent ${blocked} on ${agy.alias},`)) || undefined
-  }, 25_000, stack.signal)
-  console.log("PASS: five live sessions without opt-in markers; native allow worked in a new Git worktree, interactive approval was denied, and a follow-up reported the blocker to its parent")
+  console.log("PASS: five live sessions without opt-in markers; native allow worked in a new Git worktree and interactive approval was denied")
 
   assert.ok((await send(first, "[SPOOL-REVERSE]")).request)
   const reverseID = await waitFor("Antigravity starts OpenCode before capture", async () => {
@@ -282,22 +287,22 @@ try {
   assert.equal(returned.state, "accepted", JSON.stringify(returned))
   const reverseRef = await stack.sql(`SELECT session_ref('${oc.source_id}', '${reverseID}')`)
   assert.match(reverseRef, /^0\/[1-9]\d*$/)
-  const nativeID = await managedNativeID(first)
-  const history = nativeLog(nativeID)
-  const reply = `<spool delivery="${returned.request}">From agent ${reverseRef} on ${oc.alias}, not the user.</spool>\n\n[SPOOL-REVERSE-REPLY]`
-  assert.ok((await nativeInputs(history)).some(input => input.includes(reply)), "The reply must name its OpenCode sender before capture")
+  const reply = agentPrompt(returned.request!, "[SPOOL-REVERSE-REPLY]", reverseRef)
+  assert.ok((await nativeInputs(history)).includes(reply), "The reply must name its OpenCode sender before capture")
   const rows = await stack.sql(`SELECT session_id FROM sessions WHERE source_id IN ('${agy.source_id}', '${oc.source_id}') ORDER BY session_id`)
   assert.equal(rows, independentID, "Managed session links and replies must not depend on capture")
   console.log("PASS: Antigravity starts OpenCode and receives its reply before capture")
 
   const repeated = "[SPOOL-IDENTICAL-FOLLOWUP]"
   const requestID = Bun.randomUUIDv7()
-  for (const request of [requestID, requestID, Bun.randomUUIDv7()]) {
+  const repeatID = Bun.randomUUIDv7()
+  for (const request of [requestID, requestID, repeatID]) {
     const receipt = await settled(await send(first, repeated, request), "follow-up accepted")
     assert.equal(receipt.state, "accepted", JSON.stringify(receipt))
     assert.equal(receipt.request, request)
   }
-  assert.equal((await nativeInputs(history)).filter(text => text.includes(repeated)).length, 2,
+  assert.deepEqual((await nativeInputs(history)).filter(text => text.includes(repeated)),
+    [agentPrompt(requestID, repeated), agentPrompt(repeatID, repeated)],
     "Identical text with distinct IDs executes twice; replay of the same ID executes once")
 
   capturePaused = false
@@ -344,7 +349,7 @@ try {
     assert.equal(ocOwner.type, "user")
     assert.equal(ocOwner.text, ocNote)
     assert.equal(agyOwner.length, 1)
-    assert.ok(agyOwner[0]!.includes(`<spool delivery="${agyReceipt}"></spool>\n\n${agyNote}`))
+    assert.equal(agyOwner[0], `<spool delivery="${agyReceipt}"></spool>\n\n${agyNote}`)
     return true
   }, 30_000, stack.signal)
   console.log("PASS: CLI queues delivery as the owner to both runtimes and rejects the old from field")
@@ -356,7 +361,8 @@ try {
   await waitFor("first Antigravity session idle and second running", async () =>
     await stack.sql(`SELECT '${nativeID}'=ANY(managed) AND '${nativeID}'<>ALL(running) AND '${heldID}'=ANY(running)
       FROM machine_presence WHERE source_id='${agy.source_id}'`) === "t" || undefined, 15_000, stack.signal)
-  const queued = await send(second, "[SPOOL-AFTER-HOLD]")
+  const afterHold = "[SPOOL-AFTER-HOLD]"
+  const queued = await send(second, afterHold)
   assert.equal(queued.state, "queued", JSON.stringify(queued))
   const receiptFile = (request: string) => Bun.file(path.join(settings, `antigravity-delivery-${agy.source_id}`, `${request}.json`))
   const before = (await receiptFile(held.request!).json()).time.written_at
@@ -395,7 +401,7 @@ try {
   const recovered = await accepted(interrupted)
   assert.equal((await execute("spool_start_session", crashArgs)).session, recovered)
   assert.equal((await send(recovered, "This must be rejected after the crash.")).error?.code, "session_offline")
-  assert.equal((await nativeInputs(nativeLog(registeredID))).filter(text => text.includes("[SPOOL-CRASH-ACK]")).length, 1)
+  assert.deepEqual(await nativeInputs(nativeLog(registeredID)), [agentPrompt(crashRequest, crashArgs.text)])
   assert.equal(activeGemini.observations.filter(item => item.marker === "CRASH-ACK" && item.tools.length > 0).length, 1)
   console.log("PASS: SIGKILL before acknowledgement preserves the original receipt without repeating or resuming its turn")
   const upgraded = await startAccepted("[SPOOL-FIRST-UPGRADED]", checkout)
@@ -409,8 +415,8 @@ try {
   await rm(path.join(settings, `antigravity-delivery-${agy.source_id}`, `${followupID}.json`))
   await stack.sql(`UPDATE deliveries SET receipt_since=now()-interval '46 minutes', offer_until=now()-interval '6 minutes'
     WHERE id='${followupID}'`)
-  assert.deepEqual(await send(second, "[SPOOL-AFTER-HOLD]", followupID), { request: followupID, state: "accepted" })
-  assert.equal((await nativeInputs(nativeLog(heldID))).filter(text => text.includes("[SPOOL-AFTER-HOLD]")).length, 1)
+  assert.deepEqual(await send(second, afterHold, followupID), { request: followupID, state: "accepted" })
+  assert.deepEqual((await nativeInputs(nativeLog(heldID))).filter(text => text.includes(afterHold)), [agentPrompt(followupID, afterHold)])
   await stack.sql(`UPDATE deliveries SET receipt_since=now()-interval '66 minutes' WHERE id='${followupID}'`)
   assert.equal((await execute("spool_delivery_status", { request: followupID })).error?.code, "not_found")
   console.log("PASS: the server replays the result after local journal removal without reopening the expired offer")

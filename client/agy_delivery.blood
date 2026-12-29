@@ -225,19 +225,6 @@ priv fn register_agy(runtime: AgyRuntime, config: Config, mut session: AgySessio
     sent is .Sent
 }
 
-priv fn agy_prompt_text(command: Delivery) -> str {
-    if command.from is .Some(sender) {
-        if command.kind == "start" {
-            let reference = if sender.ref is .Some(compact) { compact.clone() }
-                else { "${sender.source}/${escape(sender.session)}" }
-            let text = "If you are blocked or need user input, use the Spool send-message tool to tell $reference what is blocking you and what you need.\n\n${command.text}"
-            return sender_prompt(sender, text, command.id)
-        }
-        return sender_prompt(sender, command.text, command.id)
-    }
-    "<spool delivery=\"${command.id}\"></spool>\n\n${command.text}"
-}
-
 priv fn offer_agy(runtime: AgyRuntime, config: Config, command: Delivery, deadline: u64,
     mut sessions: Vec<AgySession>, mut pending: Map<str, Result>)
     needs { Acp, Native, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
@@ -251,7 +238,7 @@ priv fn offer_agy(runtime: AgyRuntime, config: Config, command: Delivery, deadli
         return
     }
     let work = AgyWork {
-        id: command.id.clone(), text: agy_prompt_text(command), deadline,
+        id: command.id.clone(), text: sender_prompt(command.from, command.text, command.id), deadline,
         receipt: stored ?? AgyReceipt { workspace: "" },
     }
     if work.receipt.submitted {
@@ -481,22 +468,6 @@ priv fn managed_agy_worker(config: Config, source: Source)
     }
     while Acp.stopping() == 0 { std.sys.Clock.sleep(std.time.millis(250)) }
     std.sys.Process.exit(0)
-}
-
-test "Antigravity agent starts tell the agent how to report a blocker" {
-    let command = Delivery {
-        id: "fixture", kind: "start", session: "", text: "Run the check.",
-        from: .Some(Sender { session: "ses_fixture", source: "fixture-source", ref: .Some("2/9001") }),
-        replayed: false, expires_in_ms: 1000, directory: .None, model: .None, model_wait_ms: .None,
-    }
-    let start = agy_prompt_text(command)
-    assert start.contains("From agent 2/9001 on fixture-source, not the user.")
-    assert start.contains("tell 2/9001 what is blocking you and what you need.")
-    assert start.ends_with("Run the check.")
-    command.kind = "message"
-    assert agy_prompt_text(command) == "<spool delivery=\"fixture\">From agent 2/9001 on fixture-source, not the user.</spool>\n\nRun the check."
-    command.from = .None
-    assert agy_prompt_text(command) == "<spool delivery=\"fixture\"></spool>\n\nRun the check."
 }
 
 test "Antigravity stops only on an archive authorization or ownership error" {

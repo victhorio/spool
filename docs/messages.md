@@ -26,10 +26,7 @@ Both runtimes use the requested directory and the destination's permissions.
 Antigravity uses the ACP default model, which can differ from the interactive
 CLI selection. Antigravity starts do not accept `model`. ACP can run repository
 hooks without a trust prompt, so use directories you trust. Spool denies
-interactive permission requests. When an agent starts an Antigravity session,
-Spool instructs it to report blockers to the originating Spool session.
-Antigravity 1.6.5 can end the turn on denial. Send a follow-up if you need a
-blocker report from that session.
+interactive permission requests. Antigravity 1.6.5 can end the turn on denial.
 
 For example, `{"machine":"home","model":"openai/gpt-6.2-sol#low","text":"Run ls ~ and send back the output."}`
 starts one OpenCode session directly on `home`. Omitting `model` uses the
@@ -52,7 +49,8 @@ expires. After the first offer, the follow-up has up to 40 minutes; retries do
 not extend that window. Other requests have ten minutes.
 Agent tasks and follow-ups start with a line such as
 `<spool>From agent 0/39501 on home-m4, not the user.</spool>`.
-Antigravity's opening tag also includes the delivery request ID.
+Antigravity's opening tag also includes the delivery request ID. The original
+task or message follows the closing `</spool>` tag.
 Use `0/39501` to reply. When the address has a live return route, replies can
 arrive before its first capture. An Antigravity start reserves its reply
 address before submitting the first prompt. Owner messages have no agent

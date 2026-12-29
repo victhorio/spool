@@ -138,11 +138,15 @@ priv fn prompt_state(http: u64, server: OpenCode, session_path: str, id: str, de
     if match_prompt(std.json.Cursor.new(history.body).field("data")?, id)? { .Accepted } else { .NotFound }
 }
 
-priv fn sender_prompt(sender: Sender, text: str, delivery_id: str = "") -> str {
-    let address = if sender.ref is .Some(reference) { "$reference on ${sender.source}" }
-        else { "${sender.source}/${escape(sender.session)}" }
+priv fn sender_prompt(from: Option<Sender>, text: str, delivery_id: str = "") -> str {
+    if from.is_none() && delivery_id.is_empty() { return text.clone() }
     let tag = if delivery_id.is_empty() { "<spool>" } else { "<spool delivery=\"$delivery_id\">" }
-    "${tag}From agent $address, not the user.</spool>\n\n$text"
+    if from is .Some(sender) {
+        let address = if sender.ref is .Some(reference) { "$reference on ${sender.source}" }
+            else { "${sender.source}/${escape(sender.session)}" }
+        return "${tag}From agent $address, not the user.</spool>\n\n$text"
+    }
+    "${tag}</spool>\n\n$text"
 }
 
 priv fn execute(local: u64, config: Config, server: OpenCode, command: Delivery, deadline: u64, model_deadline: u64) -> Result
@@ -188,11 +192,7 @@ priv fn execute(local: u64, config: Config, server: OpenCode, command: Delivery,
     } else if command.kind != "message" {
         return uncertain()
     }
-    let text = match command.from {
-        .Some(sender) => sender_prompt(sender, command.text),
-        .None => command.text.clone(),
-    }
-    let payload = std.json.encode(Prompt { id: id.clone(), text })
+    let payload = std.json.encode(Prompt { id: id.clone(), text: sender_prompt(command.from, command.text) })
     let response = request(local, server.endpoint, "POST", "$path/prompt", payload, remaining(deadline)?, 2 * 1024 * 1024)?
     if !success(response.status) { return reject_status(command, response.status)? }
     let queued = std.json.Cursor.new(response.body).field("data")?
@@ -283,10 +283,22 @@ test "sender prompt accepts both poll formats" {
     let new_wire = r#"{"session":"ses_fixture#","source":"home-m4","ref":"2/3950"}"#
     let legacy = std.json.decode<LegacySender>(new_wire)?
     assert legacy.session == "ses_fixture#" && legacy.source == "home-m4"
-    assert sender_prompt(std.json.decode<Sender>(old_wire)?, "Reply.") ==
+    let old_sender: Option<Sender> = .Some(std.json.decode<Sender>(old_wire)?)
+    let new_sender: Option<Sender> = .Some(std.json.decode<Sender>(new_wire)?)
+    assert sender_prompt(old_sender, "Reply.") ==
         "<spool>From agent home-m4/ses_fixture%23, not the user.</spool>\n\nReply."
-    assert sender_prompt(std.json.decode<Sender>(new_wire)?, "Reply.") ==
+    assert sender_prompt(new_sender, "Reply.") ==
         "<spool>From agent 2/3950 on home-m4, not the user.</spool>\n\nReply."
+    assert sender_prompt(old_sender, "Reply.", "fixture") ==
+        "<spool delivery=\"fixture\">From agent home-m4/ses_fixture%23, not the user.</spool>\n\nReply."
+    assert sender_prompt(new_sender, "Reply.", "fixture") ==
+        "<spool delivery=\"fixture\">From agent 2/3950 on home-m4, not the user.</spool>\n\nReply."
+}
+
+test "owner prompts keep the original text and optional receipt marker" {
+    assert sender_prompt(.None, "Run the check.") == "Run the check."
+    assert sender_prompt(.None, "Run the check.", "fixture") ==
+        "<spool delivery=\"fixture\"></spool>\n\nRun the check."
 }
 
 test "a transient OpenCode response does not acknowledge delivery" {
