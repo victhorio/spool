@@ -10,7 +10,7 @@ import { transcriptTool } from "./transcript"
 export async function registerTools(ctx: Plugin.Context, socket: string): Promise<void> {
   const skills = await Promise.all(["searching-sessions", "publishing-artifacts"].map(bundledSkill))
   await ctx.tool.transform((tools) => {
-    tools.namespace({ name: "spool", description: "Search archived sessions, message and start OpenCode sessions on online machines, and publish artifacts." })
+    tools.namespace({ name: "spool", description: "Search archived sessions, message reachable agents, start remote sessions, and publish artifacts." })
     for (const tool of [...retrievalTools(), transcriptTool(), ...artifactTools(), ...messageTools()]) {
       tools.add({
         name: tool.name,

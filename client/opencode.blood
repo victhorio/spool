@@ -86,20 +86,36 @@ priv fn sequence(http: u64, service: OpenCode, id: str) -> Option<u64>
     fail Unavailable {}
 }
 
-priv fn discover(http: u64, config: Config) -> OpenCode needs { Native, std.sys.Fs }
-    fails { Unavailable, std.Malformed, std.json.Bad, std.sys.IoError } {
+priv struct OpenCodeRegistration {
+    endpoint: Endpoint,
+    pid: u64,
+    version: str,
+}
+
+priv fn read_opencode_registration(config: Config) -> OpenCodeRegistration needs { std.sys.Fs }
+    fails { std.json.Bad, std.sys.IoError } {
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(config.registration, 16384)?
     let reg = std.json.Cursor.new(bytes.view_of())
     let endpoint = Endpoint { base: reg.field("url")?.as_str()?, auth: reg.str_or("password", "")?, local: true }
-    if !valid_endpoint(endpoint) { fail Unavailable {} }
-    let reply = request(http, endpoint, "GET", "/api/info", [], 2000, 32768)?
+    OpenCodeRegistration { endpoint, pid: reg.field("pid")?.as_u64()?, version: reg.field("version")?.as_str()? }
+}
+
+priv fn verify_opencode(http: u64, reg: OpenCodeRegistration) -> OpenCode needs { Native }
+    fails { Unavailable, std.Malformed, std.json.Bad } {
+    if reg.pid == 0 || !valid_endpoint(reg.endpoint) { fail Unavailable {} }
+    let reply = request(http, reg.endpoint, "GET", "/api/info", [], 2000, 32768)?
     if !success(reply.status) { fail Unavailable {} }
     let info = std.json.Cursor.new(reply.body)
     let version = info.field("version")?.as_str()?
-    if info.field("pid")?.as_u64()? != reg.field("pid")?.as_u64()? || version != reg.field("version")?.as_str()? {
+    if reg.pid != info.field("pid")?.as_u64()? || version != reg.version {
         fail Unavailable {}
     }
-    OpenCode { endpoint, version }
+    OpenCode { endpoint: reg.endpoint.clone(), version }
+}
+
+priv fn discover(http: u64, config: Config) -> OpenCode needs { Native, std.sys.Fs }
+    fails { Unavailable, std.Malformed, std.json.Bad, std.sys.IoError } {
+    verify_opencode(http, read_opencode_registration(config)?)?
 }
 
 priv fn connect(http: u64, config: Config) -> OpenCode needs { Native, std.sys.Fs, std.sys.Process }

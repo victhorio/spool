@@ -1,0 +1,77 @@
+import { expect, test } from "bun:test"
+import { mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import path from "node:path"
+import { createInterface } from "node:readline"
+import { Readable } from "node:stream"
+
+test("scoped MCP uses runtime identity and can cancel while resolving a reader link", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "spool-agy-mcp-"))
+  const socket = path.join(directory, "spool.sock")
+  const capability = "a".repeat(64)
+  const conversation = "01234567-0000-0000-0000-000000000001"
+  const childConversation = "01234567-0000-0000-0000-000000000002"
+  const reader = "https://spool.example"
+  const statusRequested = Promise.withResolvers<void>()
+  const releaseStatus = Promise.withResolvers<void>()
+  const submissions: unknown[] = []
+  const server = Bun.serve({ unix: socket, async fetch(request) {
+    if (new URL(request.url).pathname === "/local/status") {
+      statusRequested.resolve()
+      await releaseStatus.promise
+      return Response.json({ url: reader })
+    }
+    expect(request.headers.get("authorization")).toBeNull()
+    expect(request.headers.get("spool-agy-capability")).toBe(capability)
+    expect(request.headers.get("spool-agy-conversation")).toBe(conversation)
+    const body = await request.json()
+    submissions.push(body)
+    return Response.json({ request: body.id, state: "queued" })
+  } })
+  const mcp = Bun.spawn([process.execPath, path.join(import.meta.dir, "spool-agy-mcp.ts"), socket], {
+    env: { SPOOL_AGY_CAPABILITY: capability },
+    stdin: "pipe", stdout: "pipe", stderr: "inherit",
+  })
+  const lines = createInterface({ input: Readable.from(mcp.stdout) })
+  const replies = lines[Symbol.asyncIterator]()
+  const next = async () => JSON.parse((await replies.next()).value!)
+  const send = (method: string, id?: number, params?: object) => {
+    mcp.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`)
+    mcp.stdin.flush()
+  }
+  const message = (id: number, session: string, sender = conversation) => send("tools/call", id, {
+    name: "send_message", arguments: { session, text: "Synthetic message" },
+    _meta: { "antigravity.google/conversation_id": sender, "antigravity.google/root_conversation_id": conversation },
+  })
+
+  try {
+    send("initialize", 1, { protocolVersion: "2025-03-26" })
+    expect((await next()).result.protocolVersion).toBe("2025-03-26")
+    message(2, "loopback/ses_target", childConversation)
+    expect(JSON.parse((await next()).result.content[0].text)).toEqual({ error: { code: "sender_unverified" } })
+    expect(submissions).toEqual([])
+
+    message(3, `${reader}/sessions/0/3950`)
+    await statusRequested.promise
+    send("notifications/cancelled", undefined, { requestId: 3 })
+    send("ping", 4)
+    expect(await next()).toMatchObject({ id: 4, result: {} })
+    releaseStatus.resolve()
+
+    message(5, "loopback/ses_target")
+    const accepted = await next()
+    expect(accepted.id).toBe(5)
+    expect(accepted.result.isError).toBe(false)
+    expect(submissions).toEqual([{
+      id: JSON.parse(accepted.result.content[0].text).request,
+      from: conversation, session: "loopback/ses_target", text: "Synthetic message",
+    }])
+  } finally {
+    releaseStatus.resolve()
+    lines.close()
+    mcp.kill()
+    await mcp.exited
+    server.stop(true)
+    await rm(directory, { recursive: true, force: true })
+  }
+})
