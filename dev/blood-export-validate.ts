@@ -14,6 +14,7 @@ import { conversation, conversationLog } from "./antigravity"
 import { testArchive } from "./archive"
 import { command, waitFor } from "./command"
 import { validateManagedDelivery } from "./managed-delivery"
+import { validatePackagedArtifactShare } from "./packaged-artifact-share"
 import { validateSessionRefs } from "./session-refs"
 import { LocalStack } from "./stack"
 import { buildDaemon } from "./spool-client"
@@ -44,6 +45,7 @@ const serverName = `${stack.project}-http`
 const publicHost = "shared.example.invalid"
 const publicOrigin = `https://${publicHost}`
 const readerUrl = "https://reader.example.invalid"
+const previewOrigin = "http://localhost:8099"
 
 function freePort() {
   const listener = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() })
@@ -344,7 +346,7 @@ try {
   const serverEnv = {
     ...pgEnv, ...access.env, PUBLIC_SHARE_ORIGIN: publicOrigin,
     PUBLIC_SHARE_READER_ORIGIN: readerUrl, SPOOL_COMPRESS_DETAILS: "1", ASSETS_DIR: assets, SPOOL_TIMELINE_WORKER: "",
-    ARTIFACT_PREVIEW_ORIGIN: "http://localhost:8099", ARTIFACT_READER_ORIGIN: readerUrl,
+    ARTIFACT_PREVIEW_ORIGIN: previewOrigin, ARTIFACT_READER_ORIGIN: readerUrl,
     PORT: `127.0.0.1:${ingressPort}`, SPOOL_INTERNAL_PORT: `${freePort()}`,
   }
   server = Bun.spawn(imageCommand(["--name", serverName, "--memory", "512m"], serverEnv), {
@@ -772,6 +774,11 @@ try {
   assert.equal(attachment.status, 200)
   assert.deepEqual(new Uint8Array(await attachment.arrayBuffer()), largeImage)
   console.log("PASS packaged ingress rejects revoked and oversized page and attachment uploads before 100 Continue, enforces a shared budget, and serves completed transfers")
+  await validatePackagedArtifactShare(stack, address, {
+    ingress: uploadOrigin, shareOrigin: publicOrigin, previewOrigin, readerOrigin: readerUrl,
+    readerHeaders, source, manifestPath: `/v1/sync/sessions/${session}/manifest`, artifact: documentId,
+    image: { attachmentId: imageAttachment, bytes: largeImage },
+  })
   const writerId = "writer-fixture"
   const writerInfo = `{ "id": "${writerId}", "title": "Writer 雪", "extra":"\\u0000" }`
   const firstOriginal = '{ "id": "a", "type": "user", "text":"verbatim 雪" }'
@@ -945,7 +952,7 @@ try {
   })}`, { headers: readerHeaders, signal: stack.signal })
   assert.equal(largeDetail.status, 200)
   assert.equal(await largeDetail.text(), big.original)
-  const imageBody = await writer.fetch(`/v1/pages/${largeImageId}/content?revision=1`, { signal: stack.signal })
+  const imageBody = await readerCall(uploadOrigin, `/artifacts/${documentId}/pages/${largeImageId}/content?revision=1`)
   assert.equal(imageBody.status, 200)
   assert.deepEqual(new Uint8Array(await imageBody.arrayBuffer()), largeImage)
   assert.equal(await stack.sql(`SELECT count(*) FROM pg_stat_activity
@@ -1051,7 +1058,7 @@ try {
   await command(["docker", "stop", serverName])
   assert.equal(await server.exited, 0)
   await stack.compose("stop", "server")
-  await stack.sql(`UPDATE artifacts SET published_at=now()-interval '3 days' WHERE id='${expiredId}'`)
+  await stack.sql(`UPDATE artifacts SET published_at=now()-interval '3 days' WHERE id IN ('${expiredId}', '${documentId}')`)
   const sweep = await operator("artifact", "sweep", "--dry-run")
   assert.deepEqual(sweep.eligible.map(({ id }: { id: string }) => id), [expiredId])
   const projectorLog = Bun.file(path.join(root, "blood-projector.log"))
@@ -1078,8 +1085,10 @@ try {
   assert(tombstone.expired_at)
   assert.deepEqual(tombstone.pages, [])
   assert.equal((await projected.fetch(`/v1/pages/${expiredPage}`, { signal: stack.signal })).status, 404)
+  assert.equal(await stack.sql(`SELECT count(*) FROM artifact_pages WHERE artifact_id='${documentId}' AND share_token IS NOT NULL`), "1")
+  assert.equal(await stack.sql(`SELECT count(*) FROM artifact_attachments WHERE id='${imageAttachment}'`), "1")
   assert.deepEqual(await operator("artifact", "purge", expiredId), { id: expiredId, deleted: true })
-  console.log("PASS the Bun projector publishes historical evidence; artifact retention removes page content and leaves a tombstone")
+  console.log("PASS the Bun projector publishes historical evidence; retention protects actively shared artifacts and leaves expired tombstones")
 
   // Rehearse restoring the archive and switching writer epochs.
   {

@@ -22,8 +22,8 @@ the host's OpenCode version.
 
 One service hosts the machine API (`/v1/*`), the unauthenticated `/healthz`,
 and the reader behind Cloudflare Access, which the server verifies itself.
-The optional public share hostname serves shared artifacts and their embedded
-images, scoped to the share UUID.
+The optional public share hostname serves one shared page and its bound
+attachments per share UUID.
 The backend runs on Railway and must not depend on a user's computer staying online.
 
 Pushing to `main` deploys production. Run `bun run install-plugin` to update

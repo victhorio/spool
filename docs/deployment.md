@@ -199,14 +199,13 @@ valid certificate for the share hostname: Universal SSL ordinarily covers only
 first-level subdomains of the zone. A name such as `share-spool.example.com`
 works with that coverage.
 
-Set `PUBLIC_SHARE_ORIGIN=https://share.example.net` on the Railway
-service. Spool uses that origin to construct the copied URLs and serves only
-shares and their embedded images on its hostname. Set
-`PUBLIC_SHARE_READER_ORIGIN=https://spool.example.com` so absolute image URLs
-from the private reader work in shared reports. Root-relative Spool image URLs
-work without this variable if the report doesn't set a base URL. Keep the
-original `Host` header intact through the proxies and bypass Cloudflare caching
-for the share hostname so revocation takes effect on the next request.
+Set `PUBLIC_SHARE_ORIGIN=https://share.example.net` on the Railway service.
+Spool uses that origin for public page links and their bound attachments.
+Set `PUBLIC_SHARE_READER_ORIGIN=https://spool.example.com` to preserve
+root-relative links to the private reader in shared HTML. Those links still
+require sign-in. Keep the original `Host` header intact through the proxies
+and bypass Cloudflare caching for the share hostname so revocation takes
+effect on the next request.
 
 When retiring a public hostname without redirects, rotate its share tokens
 to preserve shared status while invalidating the old URLs. Removing DNS alone
@@ -217,11 +216,11 @@ and device enrollment. Public shares, private previews, and reader downloads
 each have their own worker and large response capacity. Configure Cloudflare
 rate limits in addition to these origin limits.
 
-After enabling, create a link for a synthetic artifact. In a signed-out browser
-verify that the report and its embedded images load, `/api/sessions` and
-`/artifacts/<id>/content` on the share hostname return 404, and the report and
-image links return 404 after revocation. The share hostname is distinct so
-scriptable artifact content never runs on the reader's origin.
+After enabling, share a page of a synthetic artifact. In a signed-out browser
+verify that the page and its bound attachments load, and that the share hostname
+returns 404 for `/api/sessions` and private page URLs. Revoke the share and verify
+that its page and attachment URLs return 404. The share hostname is distinct
+so scriptable artifact content never runs on the reader's origin.
 
 ## Verify after deploying
 
