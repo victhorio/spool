@@ -30,26 +30,15 @@ const markdown = new Marked({
   },
 })
 
-// Links to image artifacts, on this reader or as written by agents with its full URL.
-const artifactImage = /^(?:https?:\/\/[^/]+)?\/artifacts\/(art_[a-z0-9]{12})(?:\/content)?$/
-const artifactMarkdown = new Marked({
-  gfm: true,
-  renderer: {
-    html: ({ text }) => escape(text),
-    image: ({ href, text }) => {
-      const match = artifactImage.exec(href)
-      return `<img src="${escape(match ? `/artifacts/${match[1]}/content` : href)}" alt="${escape(text)}">`
-    },
-  },
-})
+export function Markdown({ text }: { text: string }) {
+  return <SanitizedMarkup html={markdown.parse(text, { async: false })} />
+}
 
-/** Sanitized Markdown. Only artifact Markdown shows images. */
-export function Markdown({ text, artifact = false }: { text: string; artifact?: boolean }) {
-  const parser = artifact ? artifactMarkdown : markdown
-  const html = DOMPurify.sanitize(parser.parse(text, { async: false }), {
+export function SanitizedMarkup({ html, images = false }: { html: string; images?: boolean }) {
+  const sanitized = DOMPurify.sanitize(html, {
     USE_PROFILES: { html: true },
     FORBID_TAGS: [
-      ...(artifact ? [] : ["img"]),
+      ...(images ? [] : ["img"]),
       "style",
       "form",
       "input",
@@ -64,7 +53,7 @@ export function Markdown({ text, artifact = false }: { text: string; artifact?: 
     ],
     FORBID_ATTR: ["style"],
   })
-  return <div className="prose" dangerouslySetInnerHTML={{ __html: html }} />
+  return <div className="prose" dangerouslySetInnerHTML={{ __html: sanitized }} />
 }
 
 export function Disclosure({

@@ -1,23 +1,5 @@
 namespace spool_archive
 
-priv shareable service ArtifactReferences {
-    fn names(media: str, text: str) -> str fails { ArchiveError, std.Malformed, std.sys.IoError }
-}
-
-priv layer ArtifactWorker(command: Option<std.sys.Command>): ArtifactReferences needs { std.sys.Process } {
-    fn names(media: str, text: str) -> str fails { ArchiveError, std.Malformed, std.sys.IoError } {
-        if !(media == "text/html" || media == "text/markdown") { return "[]" }
-        let .Some(worker) = command else { fail ArchiveError.Http { status: 503, code: "unavailable" } }
-        let request = "{\"operation\":\"references\",\"media\":\"$media\"}"
-        let names = run_artifact_worker(worker, request, text, ARTIFACT_LIMIT)?
-        try {
-            let cursor = std.json.Cursor.new(names)
-            while cursor.next_elem()? is .Some(value) { let _ = value.as_str()? }
-        } catch { _ => fail ArchiveError.InvalidEvidence }
-        move names
-    }
-}
-
 priv fn write_page_references(connection: u64, artifact: str, page: str, names: str)
     needs { Native } fails { ArchiveError, std.Malformed } {
     Native.clear(query_on(connection, "DELETE FROM artifact_page_attachment_refs WHERE page_id=$1", [page.clone()])?)
@@ -28,4 +10,27 @@ priv fn write_page_references(connection: u64, artifact: str, page: str, names: 
             SELECT json_array_elements_text($3::json)
         )
         """, [artifact.clone(), page.clone(), names.clone()])?)
+}
+
+// The caller selects p and supplies a URL prefix within that same statement.
+priv fn bound_attachment_urls(prefix: str) -> str {
+    """
+    coalesce((SELECT json_agg(json_build_array(bound.name,$prefix || bound.attachment_id))
+        FROM artifact_page_attachments bound
+        WHERE bound.page_id=p.id AND bound.artifact_id=p.artifact_id),'[]'::json)::text
+    """
+}
+
+priv fn bound_attachment_content(page_scope: str, params: [str]) -> (http.ResponseHead, DownloadBody)
+    needs { Native, Database } fails { ArchiveError, std.Malformed } {
+    let result = query("""
+        SELECT bound.name,bound.media_type,file.content
+        FROM ($page_scope) p
+        JOIN artifact_page_attachments bound ON bound.page_id=p.id AND bound.artifact_id=p.artifact_id
+        JOIN artifact_attachments file ON file.id=bound.attachment_id
+        WHERE bound.attachment_id=$2
+        """, params)?
+    defer Native.clear(result)
+    if Native.rows(result) == 0 { fail ArchiveError.Missing }
+    attachment_content(result, 0)?
 }

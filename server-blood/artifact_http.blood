@@ -24,7 +24,7 @@ priv fn artifact_machine_route(route: u32) -> bool {
 }
 
 priv fn artifact_machine_request(req: http.Request, meta: http.RequestMeta, source: str, pairs: [(str, str)]) -> http.Outcome
-    needs { Native, Database, Downloads, ArtifactReferences, std.sys.Random }
+    needs { Native, Database, Downloads, ArtifactWorker, std.sys.Random }
     fails { ArchiveError, std.Malformed, std.Overflow, std.sys.IoError } {
     let route = meta.route_id
     let origin = reader_url(req)? ?? ""

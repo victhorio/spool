@@ -1,8 +1,11 @@
 # Reader
 
-The reader opens to recent HTML artifacts in the [artifact library](artifacts.md#personal-library).
-Choose an artifact to open it. Direct links open the requested artifact and
-start with **All types** if the artifact is not HTML.
+The reader opens to recent artifacts with HTML pages in the [artifact library](artifacts.md#personal-library).
+The artifact link opens its first page. A direct link at
+`/artifacts/{artifact_id}/pages/{page_id}` opens that page and shows its siblings
+in the order they were added. A one-page artifact has no page navigation.
+Search groups matching pages and attachments under the artifact. Open a match
+to read its page or download its file.
 Choose **Sessions** to browse conversations. Sessions are listed recent-first, with
 optional project grouping. You can filter by source and search the archive timeline,
 titles, directories and source labels. A session opens at
@@ -25,20 +28,21 @@ parent, a fork links to its origin, and a parent can show up to eight recent
 archived children.
 In transcripts, HTML is inert, remote images aren't loaded, and Markdown is sanitized.
 The artifact library has searchable Recent, Favorites and Shared views. Star an
-artifact from the list or its page.
+artifact from the list or any of its pages. Shared shows an artifact when at
+least one page has an active public link.
 [Artifact retention](artifacts.md#retention) is automatic. Expired links
 still show the artifact's provenance and link to its original session when
 known. The reader also approves [device
 logins](ingestion.md#device-login), and [messages](messages.md) reachable sessions.
 Independently opened Antigravity sessions and sessions Spool no longer controls
-remain readable without a message box. The owner can also manage [public
-artifact links](artifacts.md#public-links).
+remain readable without a message box. Use **Share** on the selected page to
+create or revoke its [public link](artifacts.md#public-links).
 
 ## Access
 
 On the reader hostname, Cloudflare Access protects the archive; `/v1/*` uses
 machine authentication and `/healthz` is public at the origin. The optional
-public share hostname serves shared artifacts and their embedded images. See
+public share hostname serves shared pages and their bound attachments. See
 [deployment](deployment.md). Railway's origin can be reached without passing
 through Cloudflare, so the server verifies the Access assertion itself on every
 reader request, against the team's signing keys, issuer and the application's

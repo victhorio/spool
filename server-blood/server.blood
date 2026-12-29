@@ -12,8 +12,8 @@ priv const AGENT_READ: u32 = 9
 priv const AGENT_DISCOVER: u32 = 10
 priv const SYNC_INVENTORY: u32 = 11
 priv const SYNC_MANIFEST: u32 = 12
-priv const SHARE_ARTIFACT: u32 = 13
-priv const SHARE_IMAGE: u32 = 14
+priv const SHARE_PAGE: u32 = 13
+priv const SHARE_ATTACHMENT: u32 = 14
 priv const UPLOAD_ADMISSION: u32 = 15
 priv const SYNC_SNAPSHOT: u32 = 16
 priv const READER_HOME: u32 = 17
@@ -34,7 +34,7 @@ priv const ARTIFACT_LIST: u32 = 31
 priv const ARTIFACT_READ: u32 = 32
 priv const READER_ARTIFACT_LIST: u32 = 33
 priv const READER_ARTIFACT_READ: u32 = 34
-priv const READER_ARTIFACT_CONTENT: u32 = 35
+priv const READER_PAGE_CONTENT: u32 = 35
 priv const ARTIFACT_FAVORITE: u32 = 36
 priv const ARTIFACT_OPEN: u32 = 37
 priv const ARTIFACT_SHARE_STATUS: u32 = 38
@@ -52,7 +52,7 @@ priv const OWNER_MESSAGE: u32 = 49
 priv const PREVIEW_LINK: u32 = 50
 priv const PREVIEW_RAW: u32 = 51
 priv const PREVIEW_FRAME: u32 = 52
-priv const PREVIEW_IMAGE: u32 = 53
+priv const PREVIEW_ATTACHMENT: u32 = 53
 priv const DELIVERY_REGISTER: u32 = 54
 priv const DELIVERY_OWNER: u32 = 55
 priv const ARTIFACT_RENAME: u32 = 58
@@ -61,6 +61,10 @@ priv const PAGE_READ: u32 = 60
 priv const PAGE_CONTENT: u32 = 61
 priv const ATTACHMENT_UPLOAD: u32 = 63
 priv const ATTACHMENT_CONTENT: u32 = 64
+priv const READER_PAGE: u32 = 70
+priv const READER_PAGE_SUMMARY: u32 = 71
+priv const READER_PAGE_RENDER: u32 = 72
+priv const READER_ATTACHMENT: u32 = 73
 
 priv layer ArchiveExchange: http.Exchange needs { Downloads, ReaderAccess, PublicShares, ArtifactPreviews, ReaderAssets, DeliveryWaits } {
     fn routes(mut routes: http.RouterBuilder) fails { http.RouteConflict } {
@@ -95,15 +99,16 @@ priv layer ArchiveExchange: http.Exchange needs { Downloads, ReaderAccess, Publi
             if ReaderAssets.enabled() { bind_reader_assets(mut routes)? }
         }
         if PublicShares.enabled() {
-            routes.add_with_plan(.Get, "/a/{token}", SHARE_ARTIFACT, http.BodyPlan.Worker { max_bytes: .Some(0) })?
-            routes.add_with_plan(.Get, "/a/{token}/image/{id}/{proof}", SHARE_IMAGE, http.BodyPlan.Worker { max_bytes: .Some(0) })?
+            let no_body = http.BodyPlan.Worker { max_bytes: .Some(0) }
+            routes.add_with_plan(.Get, "/a/{token}", SHARE_PAGE, no_body)?
+            routes.add_with_plan(.Get, "/a/{token}/attachments/{revision}/{id}", SHARE_ATTACHMENT, no_body)?
         }
         if ArtifactPreviews.origin().is_some() {
             let no_body = http.BodyPlan.Worker { max_bytes: .Some(0) }
-            routes.add_with_plan(.Post, "/api/artifacts/{id}/preview", PREVIEW_LINK, no_body)?
+            routes.add_with_plan(.Post, "/api/artifacts/{id}/pages/{page}/preview", PREVIEW_LINK, no_body)?
             routes.add_with_plan(.Get, "/p/{token}", PREVIEW_RAW, no_body)?
             routes.add_with_plan(.Get, "/p/{token}/frame", PREVIEW_FRAME, no_body)?
-            routes.add_with_plan(.Get, "/p/{token}/image/{id}", PREVIEW_IMAGE, no_body)?
+            routes.add_with_plan(.Get, "/p/{token}/attachments/{id}", PREVIEW_ATTACHMENT, no_body)?
         }
     }
 
@@ -182,8 +187,12 @@ priv layer ArchiveExchange: http.Exchange needs { Downloads, ReaderAccess, Publi
             head.headers.set("strict-transport-security", "max-age=31536000") ?? ()
             let ancestors = if meta.route_id == PREVIEW_FRAME { ArtifactPreviews.reader() ?? "'none'" } else { "'none'" }
             if ancestors == "'none'" { head.headers.set("x-frame-options", "DENY") ?? () }
-            head.headers.set("content-security-policy",
-                "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-downloads; frame-ancestors $ancestors") ?? ()
+            if meta.route_id == SHARE_ATTACHMENT || meta.route_id == PREVIEW_ATTACHMENT {
+                head.headers.set("content-security-policy", "sandbox; frame-ancestors 'none'") ?? ()
+            } else if head.header("content-security-policy").is_none() {
+                head.headers.set("content-security-policy",
+                    "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-downloads; frame-ancestors $ancestors") ?? ()
+            }
             return
         }
         if !reader_route(meta.route_id) { return }
@@ -192,12 +201,14 @@ priv layer ArchiveExchange: http.Exchange needs { Downloads, ReaderAccess, Publi
         }
         head.headers.set("referrer-policy", "no-referrer") ?? ()
         head.headers.set("x-content-type-options", "nosniff") ?? ()
-        let artifact = meta.route_id == READER_ARTIFACT_CONTENT && head.status == 200
+        let artifact = meta.route_id == READER_PAGE_CONTENT && head.status == 200
         head.headers.set("x-frame-options", if artifact { "SAMEORIGIN" } else { "DENY" }) ?? ()
         head.headers.set("cross-origin-resource-policy", "same-origin") ?? ()
         head.headers.set("strict-transport-security", "max-age=31536000") ?? ()
         if artifact {
             head.headers.set("content-security-policy", "frame-ancestors 'self'") ?? ()
+        } else if meta.route_id == READER_ATTACHMENT {
+            head.headers.set("content-security-policy", "sandbox; frame-ancestors 'none'") ?? ()
         } else {
             let frames = if ArtifactPreviews.origin() is .Some(origin) { "'self' $origin" } else { "'self'" }
             head.headers.set("content-security-policy",
@@ -226,13 +237,16 @@ priv fn bind_reader_artifacts(mut routes: http.RouterBuilder, sharing: bool) fai
     let json = http.BodyPlan.Worker { max_bytes: .Some(256) }
     routes.add_with_plan(.Get, "/api/artifacts", READER_ARTIFACT_LIST, empty)?
     routes.add_with_plan(.Get, "/api/artifacts/{id}", READER_ARTIFACT_READ, empty)?
-    routes.add_with_plan(.Get, "/artifacts/{id}/content", READER_ARTIFACT_CONTENT, empty)?
+    routes.add_with_plan(.Get, "/api/artifacts/{id}/pages/{page}", READER_PAGE_SUMMARY, empty)?
+    routes.add_with_plan(.Get, "/api/artifacts/{id}/pages/{page}/render", READER_PAGE_RENDER, empty)?
+    routes.add_with_plan(.Get, "/artifacts/{id}/pages/{page}/content", READER_PAGE_CONTENT, empty)?
+    routes.add_with_plan(.Get, "/artifacts/{id}/attachments/{file}", READER_ATTACHMENT, empty)?
     routes.add_with_plan(.Put, "/api/artifacts/{id}/favorite", ARTIFACT_FAVORITE, json)?
     routes.add_with_plan(.Post, "/api/artifacts/{id}/open", ARTIFACT_OPEN, empty)?
     if sharing {
-        routes.add_with_plan(.Get, "/api/artifacts/{id}/share", ARTIFACT_SHARE_STATUS, empty)?
-        routes.add_with_plan(.Put, "/api/artifacts/{id}/share", ARTIFACT_SHARE_CREATE, empty)?
-        routes.add_with_plan(.Delete, "/api/artifacts/{id}/share", ARTIFACT_SHARE_REVOKE, json)?
+        routes.add_with_plan(.Get, "/api/artifacts/{id}/pages/{page}/share", ARTIFACT_SHARE_STATUS, empty)?
+        routes.add_with_plan(.Put, "/api/artifacts/{id}/pages/{page}/share", ARTIFACT_SHARE_CREATE, empty)?
+        routes.add_with_plan(.Delete, "/api/artifacts/{id}/pages/{page}/share", ARTIFACT_SHARE_REVOKE, json)?
     }
 }
 
@@ -244,12 +258,13 @@ priv fn bind_reader_assets(mut routes: http.RouterBuilder) fails { http.RouteCon
     routes.add_with_plan(.Get, "/device", READER_DEVICE_PAGE, body)?
     routes.add_with_plan(.Get, "/artifacts", READER_ARTIFACTS_PAGE, body)?
     routes.add_with_plan(.Get, "/artifacts/{id}", READER_ARTIFACT_PAGE, body)?
+    routes.add_with_plan(.Get, "/artifacts/{id}/pages/{page}", READER_PAGE, body)?
     routes.add_with_plan(.Get, "/assets/*file", READER_ASSET, body)?
     routes.add_with_plan(.Get, "/favicon.ico", READER_ICON, body)?
 }
 
 priv fn static_reader_route(route: u32) -> bool {
-    route >= READER_HOME && route <= READER_ICON
+    (route >= READER_HOME && route <= READER_ICON) || route == READER_PAGE
 }
 
 priv fn agent_route(route: u32) -> bool { route == AGENT_SEARCH || route == AGENT_READ || route == AGENT_DISCOVER }
@@ -259,19 +274,21 @@ priv fn request_body_limit(meta: http.RequestMeta) -> u64 {
     0
 }
 
-priv fn share_route(route: u32) -> bool { route == SHARE_ARTIFACT || route == SHARE_IMAGE }
-priv fn preview_route(route: u32) -> bool { route >= PREVIEW_RAW && route <= PREVIEW_IMAGE }
+priv fn share_route(route: u32) -> bool { route == SHARE_PAGE || route == SHARE_ATTACHMENT }
+priv fn preview_route(route: u32) -> bool { route >= PREVIEW_RAW && route <= PREVIEW_ATTACHMENT }
 priv fn artifact_host_route(route: u32) -> bool { share_route(route) || preview_route(route) }
 
 priv fn buffered_download_route(route: u32) -> bool {
-    route == READER_ARTIFACT_CONTENT || artifact_host_route(route) || route == MESSAGE_DETAIL || route == READER_SESSION ||
+    route == READER_PAGE_CONTENT || route == READER_PAGE_RENDER || route == READER_ATTACHMENT ||
+        artifact_host_route(route) || route == MESSAGE_DETAIL || route == READER_SESSION ||
         route == READER_LISTING || route == SYNC_MANIFEST || route == PAGE_CONTENT || route == ATTACHMENT_CONTENT
 }
 
 priv fn reader_route(route: u32) -> bool {
     route == READER_EXPORT || route == MESSAGE_DETAIL || route == READER_SESSION || route == READER_LISTING ||
         route == READER_SEARCH || static_reader_route(route) || route == DEVICE_STATUS || route == DEVICE_APPROVE ||
-        route == DEVICE_DENY || route == OWNER_MESSAGE || route == PREVIEW_LINK ||
+        route == DEVICE_DENY || route == OWNER_MESSAGE || route == PREVIEW_LINK || route == READER_PAGE_SUMMARY ||
+        route == READER_PAGE_RENDER || route == READER_ATTACHMENT ||
         (route >= READER_ARTIFACT_LIST && route <= ARTIFACT_SHARE_REVOKE)
 }
 
@@ -279,7 +296,7 @@ priv fn export_route(route: u32) -> bool { route == EXPORT || route == READER_EX
 
 priv layer ArchiveRequests(epoch: u32, compress: bool): http.WorkerHandler
     needs { Native, Database, Downloads, ReaderAccess, PublicShares, ArtifactPreviews, ReaderAssets, std.sys.Random,
-        ArtifactReferences, DeliveryWaits, std.sys.Clock, std.sys.Stdio } {
+        ArtifactWorker, DeliveryWaits, std.sys.Clock, std.sys.Stdio } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         if meta.route_id == HEALTH {
             let probe: Option<u64> = try query("SELECT 1", [])
@@ -330,11 +347,11 @@ priv layer ArchiveRequests(epoch: u32, compress: bool): http.WorkerHandler
 
 priv fn archive_request(req: http.Request, meta: http.RequestMeta, epoch: u32, compress: bool) -> http.Outcome
     needs { Native, Database, Downloads, ReaderAccess, PublicShares, ArtifactPreviews, ReaderAssets, std.sys.Random,
-        ArtifactReferences, DeliveryWaits, std.sys.Clock }
+        ArtifactWorker, DeliveryWaits, std.sys.Clock }
     fails { ArchiveError, std.Malformed, std.Overflow, std.json.Bad, std.sys.IoError } {
     if share_route(meta.route_id) {
         if !(PublicShares.scope(req) is .Share) { fail ArchiveError.Missing }
-        let (head, body) = PublicShares.read(req, meta.route_id == SHARE_IMAGE)?
+        let (head, body) = PublicShares.read(req, meta.route_id == SHARE_ATTACHMENT)?
         return send_buffered(req, meta, move head, move body)?
     }
     if preview_route(meta.route_id) {
@@ -358,10 +375,6 @@ priv fn archive_request(req: http.Request, meta: http.RequestMeta, epoch: u32, c
         return .Reply(json_response(200, device_status(route_param(req, 0)?, decision)?))
     }
     if meta.route_id == ASSIGN_ALIAS { return .Reply(json_response(200, assign_alias(source, json_body(req, DEVICE_BODY)?)?)) }
-    if meta.route_id == PREVIEW_LINK {
-        let url = ArtifactPreviews.issue(route_param(req, 0)?, true)?
-        return .Reply(json_response(201, std.json.encode(PreviewLink { url })))
-    }
     if meta.route_id == ARTIFACT_FAVORITE || meta.route_id == ARTIFACT_OPEN {
         let favorite: Option<bool> = .None
         if meta.route_id == ARTIFACT_FAVORITE {
@@ -377,7 +390,7 @@ priv fn archive_request(req: http.Request, meta: http.RequestMeta, epoch: u32, c
             let input = std.json.decode<RevokeShare>(json_body(req, 256)?) catch { _ => fail ArchiveError.Malformed }
             token = .Some(input.token.clone())
         }
-        return .Reply(json_response(200, PublicShares.manage(route_param(req, 0)?, req.method(), token)?))
+        return .Reply(json_response(200, PublicShares.manage(route_param(req, 0)?, route_param(req, 1)?, req.method(), token)?))
     }
     if static_reader_route(meta.route_id) {
         let asset = req.param(0) ?? ""
@@ -420,15 +433,31 @@ priv fn archive_request(req: http.Request, meta: http.RequestMeta, epoch: u32, c
     let pairs = http.Form.parse(query)
     if artifact_machine_route(meta.route_id) { return artifact_machine_request(req, meta, source, pairs)? }
     if meta.route_id == READER_ARTIFACT_READ {
-        return .Reply(json_response(200, artifact_read(route_param(req, 0)?, pairs, true, PublicShares.enabled())?))
+        return .Reply(json_response(200, reader_artifact_index(route_param(req, 0)?, pairs, PublicShares.enabled())?))
+    }
+    if meta.route_id == READER_PAGE_SUMMARY {
+        if !pairs.is_empty() { fail ArchiveError.Malformed }
+        return .Reply(json_response(200, reader_page_summary(route_param(req, 0)?, route_param(req, 1)?)?))
+    }
+    if meta.route_id == PREVIEW_LINK {
+        let url = ArtifactPreviews.issue(route_param(req, 0)?, route_param(req, 1)?, reader_page_revision(pairs)?, true)?
+        return .Reply(json_response(201, std.json.encode(PreviewLink { url })))
     }
     if meta.route_id == SYNC_INVENTORY { return .Reply(json_response(200, sync_inventory(source, pairs)?)) }
     if meta.route_id == READER_SEARCH {
         let input = search_from_reader(pairs)?
         return .Reply(json_response(200, search_messages(input, .Some(""), .Compact)?))
     }
-    if meta.route_id == READER_ARTIFACT_CONTENT {
-        return reader_artifact_response(req, meta, route_param(req, 0)?)?
+    if meta.route_id == READER_PAGE_CONTENT {
+        return reader_page_content(req, meta, route_param(req, 0)?, route_param(req, 1)?, reader_page_revision(pairs)?)?
+    }
+    if meta.route_id == READER_PAGE_RENDER {
+        let (head, body) = reader_page_render(route_param(req, 0)?, route_param(req, 1)?, reader_page_revision(pairs)?)?
+        return send_buffered(req, meta, move head, move body)?
+    }
+    if meta.route_id == READER_ATTACHMENT {
+        let (head, body) = reader_attachment(route_param(req, 0)?, route_param(req, 1)?)?
+        return send_buffered(req, meta, move head, move body)?
     }
     if export_route(meta.route_id) {
         let head = export_head() catch { _ => fail ArchiveError.Malformed }
@@ -591,8 +620,8 @@ priv fn serve(url: str, port: u16, migrate_at_start: bool) -> u8
     let keys = std.sync.Shared.new(std.sync.Mutex.new(KeyCache {}))
     defer keys.release_mutex()
     let artifact_parser = artifact_worker()
-    let shares = share_settings(artifact_parser)?
-    let preview = preview_settings(artifact_parser)?
+    let shares = share_settings(artifact_parser.is_some())?
+    let preview = preview_settings(artifact_parser.is_some())?
     if (shares.is_some() || preview.is_some()) && access.is_none() { fail ArchiveError.Malformed }
     let preview_host = if preview is .Some(settings) { settings.host.clone() } else { "" }
     if shares is .Some(settings) && settings.host == preview_host { fail ArchiveError.Malformed }
@@ -629,9 +658,9 @@ priv fn serve(url: str, port: u16, migrate_at_start: bool) -> u8
     defer signals.close() ?? ()
     let projector = projector_command()
 
-    provide { ConnectedDatabase(url, idle, false), CloudflareAccess(access, keys), Shares(shares, preview_host),
+    provide { ConnectedDatabase(url, idle, false), CloudflareAccess(access, keys), RunArtifactWorker(artifact_parser), Shares(shares, preview_host),
         Previews(preview), StaticReader(assets), DownloadSlots(active, jobs),
-        ArtifactWorker(artifact_parser), WaitForDeliveries(waits),
+        WaitForDeliveries(waits),
         ArchiveExchange, ArchiveRequests(epoch, compression == "1"), http.Ticker.None, http.SseHub.None, http.PipeLane.None,
         ArchiveWorkerLanes(short, expensive, public_requests, preview_requests) } {
         if !migrate_at_start {

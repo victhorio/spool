@@ -1,0 +1,87 @@
+namespace spool_archive
+
+priv fn reader_artifact_index(id: str, pairs: [(str, str)], sharing: bool) -> str
+    needs { Native, Database } fails { ArchiveError, std.Malformed } {
+    for (name, _) in pairs { if name != "cursor" { fail ArchiveError.Malformed } }
+    let artifact = artifact_index(id, "", optional_param(pairs, "cursor")?)?
+    "{\"artifact\":$artifact,\"sharing\":$sharing}"
+}
+
+priv fn reader_page_summary(artifact: str, page: str) -> str
+    needs { Native, Database } fails { ArchiveError, std.Malformed } {
+    require_page_path(artifact, page)?
+    let result = query("""
+        SELECT json_build_object('page_id',id,'title',title,'type',media_type,
+            'revision',revision::text,'size',size)::text
+        FROM artifact_pages WHERE artifact_id=$1 AND id=$2
+        """, [artifact.clone(), page.clone()])?
+    defer Native.clear(result)
+    if Native.rows(result) == 0 { fail ArchiveError.Missing }
+    required_text(result, 0, 0)?
+}
+
+priv fn reader_page_content(req: http.Request, meta: http.RequestMeta, artifact: str, page: str, revision: str) -> http.Outcome
+    needs { Native, Database, ArtifactPreviews, Downloads } fails { ArchiveError, std.Malformed } {
+    require_page_path(artifact, page)?
+    let preview = ArtifactPreviews.origin().is_some()
+    let result = query("""
+        SELECT media_type,
+            CASE WHEN NOT $4::bool OR media_type NOT IN ('text/html','image/svg+xml') THEN text_content END,
+            binary_content,revision::text
+        FROM artifact_pages WHERE artifact_id=$1 AND id=$2
+        AND ($3='' OR revision=nullif($3,'')::bigint)
+        """, [artifact.clone(), page.clone(), revision.clone(), "$preview"])?
+    defer Native.clear(result)
+    if Native.rows(result) == 0 { fail ArchiveError.Missing }
+    let media = required_text(result, 0, 0)?
+    let active = active_artifact(media)
+    if active && preview {
+        let url = ArtifactPreviews.issue(artifact, page, required_text(result, 0, 3)?, false)?
+        return .Reply(http.Response.with_header(http.Response.status(303), "location", url))
+    }
+    let (head, body) = artifact_content(if active { "text/plain" } else { media.clone() }, result, 0)?
+    send_buffered(req, meta, move head, move body)?
+}
+
+priv fn reader_page_render(artifact: str, page: str, revision: str) -> (http.ResponseHead, DownloadBody)
+    needs { Native, Database, ArtifactWorker } fails { ArchiveError, std.Malformed } {
+    require_page_path(artifact, page)?
+    let expected = page_revision(revision)?
+    let assets = bound_attachment_urls("$4::text")
+    let (text, urls) = {
+        let result = query("""
+            SELECT p.text_content,$assets FROM artifact_pages p
+            WHERE p.artifact_id=$1 AND p.id=$2 AND p.revision=$3::bigint
+                AND p.media_type='text/markdown' AND p.size<=2097152
+            """, [artifact.clone(), page.clone(), "$expected", "/artifacts/$artifact/attachments/"])?
+        defer Native.clear(result)
+        if Native.rows(result) == 0 { fail ArchiveError.Missing }
+        (required_text(result, 0, 0)?, required_text(result, 0, 1)?)
+    }
+    let rendered = ArtifactWorker.markdown(text, urls)?
+    (artifact_head("text/plain")?, .Json([move rendered]))
+}
+
+priv fn reader_attachment(artifact: str, id: str) -> (http.ResponseHead, DownloadBody)
+    needs { Native, Database } fails { ArchiveError, std.Malformed } {
+    if !valid_artifact_id(artifact) || !valid_attachment_id(id) { fail ArchiveError.Missing }
+    let result = query("""
+        SELECT name,media_type,content FROM artifact_attachments WHERE artifact_id=$1 AND id=$2
+        """, [artifact.clone(), id.clone()])?
+    defer Native.clear(result)
+    if Native.rows(result) == 0 { fail ArchiveError.Missing }
+    attachment_content(result, 0)?
+}
+
+priv fn require_page_path(artifact: str, page: str) fails { ArchiveError } {
+    if !valid_artifact_id(artifact) || !valid_page_id(page) { fail ArchiveError.Missing }
+}
+
+priv fn reader_page_revision(pairs: [(str, str)]) -> str fails { ArchiveError } {
+    for (name, _) in pairs { if name != "revision" { fail ArchiveError.Malformed } }
+    if optional_param(pairs, "revision")? is .Some(value) {
+        let revision = page_revision(value)?
+        return "$revision"
+    }
+    ""
+}

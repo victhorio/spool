@@ -87,11 +87,11 @@ priv fn page_receipt(origin: str, artifact: str, id: str, title: str, revision: 
 }
 
 priv fn add_page(artifact: str, raw_title: str, upload: PageUpload, origin: str) -> str
-    needs { Native, Database, std.sys.Random, ArtifactReferences }
+    needs { Native, Database, std.sys.Random, ArtifactWorker }
     fails { ArchiveError, std.Malformed, std.Overflow, std.sys.IoError } {
     if !valid_artifact_id(artifact) { fail ArchiveError.Missing }
     let title = valid_title(raw_title)?
-    let names = ArtifactReferences.names(upload.media, upload.payload)?
+    let names = ArtifactWorker.names(upload.media, upload.payload)?
     let connection = Database.acquire()?
     defer Database.release(connection)
     execute_on(connection, "BEGIN")?
@@ -162,7 +162,7 @@ priv fn parse_page_change(body: str) -> (str, PageChange) fails { ArchiveError }
 }
 
 priv fn update_page(id: str, raw_revision: str, move change: PageChange, origin: str) -> str
-    needs { Native, Database, ArtifactReferences }
+    needs { Native, Database, ArtifactWorker }
     fails { ArchiveError, std.Malformed, std.Overflow, std.sys.IoError } {
     if !valid_page_id(id) { fail ArchiveError.Missing }
     let expected = page_revision(raw_revision)?
@@ -173,7 +173,7 @@ priv fn update_page(id: str, raw_revision: str, move change: PageChange, origin:
         .Replace { title, upload } => (move title, .Some(move upload)),
         .Delete => (.None, .None),
     }
-    let names = if upload is .Some(content) { ArtifactReferences.names(content.media, content.payload)? } else { "[]" }
+    let names = if upload is .Some(content) { ArtifactWorker.names(content.media, content.payload)? } else { "[]" }
     let connection = Database.acquire()?
     defer Database.release(connection)
     execute_on(connection, "BEGIN")?

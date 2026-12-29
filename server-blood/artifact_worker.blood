@@ -1,0 +1,74 @@
+namespace spool_archive
+
+priv shareable service ArtifactWorker {
+    fn names(media: str, text: str) -> str fails { ArchiveError, std.Malformed, std.sys.IoError }
+    fn html(text: str, urls: str, reader: str, frame: bool) -> str fails { ArchiveError }
+    fn markdown(text: str, urls: str) -> str fails { ArchiveError }
+}
+
+priv layer RunArtifactWorker(command: Option<std.sys.Command>): ArtifactWorker needs { std.sys.Process } {
+    fn names(media: str, text: str) -> str fails { ArchiveError, std.Malformed, std.sys.IoError } {
+        if !(media == "text/html" || media == "text/markdown") { return "[]" }
+        let .Some(worker) = command else { fail ArchiveError.Http { status: 503, code: "unavailable" } }
+        let request = "{\"operation\":\"references\",\"media\":\"$media\"}"
+        let names = run_artifact_worker(worker, request, text, ARTIFACT_LIMIT)?
+        try {
+            let cursor = std.json.Cursor.new(names)
+            while cursor.next_elem()? is .Some(value) { let _ = value.as_str()? }
+        } catch { _ => fail ArchiveError.InvalidEvidence }
+        move names
+    }
+
+    fn html(text: str, urls: str, reader: str, frame: bool) -> str fails { ArchiveError } {
+        let reader_link = !reader.is_empty() && (text.contains("<a") || text.contains("<A"))
+        if urls == "[]" && !reader_link && !frame { return text.clone() }
+        let origin = std.json.encode(reader)
+        let header = "{\"operation\":\"render_html\",\"attachments\":$urls,\"reader\":$origin,\"frame\":$frame}"
+        render_artifact(command, header, text)?
+    }
+
+    fn markdown(text: str, urls: str) -> str fails { ArchiveError } {
+        let header = "{\"operation\":\"render_markdown\",\"attachments\":$urls}"
+        render_artifact(command, header, text)?
+    }
+}
+
+priv fn render_artifact(command: Option<std.sys.Command>, header: str, text: str) -> str
+    needs { std.sys.Process } fails { ArchiveError } {
+    let .Some(worker) = command else { fail ArchiveError.Busy }
+    run_artifact_worker(worker, header, text, 2 * ARTIFACT_LIMIT) catch { _ => fail ArchiveError.Busy }
+}
+
+priv fn artifact_worker() -> Option<std.sys.Command> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("SPOOL_SHARE_REWRITER") is .Some(path) {
+        if path.is_empty() { return .None }
+        return .Some(std.sys.command(path))
+    }
+    if !(std.sys.Fs.exists("scripts/share-rewrite.ts") ?? false) { return .None }
+    let command = std.sys.command("bun")
+    std.sys.arg(mut command, "--no-env-file")
+    std.sys.arg(mut command, "scripts/share-rewrite.ts")
+    .Some(move command)
+}
+
+priv fn run_artifact_worker(program: std.sys.Command, header: str, text: str, limit: u64) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, ArchiveError } {
+    let config_line = "$header\n"
+    let timeout: u64 = 5 * 1000 * 1000 * 1000
+    let command = program.clone()
+    command.timeout_ns = timeout
+    command.env = .Some([])
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+    defer std.sys.IoChild.abort(move child)
+    child.write_all(config_line)?
+    child.write_all(text)?
+    child.close_stdin()
+    let output = std.bytes.Bytes.new()
+    while true {
+        let count = child.read_stdout_some(mut output)?
+        if output.len() > limit { fail ArchiveError.InvalidEvidence }
+        if count == 0 { break }
+    }
+    let .Some(.Code { code: 0 }) = child.wait_within(timeout)? else { fail ArchiveError.InvalidEvidence }
+    std.Vec.into_str(std.bytes.Bytes.into_vec(move output))?
+}

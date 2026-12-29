@@ -165,7 +165,9 @@ export function renderHtml(html: string, urls: ReadonlyMap<string, string>, read
 }
 
 export function renderMarkdown(text: string, urls: ReadonlyMap<string, string>): string {
-  return rewriteHtml(markdownHtml(text), (value, name) => {
+  const html = markdownHtml(text)
+  if (!html.includes(" href=") && !html.includes(" src=")) return html
+  return rewriteHtml(html, (value, name) => {
     const attachment = scopedUrl(value, urls)
     if (attachment) return attachment
     if (/%(?![0-9a-f]{2})/i.test(value)) return null

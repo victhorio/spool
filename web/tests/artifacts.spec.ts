@@ -1,37 +1,39 @@
-import { expect, test, type APIRequestContext, type Page } from "@playwright/test"
+import { expect, test, type Page } from "@playwright/test"
 import path from "node:path"
+import { artifactFixtures, png, seedArtifactWalkthrough } from "../../dev/artifact-fixtures"
+import { artifactHref, attachmentHref } from "../src/artifact"
 import { compactSession } from "./session"
 
 const sources: Record<string, { source_id: string; token: string }> = JSON.parse(process.env.SPOOL_WEB_FIXTURES!)
 const screenshots = path.resolve(import.meta.dirname, "../../.local/web-artifacts")
 const origin = new URL(process.env.SPOOL_WEB_URL!).origin
 const previewOrigin = process.env.SPOOL_WEB_PREVIEW_ORIGIN!
-// 1×1 transparent PNG.
-const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64")
+const fixtures = artifactFixtures(process.env.SPOOL_INGEST_URL!, sources.laptop!.token)
+const listRows = (page: Page) => page.getByRole("navigation", { name: "Artifact list" }).locator("a.artifact-row")
 
 async function filterType(page: Page, name: string) {
   await page.getByRole("button", { name: "Filter by content type" }).click()
   await page.getByRole("option", { name, exact: true }).click()
 }
 
-async function publish(request: APIRequestContext, title: string, type: string, body: string | Buffer, session?: string) {
-  const query = new URLSearchParams({ title, ...(session ? { session } : {}) })
-  const response = await request.post(`/v1/artifacts?${query}`, {
-    headers: { authorization: `Bearer ${sources.laptop!.token}`, "content-type": type },
-    data: body,
-  })
-  expect(response.status()).toBe(201)
-  return ((await response.json()) as { artifact: { id: string } }).artifact.id
+async function publishPage(title: string, type: string, body: string | Buffer<ArrayBuffer>, session?: string) {
+  const id = await fixtures.create(title, session)
+  const page = await fixtures.page(id, title, type, body)
+  return { id, page, path: artifactHref(id, page.page_id) }
 }
 
-test("artifacts are listed, searched and shown by type, with links to their sessions", async ({ page, request }) => {
+async function publish(title: string, type: string, body: string | Buffer<ArrayBuffer>, session?: string) {
+  return (await publishPage(title, type, body, session)).id
+}
+
+test("artifacts group page and attachment matches and keep their session links", async ({ page, request }) => {
   await page.route("https://example.com/x.png", (route) => route.fulfill({ contentType: "image/png", body: png }))
-  const image = await publish(request, "Latency chart", "image/png", png)
-  const plan = await publish(request, "Quartz rollout plan", "text/markdown",
-    `# Rollout\n\nShip **quartz** first.\n\n![latency](${origin}/artifacts/${image})\n\n![remote](https://example.com/x.png)\n\n<script>window.spoolInjected = 1</script>`,
-    "ses_paged")
-  const notes = await publish(request, "Raw notes", "text/plain", "line one\n<b>not markup</b>")
-  const standalone = await publish(request, "Standalone diagram", "image/png", png)
+  const plan = await fixtures.create("Quartz rollout plan", "ses_paged")
+  const [image] = await fixtures.upload(plan, [{ name: "latency-chart.png", type: "image/png", body: png }])
+  const rollout = await fixtures.page(plan, "Rollout", "text/markdown",
+    "# Rollout\n\nShip **quartz** first.\n\n![latency](latency-chart.png)\n\n![remote](https://example.com/x.png)\n\n<script>window.spoolInjected = 1</script>")
+  const notes = await publish("Raw notes", "text/plain", "line one\n<b>not markup</b>")
+  const standalone = await publish("Standalone diagram", "image/png", png)
   const visits: string[] = []
   page.on("request", (request) => {
     if (request.method() === "POST" && request.url().endsWith("/open")) visits.push(new URL(request.url()).pathname)
@@ -40,7 +42,7 @@ test("artifacts are listed, searched and shown by type, with links to their sess
   await page.goto("/")
   await filterType(page, "All types")
   const list = page.getByRole("navigation", { name: "Artifact list" })
-  await expect(list.getByRole("link")).toHaveText([/Standalone diagram/, /Raw notes/, /Quartz rollout plan/])
+  await expect(listRows(page)).toHaveText([/Standalone diagram/, /Raw notes/, /Quartz rollout plan/])
   expect(await list.getByRole("link", { name: /Standalone diagram/ }).getAttribute("href")).toBe(`/artifacts/${standalone}`)
   const star = list.getByRole("button", { name: "Favorite Standalone diagram" })
   await star.focus()
@@ -51,23 +53,29 @@ test("artifacts are listed, searched and shown by type, with links to their sess
   await expect(star).toHaveAttribute("aria-pressed", "false")
   await expect(star).toBeFocused()
   await filterType(page, "Images")
-  await expect(list.getByRole("link")).toHaveText([/Standalone diagram/, /Latency chart/])
+  await expect(listRows(page)).toHaveText([/Standalone diagram/])
   await filterType(page, "All types")
-  await expect(list.getByRole("link")).toHaveText([/Standalone diagram/, /Raw notes/, /Quartz rollout plan/])
-  await page.getByRole("textbox", { name: "Find an artifact" }).fill("Latency chart")
-  await expect(list.getByRole("link")).toHaveText([/Latency chart/])
+  await expect(listRows(page)).toHaveText([/Standalone diagram/, /Raw notes/, /Quartz rollout plan/])
+  await page.getByRole("textbox", { name: "Find an artifact" }).fill("latency chart")
+  await expect(listRows(page)).toHaveText([/Quartz rollout plan/])
+  const download = list.getByRole("link", { name: "latency-chart.png" })
+  await expect(download).toHaveAttribute("href", attachmentHref(plan, image!.attachment_id))
+  const saved = page.waitForEvent("download")
+  await download.click()
+  expect((await saved).suggestedFilename()).toBe(image!.name)
   await page.getByRole("textbox", { name: "Find an artifact" }).fill("QUARTZ ship")
-  await expect(list.getByRole("link")).toHaveText([/Quartz rollout plan/])
-  await list.getByRole("link", { name: /Quartz rollout plan/ }).click()
-  await expect(page).toHaveURL(`/artifacts/${plan}`)
+  await expect(listRows(page)).toHaveText([/Quartz rollout plan/])
+  await list.getByRole("link", { name: "Rollout", exact: true }).click()
+  const direct = artifactHref(plan, rollout.page_id)
+  await expect(page).toHaveURL(direct)
 
   const article = page.getByRole("article", { name: "Artifact" })
   await expect(article.getByRole("heading", { name: "Rollout", exact: true })).toBeVisible()
-  await expect(article.getByRole("img", { name: "latency" })).toHaveAttribute("src", `/artifacts/${image}/content`)
+  await expect(article.getByRole("img", { name: "latency" })).toHaveAttribute("src", attachmentHref(plan, image!.attachment_id))
   await expect.poll(() => article.getByRole("img", { name: "latency" }).evaluate((element: HTMLImageElement) => element.naturalWidth)).toBe(1)
   await expect.poll(() => article.getByRole("img", { name: "remote" }).evaluate((element: HTMLImageElement) => element.naturalWidth)).toBe(1)
   await expect.poll(() => visits).toContain(`/api/artifacts/${plan}/open`)
-  expect(visits).not.toContain(`/api/artifacts/${image}/open`)
+  await expect(article.getByRole("navigation", { name: "Artifact pages" })).toHaveCount(0)
   await expect(article.locator("script")).toHaveCount(0)
   expect(await page.evaluate(() => "spoolInjected" in window)).toBe(false)
   await page.screenshot({ path: path.join(screenshots, "spool-artifact-markdown.png") })
@@ -75,7 +83,7 @@ test("artifacts are listed, searched and shown by type, with links to their sess
   await page.goto(`/artifacts/${notes}`)
   await expect(page.locator(".artifact-text")).toHaveText("line one\n<b>not markup</b>")
   await page.goBack()
-  await expect(page).toHaveURL(`/artifacts/${plan}`)
+  await expect(page).toHaveURL(direct)
   const session = await compactSession(request, sources.laptop!.source_id, "ses_paged")
   const openSession = page.getByRole("link", { name: "Open session" })
   await expect(openSession).toHaveAttribute("href", `/sessions/${session}`)
@@ -85,13 +93,13 @@ test("artifacts are listed, searched and shown by type, with links to their sess
 })
 
 test("content type filters the whole library and stays in effect across views and searches", async ({ page, request }) => {
-  const older = await publish(request, "Tidal report", "text/html", "<h1>Morning</h1>")
-  await publish(request, "Tidal notes", "text/plain", "Current")
-  const newer = await publish(request, "Tidal forecast", "text/html", "<h1>Evening</h1>")
-  await publish(request, "Tidal plan", "text/markdown", "# Plan")
-  await publish(request, "Wind forecast", "text/html", "<h1>Wind</h1>")
+  const older = await publish("Tidal report", "text/html", "<h1>Morning</h1>")
+  await publish("Tidal notes", "text/plain", "Current")
+  const newer = await publishPage("Tidal forecast", "text/html", "<h1>Evening</h1>")
+  await publish("Tidal plan", "text/markdown", "# Plan")
+  await publish("Wind forecast", "text/html", "<h1>Wind</h1>")
   const favorite = `/api/artifacts/${older}/favorite`
-  const link = `/api/artifacts/${newer}/share`
+  const link = `/api${newer.path}/share`
   await expect(await request.put(favorite, { data: { favorite: true } })).toBeOK()
   const shared = await request.put(link)
   await expect(shared).toBeOK()
@@ -105,7 +113,7 @@ test("content type filters the whole library and stays in effect across views an
   await page.goto(`/artifacts/${older}`)
   const search = page.getByRole("textbox", { name: "Find an artifact" })
   const list = page.getByRole("navigation", { name: "Artifact list" })
-  const rows = list.getByRole("link")
+  const rows = listRows(page)
   await expect(list.getByRole("link", { name: /Tidal report/ })).toBeVisible()
   await expect(list.getByRole("link", { name: /Tidal notes/ })).toHaveCount(0)
   await expect(search).toHaveAttribute("placeholder", "Search HTML")
@@ -136,14 +144,15 @@ test("content type filters the whole library and stays in effect across views an
   await expect(await request.delete(link, { data: { token: share.token } })).toBeOK()
 })
 
-test("HTML artifacts can load image artifacts and remote resources", async ({ page, request }) => {
-  const image = await publish(request, "Probe image", "image/png", png)
+test("HTML previews can load bound attachments and remote resources", async ({ page, request }) => {
+  const probe = await fixtures.create("Probe")
+  await fixtures.upload(probe, [{ name: "probe.png", type: "image/png", body: png }])
   await page.route("https://cdn.example.com/**", (route) => route.request().url().endsWith(".js")
     ? route.fulfill({ contentType: "text/javascript", body: "window.cdnLoaded = true" })
     : route.fulfill({ contentType: "image/png", body: png }))
   const html = `<!doctype html><title>Probe</title><h1>Probe</h1><p id="result">waiting</p>
 <a href="/sessions/ses_paged" target="_blank">Related session</a>
-<img id="artifact" src="${origin}/artifacts/${image}/content" alt="">
+<img id="artifact" src="probe.png" alt="">
 <img id="remote" src="https://cdn.example.com/chart.png" alt="">
 <script src="https://cdn.example.com/lib.js"></script>
 <script>
@@ -152,7 +161,8 @@ test("HTML artifacts can load image artifacts and remote resources", async ({ pa
     document.getElementById("result").textContent = [window.cdnLoaded, loaded("artifact"), loaded("remote")].join(" ")
   })
 </script>`
-  const probe = await publish(request, "Probe", "text/html", html)
+  const published = await fixtures.page(probe, "Probe", "text/html", html)
+  const content = `${artifactHref(probe, published.page_id)}/content`
   const visit = page.waitForResponse(response => response.url().endsWith(`/api/artifacts/${probe}/open`) && response.status() === 204)
   await page.goto(`/artifacts/${probe}`)
   const frame = page.locator("iframe.artifact-frame")
@@ -167,8 +177,10 @@ test("HTML artifacts can load image artifacts and remote resources", async ({ pa
   const bar = await header.boundingBox()
   expect(bounds?.width).toBe(bar?.width)
   expect(bounds!.height).toBeGreaterThan(970)
-  expect(bounds!.y).toBe(bar!.y + bar!.height)
-  await expect(header.getByRole("link", { name: "Open in new tab" })).toHaveAttribute("href", `/artifacts/${probe}/content`)
+  const attachments = await page.locator(".artifact-index-actions").boundingBox()
+  expect(attachments!.y).toBe(bar!.y + bar!.height)
+  expect(bounds!.y).toBe(attachments!.y + attachments!.height)
+  await expect(header.getByRole("link", { name: "Open in new tab" })).toHaveAttribute("href", content)
   await header.getByRole("button", { name: "Artifact details" }).hover()
   await expect(page.getByRole("tooltip")).toContainText("HTML · laptop")
   await frame.hover()
@@ -181,32 +193,67 @@ test("HTML artifacts can load image artifacts and remote resources", async ({ pa
   await expect(page.getByRole("button", { name: "Show artifacts" })).toBeVisible()
   expect((await frame.boundingBox())?.width).toBe(1440)
 
-  await page.goto(`/artifacts/${probe}/content`)
+  await page.goto(content)
   expect(new URL(page.url()).origin).toBe(previewOrigin)
   await expect(page.locator("#result")).toHaveText("true true true")
   expect((await request.get(`${previewOrigin}/api/sessions`)).status()).toBe(404)
-  expect((await request.put(`/v1/artifacts/${probe}?revision=1`, {
-    headers: { authorization: `Bearer ${sources.laptop!.token}`, "content-type": "text/html" },
-    data: "<h1>Updated</h1>",
-  })).status()).toBe(200)
+  await fixtures.replace(published, "text/html", "<h1>Updated</h1>")
   expect((await request.get(preview.href)).status()).toBe(404)
 })
 
-test("raw SVG opens on the preview site", async ({ page, request }) => {
-  const svg = await publish(request, "Diagram", "image/svg+xml",
+test("raw SVG opens on the preview site", async ({ page }) => {
+  const svg = await publishPage("Diagram", "image/svg+xml",
     '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><title>Diagram</title></svg>')
-  await page.goto(`/artifacts/${svg}`)
+  await page.goto(`/artifacts/${svg.id}`)
   const image = page.getByRole("img", { name: "Diagram" })
   await expect.poll(() => image.evaluate((element: HTMLImageElement) => element.naturalWidth)).toBe(20)
-  const raw = await page.goto(`/artifacts/${svg}/content`)
+  const raw = await page.goto(`${svg.path}/content`)
   expect(new URL(page.url()).origin).toBe(previewOrigin)
   expect(raw?.headers()["content-type"]).toContain("image/svg+xml")
   expect(raw?.headers()["content-security-policy"]).toContain("sandbox")
 })
 
-test("favorites work from the keyboard and remain independent of sharing on desktop and mobile", async ({ page, request }) => {
+test("an HTML preview retries after its grant becomes stale before loading", async ({ page }) => {
+  const { page: initial, path: direct } = await publishPage("Replace preview", "text/html", "<h1>Before the edit</h1>")
+  const stale = page.waitForResponse(response => response.url().startsWith(`${previewOrigin}/p/`) &&
+    response.url().endsWith("/frame") && response.status() === 404)
+  await page.route(`${previewOrigin}/p/*/frame`, async route => {
+    await fixtures.replace(initial, "text/html", "<h1>After the edit</h1>")
+    await route.continue()
+  }, { times: 1 })
+  await page.goto(direct)
+  await stale
+  await expect(page.getByRole("alert")).toContainText("Couldn’t load this page.")
+  await page.getByRole("button", { name: "Try again" }).click()
+  await expect(page.frameLocator(".artifact-frame").getByRole("heading", { name: "After the edit" })).toBeVisible()
+})
+
+test("sibling navigation keeps the library filter and the artifact root opens the current first page", async ({ page }) => {
+  const id = await fixtures.create("Changing first page")
+  const first = await fixtures.page(id, "First", "text/html", "<h1>First body</h1>")
+  const second = await fixtures.page(id, "Second", "text/markdown", "# Second body")
+  const root = artifactHref(id)
+  const search = page.getByRole("textbox", { name: "Find an artifact" })
+  await page.goto(root)
+  await expect(page.frameLocator(".artifact-frame").getByRole("heading", { name: "First body" })).toBeVisible()
+  await expect(search).toHaveAttribute("placeholder", "Search HTML")
+  await page.getByRole("navigation", { name: "Artifact pages" }).getByRole("link", { name: "Second" }).click()
+  await expect(page).toHaveURL(artifactHref(id, second.page_id))
+  await expect(page.getByRole("heading", { name: "Second body" })).toBeVisible()
+  await expect(search).toHaveAttribute("placeholder", "Search HTML")
+
+  await fixtures.remove(first)
+  await page.goBack()
+  await expect(page).toHaveURL(root)
+  await expect(page.getByRole("heading", { name: "Second body" })).toBeVisible()
+  await expect(page.getByRole("navigation", { name: "Artifact pages" })).toHaveCount(0)
+  await page.goto(artifactHref(id, first.page_id))
+  await expect(page.getByRole("alert")).toContainText("This page is no longer in the artifact.")
+})
+
+test("favorites work from the keyboard and remain independent of sharing on desktop and mobile", async ({ page }) => {
   const title = "Onboarding checklist"
-  const id = await publish(request, title, "text/markdown", "# Welcome\n\nReview the walkthrough and launch notes.", "ses_paged")
+  const id = await publish(title, "text/markdown", "# Welcome\n\nReview the walkthrough and launch notes.", "ses_paged")
   await page.goto("/artifacts")
   await filterType(page, "All types")
   const list = page.getByRole("navigation", { name: "Artifact list" })
@@ -218,11 +265,11 @@ test("favorites work from the keyboard and remain independent of sharing on desk
   await expect(favorite(list)).toHaveAttribute("aria-pressed", "true")
   await expect(favorite(list)).toBeFocused()
   await view.getByRole("button", { name: "Favorites" }).click()
-  await expect(list.getByRole("link")).toHaveText([/Onboarding checklist/])
+  await expect(listRows(page)).toHaveText([/Onboarding checklist/])
   await expect(page.getByText("Choose an artifact")).toBeVisible()
   await page.getByRole("textbox", { name: "Find an artifact" }).fill("launch walkthrough")
-  await expect(list.getByRole("link")).toHaveText([/Onboarding checklist/])
-  await list.getByRole("link", { name: /Onboarding checklist/ }).click()
+  await expect(listRows(page)).toHaveText([/Onboarding checklist/])
+  await listRows(page).click()
   await expect(page).toHaveURL(`/artifacts/${id}`)
   await expect(page.getByRole("heading", { name: "Welcome" })).toBeVisible()
   await expect(page.getByRole("heading", { name: title })).toHaveCount(1)
@@ -249,9 +296,9 @@ test("favorites work from the keyboard and remain independent of sharing on desk
   await expect(list.getByText("Star an artifact to keep it in Favorites.")).toBeVisible()
 })
 
-test("home lists recent HTML without opening anything, including on Back", async ({ page, request }) => {
-  const id = await publish(request, "Home report", "text/html", "<h1>Report</h1>")
-  await publish(request, "Home notes", "text/plain", "Notes")
+test("home lists recent HTML without opening anything, including on Back", async ({ page }) => {
+  const id = await publish("Home report", "text/html", "<h1>Report</h1>")
+  await publish("Home notes", "text/plain", "Notes")
   const details: string[] = []
   page.on("request", request => {
     if (request.url().includes("/api/artifacts/")) details.push(request.url())
@@ -269,8 +316,8 @@ test("home lists recent HTML without opening anything, including on Back", async
   await expect(page.getByText("Choose an artifact")).toBeVisible()
 })
 
-test("direct links use one list request and respect a filter chosen before metadata arrives", async ({ page, request }) => {
-  const id = await publish(request, "Delayed notes", "text/plain", "Notes loaded")
+test("direct links use one list request and respect a filter chosen before metadata arrives", async ({ page }) => {
+  const id = await publish("Delayed notes", "text/plain", "Notes loaded")
   const filters: (string | null)[] = []
   page.on("request", request => {
     const url = new URL(request.url())
@@ -298,8 +345,8 @@ test("direct links use one list request and respect a filter chosen before metad
   await expect(page.getByRole("textbox")).toHaveAttribute("placeholder", "Search Markdown")
 })
 
-test("retrying metadata replaces the HTML fallback with the linked artifact's default", async ({ page, request }) => {
-  const id = await publish(request, "Retry notes", "text/plain", "Recovered notes")
+test("retrying metadata replaces the HTML fallback with the linked artifact's default", async ({ page }) => {
+  const id = await publish("Retry notes", "text/plain", "Recovered notes")
   await page.route(`**/api/artifacts/${id}`, route => route.fulfill({ status: 503 }), { times: 1 })
   await page.goto(`/artifacts/${id}`)
   const list = page.getByRole("navigation", { name: "Artifact list" })
@@ -316,9 +363,9 @@ test("retrying metadata replaces the HTML fallback with the linked artifact's de
 
 test("favorite and share writes refresh a library reopened while the writes are pending", async ({ page, request }) => {
   const title = "Library write in flight"
-  const id = await publish(request, title, "text/plain", "Open the library again.")
+  const { id, path } = await publishPage(title, "text/plain", "Open the library again.")
   const favoritePath = `/api/artifacts/${id}/favorite`
-  const sharePath = `/api/artifacts/${id}/share`
+  const sharePath = `/api${path}/share`
   const favoriteWrite = Promise.withResolvers<void>()
   const shareWrite = Promise.withResolvers<void>()
   for (const [path, write] of [[favoritePath, favoriteWrite], [sharePath, shareWrite]] as const) {
@@ -363,8 +410,8 @@ test("favorite and share writes refresh a library reopened while the writes are 
 
 test("fresh search and pagination update both stars after another reader changes a favorite", async ({ page, request }) => {
   const title = "Handoff fixture older report"
-  const id = await publish(request, title, "text/plain", "Older report")
-  await publish(request, "Handoff fixture newer report", "text/plain", "Newer report")
+  const id = await publish(title, "text/plain", "Older report")
+  await publish("Handoff fixture newer report", "text/plain", "Newer report")
   await page.route(/\/api\/artifacts\?/, (route) => {
     const url = new URL(route.request().url())
     if (url.searchParams.get("q") !== "Handoff fixture") return route.continue()
@@ -382,14 +429,14 @@ test("fresh search and pagination update both stars after another reader changes
   await expect(detailStar).toHaveAttribute("aria-pressed", "true")
   expect((await request.put(`/api/artifacts/${id}/favorite`, { data: { favorite: false } })).status()).toBe(204)
   await search.fill("Handoff fixture")
-  await expect(list.getByRole("link")).toHaveText([/newer report/])
+  await expect(listRows(page)).toHaveText([/newer report/])
   await list.getByRole("button", { name: "Load more artifacts" }).click()
   await expect(rowStar).toHaveAttribute("aria-pressed", "false")
   await expect(detailStar).toHaveAttribute("aria-pressed", "false")
 
   expect((await request.put(`/api/artifacts/${id}/favorite`, { data: { favorite: true } })).status()).toBe(204)
   await search.fill(title)
-  await expect(list.getByRole("link")).toHaveText([/older report/])
+  await expect(listRows(page)).toHaveText([/older report/])
   await expect(rowStar).toHaveAttribute("aria-pressed", "true")
   await expect(detailStar).toHaveAttribute("aria-pressed", "true")
   await detailStar.click()
@@ -398,19 +445,19 @@ test("fresh search and pagination update both stars after another reader changes
 
 test("private reader records a successful visible visit and ignores raw, missing and expired content", async ({ page, request }) => {
   const title = "Visit tracking example"
-  const id = await publish(request, title, "text/plain", "Track the reader visit.")
+  const { id, path: direct } = await publishPage(title, "text/plain", "Track the reader visit.")
   const visits: string[] = []
   page.on("request", (request) => {
     if (request.method() === "POST" && request.url().endsWith("/open")) visits.push(new URL(request.url()).pathname)
   })
-  await page.goto(`/artifacts/${id}/content`)
+  await page.goto(`${direct}/content`)
   await expect(page.getByText("Track the reader visit.")).toBeVisible()
   expect(visits).toEqual([])
 
-  const contentRoute = `**/artifacts/${id}/content`
+  const contentRoute = `**${direct}/content?*`
   await page.route(contentRoute, (route) => route.fulfill({ status: 503 }))
   await page.goto(`/artifacts/${id}`)
-  await expect(page.getByRole("alert")).toContainText("Couldn’t load the archive.")
+  await expect(page.getByRole("alert")).toContainText("Couldn’t load this page.")
   expect(visits).toEqual([])
   await page.unroute(contentRoute)
 
@@ -445,12 +492,12 @@ test("private reader records a successful visible visit and ignores raw, missing
   await expect(article.getByText("Removed payload")).toHaveCount(0)
   await page.screenshot({ path: path.join(screenshots, "spool-artifact-expired.png") })
   expect(visits).toEqual([`/api/artifacts/${id}/open`])
-  const missing = await request.get("/artifacts/art_aaaaaaaaaaaa/content")
+  const missing = await request.get("/artifacts/art_aaaaaaaaaaaa/pages/page_aaaaaaaaaaaa/content")
   expect(missing.status()).toBe(404)
 })
 
-test("a transient visit write retries in the visible reader without recording twice", async ({ page, request }) => {
-  const id = await publish(request, "Visit retry example", "text/plain", "Retry this reader visit.")
+test("a transient visit write retries in the visible reader without recording twice", async ({ page }) => {
+  const id = await publish("Visit retry example", "text/plain", "Retry this reader visit.")
   const path = `/api/artifacts/${id}/open`
   let writes = 0
   await page.clock.install()
@@ -472,9 +519,9 @@ test("a transient visit write retries in the visible reader without recording tw
   expect(writes).toBe(2)
 })
 
-test("a visit retry waits while hidden and is canceled when the reader changes artifacts", async ({ page, request }) => {
-  const id = await publish(request, "Abandoned visit retry", "text/plain", "Leave before retrying.")
-  const other = await publish(request, "Another artifact", "text/plain", "Keep reading here.")
+test("a visit retry waits while hidden and is canceled when the reader changes artifacts", async ({ page }) => {
+  const id = await publish("Abandoned visit retry", "text/plain", "Leave before retrying.")
+  const other = await publish("Another artifact", "text/plain", "Keep reading here.")
   const path = `/api/artifacts/${id}/open`
   let writes = 0
   await page.clock.install()
@@ -503,31 +550,80 @@ test("a visit retry waits while hidden and is canceled when the reader changes a
   expect(writes).toBe(1)
 })
 
-test("share a report with its images and revoke all access through the link", async ({ page, request, browser }) => {
-  const readerOrigin = process.env.SPOOL_WEB_READER_ORIGIN!
-  const images = await Promise.all(Array.from({ length: 8 }, (_, n) => publish(request, `Report image ${n}`, "image/png", png)))
-  const unrelated = await publish(request, "Unrelated image", "image/png", png)
-  const screenshot = (image: string) => `${readerOrigin}/artifacts/${image}/content`
-  const id = await publish(request, "Shared report", "text/html", `<!doctype html>
-    <h1>Shared report</h1>
+test("returning to a sibling waits for the current body before recording a visit", async ({ page }) => {
+  const id = await fixtures.create("Sibling visit readiness")
+  const first = await fixtures.page(id, "Alpha", "text/plain", "Loaded alpha")
+  const second = await fixtures.page(id, "Beta", "text/plain", "Loaded beta")
+  const direct = artifactHref(id, first.page_id)
+  const beta = artifactHref(id, second.page_id)
+  const release = Promise.withResolvers<void>()
+  let visits = 0
+  page.on("request", request => {
+    if (request.method() === "POST" && request.url().endsWith(`/api/artifacts/${id}/open`)) visits++
+  })
+  await page.addInitScript(() => {
+    Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true })
+  })
+  await page.clock.install()
+  await page.goto(direct)
+  await expect(page.getByText("Loaded alpha")).toBeVisible()
+  for (const href of [beta, direct]) {
+    await page.route(`**${href}/content?*`, async route => {
+      await release.promise
+      await route.continue()
+    })
+  }
+  try {
+    await page.getByRole("link", { name: "Beta", exact: true }).click()
+    await expect(page).toHaveURL(beta)
+    await page.goBack()
+    await expect(page).toHaveURL(direct)
+    await expect(page.getByRole("status")).toContainText("Opening page…")
+    await page.evaluate(() => {
+      Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true })
+      document.dispatchEvent(new Event("visibilitychange"))
+    })
+    await page.clock.fastForward(100)
+    expect(visits).toBe(0)
+  } finally {
+    release.resolve()
+  }
+  await expect(page.getByText("Loaded alpha")).toBeVisible()
+  await expect.poll(() => visits).toBe(1)
+})
+
+test("HTML shares expose one live page and its bound attachments", async ({ page, request, browser }) => {
+  const id = await fixtures.create("Shared report")
+  const [image, siblingFile, unbound] = await fixtures.upload(id, [
+    { name: "result.png", type: "image/png", body: png },
+    { name: "sibling-only.png", type: "image/png", body: png },
+    { name: "unbound.png", type: "image/png", body: png },
+  ])
+  const other = await fixtures.create("Unrelated artifact")
+  const [foreign] = await fixtures.upload(other, [{ name: image!.name, type: "image/png", body: png }])
+  const sharedPage = await fixtures.page(id, "Summary", "text/html", `<!doctype html>
+    <h1>Release summary</h1>
     <p id="result">Waiting</p>
-    ${images.map((image, n) => `
-      <a href="${screenshot(image)}" target="_blank"><img src="${screenshot(image)}" alt="Screenshot ${n}"></a>`).join("")}
+    <a href="result.png"><img src="./result.png" alt="Screenshot"></a>
     <picture>
-      <source srcset="/artifacts/${images[0]}/content 1x, /artifacts/${images[0]}/content?density=2 2x">
-      <img src="/artifacts/${images[1]}/content" alt="Responsive image">
+      <source srcset="result.png 1x, result.png?density=2 2x">
+      <img src="result.png" alt="Responsive image">
     </picture>
-    <a id="unrelated" href="${screenshot(unrelated)}">Unrelated image</a>
-    <a id="other-origin" href="https://other.example/artifacts/${images[0]}/content">Other site</a>
+    <a id="late" href="late.png">Late attachment</a>
+    <a id="other-origin" href="https://example.invalid/result.png">Other site</a>
     <script>
       try { localStorage.setItem("probe", "yes"); }
       catch { document.querySelector("#result").textContent = "Running in an isolated origin"; }
     </script>`)
+  const direct = artifactHref(id, sharedPage.page_id)
+  const shareEndpoint = `/api${direct}/share`
+  const sibling = await fixtures.page(id, "Private notes", "text/markdown", "## Internal details\n\n![Private](sibling-only.png)")
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"])
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.goto(`/artifacts/${id}`)
+  await page.goto(direct)
   const share = page.getByRole("button", { name: "Share", exact: true })
   const dialog = page.getByRole("dialog")
+  expect((await request.head(shareEndpoint)).status()).toBe(200)
   await share.click()
   await expect(dialog.getByText("Private", { exact: true })).toBeVisible()
   await dialog.getByRole("button", { name: "Create public link" }).click()
@@ -537,43 +633,64 @@ test("share a report with its images and revoke all access through the link", as
   const url = await page.evaluate(() => navigator.clipboard.readText())
   expect(new URL(url).origin).toBe(process.env.SPOOL_WEB_SHARE_ORIGIN)
   expect(new URL(url).pathname).toMatch(/^\/a\/[a-f0-9-]{36}$/)
+  const existing = await (await request.put(shareEndpoint)).json()
+  expect(existing.share.url).toBe(url)
   await expect(dialog.getByRole("link", { name: "Open link" })).toHaveAttribute("href", url)
   await dialog.screenshot({ path: path.join(screenshots, "spool-artifact-share.png") })
 
   const guest = await browser.newContext({ extraHTTPHeaders: {} })
   try {
     const raw = await guest.newPage()
+    const later = await fixtures.page(id, "Added later", "text/plain", "Later private page")
     const response = await raw.goto(url)
     expect(response?.status()).toBe(200)
     expect(response?.headers()["cache-control"]).toBe("no-store")
-    await expect(raw.getByRole("heading", { name: "Shared report" })).toBeVisible()
+    await expect(raw.getByRole("heading", { name: "Release summary" })).toBeVisible()
     await expect(raw.locator("#result")).toHaveText("Running in an isolated origin")
+    await expect(raw.getByRole("navigation", { name: "Artifact pages" })).toHaveCount(0)
+    await expect(raw.getByText(sibling.title)).toHaveCount(0)
+    await expect(raw.getByText(later.title)).toHaveCount(0)
     await expect.poll(() => raw.locator("img").evaluateAll((elements: HTMLImageElement[]) =>
       elements.filter((image) => image.naturalWidth === 1).length,
-    )).toBe(9)
-    const imageURL = await raw.getByRole("img", { name: "Screenshot 0", exact: true }).getAttribute("src")
-    const imageLink = new URL(imageURL!)
-    expect(imageLink.origin).toBe(new URL(url).origin)
-    expect(imageLink.pathname).toMatch(new RegExp(`^${new URL(url).pathname}/image/${images[0]}/[A-Za-z0-9_-]{43}$`))
-    await expect(raw.getByRole("link", { name: "Screenshot 0", exact: true })).toHaveAttribute("href", imageURL!)
-    const opened = await guest.request.get(imageURL!)
+    )).toBe(2)
+    const imageURL = `${url}/attachments/${sharedPage.revision}/${image!.attachment_id}`
+    await expect(raw.getByRole("img", { name: "Screenshot", exact: true })).toHaveAttribute("src", imageURL)
+    await expect(raw.getByRole("link", { name: "Screenshot", exact: true })).toHaveAttribute("href", imageURL)
+    const opened = await guest.request.get(imageURL)
     expect(opened.status()).toBe(200)
     expect(opened.headers()["cache-control"]).toBe("no-store")
+    expect(opened.headers()["content-disposition"]).toMatch(/^attachment/)
+    expect(opened.headers()["x-content-type-options"]).toBe("nosniff")
     expect(await opened.body()).toEqual(png)
     const responsive = await raw.getByRole("img", { name: "Responsive image" }).evaluate((image: HTMLImageElement) => image.currentSrc)
-    expect(responsive).toContain(`${url}/image/${images[0]}/`)
-    await expect(raw.locator("#unrelated")).toHaveAttribute("href", screenshot(unrelated))
-    await expect(raw.locator("#other-origin")).toHaveAttribute("href", `https://other.example/artifacts/${images[0]}/content`)
-    expect((await guest.request.get(imageURL!.replace(images[0]!, unrelated))).status()).toBe(404)
-    expect((await guest.request.get(`${new URL(url).origin}/artifacts/${images[0]}/content`)).status()).toBe(404)
-    expect((await guest.request.get(`${new URL(url).origin}/api/artifacts/art_aaaaaaaaaaaa`)).status()).toBe(404)
+    expect(responsive).toContain(imageURL)
+    await expect(raw.locator("#other-origin")).toHaveAttribute("href", "https://example.invalid/result.png")
+    for (const file of [siblingFile!, unbound!, foreign!]) {
+      expect((await guest.request.get(imageURL.replace(image!.attachment_id, file.attachment_id))).status()).toBe(404)
+    }
+    await expect(raw.locator("#late")).toHaveAttribute("href", "late.png")
+    const [late] = await fixtures.upload(id, [{ name: "late.png", type: "image/png", body: png }])
+    expect((await raw.reload())?.status()).toBe(200)
+    await expect(raw.locator("#late")).toHaveAttribute("href", "late.png")
+    expect((await guest.request.get(imageURL)).status()).toBe(200)
+    expect((await guest.request.get(imageURL.replace(image!.attachment_id, late!.attachment_id))).status()).toBe(404)
+    const siblingPath = artifactHref(id, sibling.page_id)
+    expect((await guest.request.get(new URL(siblingPath, url).href)).status()).toBe(404)
+    expect((await guest.request.get(`${origin}${siblingPath}`)).status()).toBe(403)
+    expect((await guest.request.get(`${origin}${attachmentHref(id, unbound!.attachment_id)}`)).status()).toBe(403)
 
     await dialog.getByRole("button", { name: "Close share dialog" }).click()
     await page.getByRole("button", { name: "Show artifacts" }).click()
     await page.getByRole("group", { name: "Artifact views" }).getByRole("button", { name: "Shared" }).click()
     await page.getByRole("textbox", { name: "Find an artifact" }).fill("report")
-    await expect(page.getByRole("navigation", { name: "Artifact list" }).getByRole("link")).toHaveText([/Shared report/])
+    await expect(listRows(page)).toHaveText([/Shared report/])
 
+    const updated = await fixtures.replace(sharedPage, "text/html", '<h1>Updated release</h1><img src="result.png" alt="Result">')
+    expect((await raw.reload())?.status()).toBe(200)
+    await expect(raw.getByRole("heading", { name: "Updated release" })).toBeVisible()
+    expect((await guest.request.get(imageURL)).status()).toBe(404)
+    const currentAsset = `${url}/attachments/${updated.revision}/${image!.attachment_id}`
+    expect((await guest.request.get(currentAsset)).status()).toBe(200)
     await page.reload()
     await share.click()
     await expect(dialog.getByRole("link", { name: "Open link" })).toHaveAttribute("href", url)
@@ -590,15 +707,100 @@ test("share a report with its images and revoke all access through the link", as
     await dialog.getByRole("button", { name: "Revoke link" }).click()
     await expect(dialog.getByText("Private", { exact: true })).toBeVisible()
     expect((await raw.reload())?.status()).toBe(404)
-    expect((await guest.request.get(imageURL!)).status()).toBe(404)
+    expect((await guest.request.get(currentAsset)).status()).toBe(404)
+
+    const rotated = await (await request.put(shareEndpoint)).json()
+    expect(rotated.share.url).not.toBe(url)
+    await fixtures.remove(updated)
+    expect((await guest.request.get(rotated.share.url)).status()).toBe(404)
+    await page.goto(artifactHref(id))
+    await expect(page.getByRole("heading", { name: "Internal details" })).toBeVisible()
   } finally {
     await guest.close()
   }
 })
 
-test("keyboard navigation follows the active list and the palette searches both sections", async ({ page, request }) => {
-  const tenth = await publish(request, "Keyboard example 10", "text/plain", "Tenth document")
-  for (let n = 9; n > 0; n--) await publish(request, `Keyboard example ${n}`, "text/plain", `Document ${n}`)
+test("a Markdown share reads signed out, with an SVG and downloadable attachment", async ({ page, browser, request }) => {
+  const seeded = await seedArtifactWalkthrough(fixtures)
+  const [overview, checklist] = seeded.pages
+  const artifact = seeded.artifact_id
+  const overviewPath = artifactHref(artifact, overview!.page_id)
+  const checklistPath = artifactHref(artifact, checklist!.page_id)
+
+  await page.goto(artifactHref(artifact))
+  await expect(page.frameLocator(".artifact-frame").getByRole("heading", { name: "Release walkthrough" })).toBeVisible()
+  const nav = page.getByRole("navigation", { name: "Artifact pages" })
+  const overviewLink = nav.getByRole("link", { name: "Overview" })
+  await expect(overviewLink).toHaveAttribute("aria-current", "page")
+  await expect(overviewLink).toHaveAttribute("href", overviewPath)
+  await nav.getByRole("link", { name: "Verification" }).focus()
+  await nav.getByRole("link", { name: "Verification" }).press("Enter")
+  await expect(page).toHaveURL(checklistPath)
+  await expect(page.getByRole("heading", { name: "Verification", exact: true })).toBeVisible()
+  await page.goBack()
+  await expect(overviewLink).toHaveAttribute("aria-current", "page")
+
+  const overviewShare = await (await request.put(`/api${overviewPath}/share`)).json()
+  const checklistShare = await (await request.put(`/api${checklistPath}/share`)).json()
+  const guest = await browser.newContext({ extraHTTPHeaders: {} })
+  try {
+    const raw = await guest.newPage()
+    const response = await raw.goto(checklistShare.share.url)
+    expect(response?.headers()["content-security-policy"]).toContain("script-src 'none'")
+    await expect(raw.getByRole("heading", { name: "Verification" })).toBeVisible()
+    await expect(raw.getByText("Release walkthrough")).toHaveCount(0)
+    await expect.poll(() => raw.getByRole("img", { name: "Regional rollout" }).evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(240)
+    const link = raw.getByRole("link", { name: "Download the checklist" })
+    const downloaded = raw.waitForEvent("download")
+    await link.click()
+    expect((await downloaded).suggestedFilename()).toBe("checklist.txt")
+    expect((await request.delete(`/api${checklistPath}/share`, { data: { token: checklistShare.share.token } })).status()).toBe(200)
+    expect((await raw.reload())?.status()).toBe(404)
+    expect((await raw.goto(overviewShare.share.url))?.status()).toBe(200)
+  } finally {
+    await guest.close()
+  }
+})
+
+test("Markdown made only of link definitions can render an empty body", async ({ request }) => {
+  const { path: direct } = await publishPage("Link definitions", "text/markdown", "[link]: https://example.invalid/\n")
+  const rendered = await request.get(`/api${direct}/render?revision=1`)
+  expect(rendered.status()).toBe(200)
+  expect(await rendered.text()).toBe("")
+})
+
+test("direct links load pages beyond the first index slice", async ({ page }) => {
+  const id = await fixtures.create("Bounded page navigation")
+  const first = await fixtures.page(id, "Front page", "text/plain", "The first page")
+  for (let number = 2; number <= 16; number++) {
+    await fixtures.page(id, `Part ${number}`, "text/plain", `Payload ${number}`)
+  }
+  const next = await fixtures.page(id, "Next slice", "text/plain", "Pagination boundary")
+  const last = await fixtures.page(id, "Direct link", "text/plain", "Direct to the last page")
+  const direct = artifactHref(id, last.page_id)
+  await page.goto(direct)
+  await expect(page.getByText("Direct to the last page")).toBeVisible()
+  const nav = page.getByRole("navigation", { name: "Artifact pages" })
+  await expect(nav.getByRole("link", { name: "Direct link" })).toHaveAttribute("aria-current", "page")
+  await expect(nav.getByRole("link", { name: "Next slice" })).toHaveCount(0)
+  await page.getByRole("button", { name: "Load more pages and attachments" }).click()
+  await expect(nav.getByRole("link", { name: "Next slice" })).toHaveAttribute("href", artifactHref(id, next.page_id))
+  await expect(nav.getByRole("link", { name: "Direct link" })).toHaveCount(1)
+  await page.route(`**${artifactHref(id, first.page_id)}/content?*`, route => route.fulfill({ status: 503 }), { times: 1 })
+  await nav.getByRole("link", { name: first.title }).click()
+  await expect(page).toHaveURL(artifactHref(id, first.page_id))
+  await expect(page.getByRole("alert")).toContainText("Couldn’t load this page.")
+  await page.getByRole("button", { name: "Try again" }).click()
+  await expect(page.getByText("The first page")).toBeVisible()
+  await expect(nav.getByRole("link", { name: "Next slice" })).toBeVisible()
+  await page.goBack()
+  await expect(page).toHaveURL(direct)
+  await expect(page.getByText("Direct to the last page")).toBeVisible()
+})
+
+test("keyboard navigation follows the active list and the palette searches both sections", async ({ page }) => {
+  const tenth = await publish("Keyboard example 10", "text/plain", "Tenth document")
+  for (let n = 9; n > 0; n--) await publish(`Keyboard example ${n}`, "text/plain", `Document ${n}`)
   await page.goto("/")
   const view = page.getByRole("group", { name: "Artifact views" })
   const sidebar = page.getByRole("complementary")
@@ -615,7 +817,7 @@ test("keyboard navigation follows the active list and the palette searches both 
   await page.keyboard.type("fbs/a")
   await expect(search).toHaveValue("fbs/a")
   await search.fill("Keyboard example")
-  await expect(sidebar.getByRole("navigation", { name: "Artifact list" }).getByRole("link")).toHaveCount(10)
+  await expect(listRows(page)).toHaveCount(10)
   await search.press("Escape")
   await page.keyboard.press("Shift+Digit0")
   await expect(page).toHaveURL(`/artifacts/${tenth}`)
@@ -660,8 +862,8 @@ test("keyboard navigation follows the active list and the palette searches both 
   await expect(page).toHaveURL(href!)
 })
 
-test("section switches keep the current page painted until the next section is ready", async ({ page, request }) => {
-  const id = await publish(request, "Switching example", "text/plain", "Initial document")
+test("section switches keep the current page painted until the next section is ready", async ({ page }) => {
+  const id = await publish("Switching example", "text/plain", "Initial document")
   await page.goto(`/artifacts/${id}`)
   await expect(page.getByText("Initial document")).toBeVisible()
   const original = await page.evaluate(() => performance.timeOrigin)

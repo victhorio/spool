@@ -18,7 +18,6 @@ priv shareable extern service Native {
     fn sha256(bytes: [u8], mut output: [u8]) -> i32 = "spool_archive_sha256"
     fn sha384(bytes: [u8], mut output: [u8]) -> i32 = "spool_archive_sha384"
     fn secret_matches(secret: [u8], expected: [u8]) -> i32 = "spool_archive_secret_matches"
-    fn share_matches(secret: [u8], message: [u8], proof: [u8]) -> i32 = "spool_archive_share_matches"
     fn curl_start() -> i32 = "spool_archive_curl_start"
     fn curl_stop() = "spool_archive_curl_stop"
     fn fetch_keys(url: std.ffi.CStr, mut output: [u8]) -> i32 = "spool_archive_fetch_keys"
