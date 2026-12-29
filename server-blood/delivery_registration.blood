@@ -33,12 +33,12 @@ priv fn register_delivery(source: str, input: DeliveryRegistration) -> str
     lock_presence_source(connection, source)?
     let delivery = query_on(connection, """
         SELECT d.session_id,coalesce(s.alias,s.id::text),($3=ANY(p.managed))::text,
-          coalesce(m.instance::text,''),(d.outcome IS NULL)::text
+          coalesce(m.instance=p.instance AND (d.outcome IS NULL OR $3=ANY(p.managed)),false)::text
         FROM deliveries d JOIN machine_presence p USING (source_id) JOIN sources s ON s.id=d.source_id
         LEFT JOIN managed_sessions m ON m.start_id=d.id
         WHERE d.source_id=$1::uuid AND d.id=$2::uuid AND d.kind='start'
           AND p.instance=$4::uuid AND p.starts_enabled AND p.polled_at>now()-interval '60 seconds'
-          AND d.offered_instance=p.instance AND d.created_at>now()-$DELIVERY_AGE
+           AND d.offered_instance=p.instance AND d.offer_until>now()
           AND (d.outcome IS NULL OR d.outcome='accepted')
           AND NOT EXISTS (SELECT FROM sessions WHERE (source_id,session_id)=($1::uuid,$3) AND deleted_at IS NOT NULL)
         FOR UPDATE OF d
@@ -62,9 +62,7 @@ priv fn register_delivery(source: str, input: DeliveryRegistration) -> str
         Native.clear(query_on(connection, "SELECT reserve_session_ref($1::uuid,$2)", [source.clone(), session.clone()])?)
     } else {
         if assigned != session { fail ArchiveError.Http { status: 409, code: "registration_conflict" } }
-        let owner = required_text(delivery, 0, 3)?
-        let pending = required_text(delivery, 0, 4)? == "true"
-        if owner != instance || (!reachable && !pending) { fail ArchiveError.Http { status: 409, code: "session_offline" } }
+        if required_text(delivery, 0, 3)? != "true" { fail ArchiveError.Http { status: 409, code: "session_offline" } }
     }
     if !reachable {
         let live = query_on(connection, """

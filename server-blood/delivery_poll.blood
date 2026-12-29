@@ -106,8 +106,15 @@ priv fn delivery_heartbeat(source: str, poll: MachinePoll) needs { Native, Datab
               SELECT d.id,CASE WHEN d.kind='start' THEN 'start_disabled' ELSE 'session_offline' END AS code
               FROM deliveries d JOIN machine_presence p USING (source_id)
               WHERE d.source_id=$1::uuid AND d.outcome IS NULL AND d.offered_protocol IS NULL
-                AND d.created_at>now()-$DELIVERY_AGE
-                AND CASE WHEN d.kind='start' THEN NOT p.starts_enabled ELSE NOT d.session_id=ANY(p.managed) END
+                AND d.offer_until>now()
+                AND CASE WHEN d.kind='start' THEN NOT p.starts_enabled ELSE
+                  NOT d.session_id=ANY(p.managed) AND NOT EXISTS (
+                    -- The runtime may omit a UUID until a pending registration returns successfully.
+                    SELECT FROM managed_sessions m JOIN deliveries start ON start.id=m.start_id
+                    WHERE (m.source_id,m.session_id,m.instance)=(d.source_id,d.session_id,p.instance)
+                      AND p.starts_enabled AND start.outcome IS NULL AND start.offer_until>now()
+                  )
+                END
               ORDER BY d.id FOR UPDATE OF d SKIP LOCKED
             ), refused AS (
               UPDATE deliveries d SET outcome='failed',failure=w.code,text=NULL,directory=NULL,model=NULL
@@ -167,7 +174,7 @@ priv fn collect_delivery(source: str, instance: str) -> PollResult
           FROM live p JOIN deliveries d USING (source_id)
           WHERE NOT EXISTS (SELECT FROM sources WHERE id=d.sender_source_id AND revoked_at IS NOT NULL)
             AND (d.offered_protocol IS NULL OR d.offered_protocol=2)
-            AND d.outcome IS NULL AND (p.model_selection OR d.model IS NULL) AND d.created_at>now()-$DELIVERY_AGE
+            AND d.outcome IS NULL AND (p.model_selection OR d.model IS NULL) AND d.offer_until>now()
             AND (p.instance IS NULL OR d.kind<>'start' OR p.starts_enabled OR d.offered_protocol IS NOT NULL)
             AND (p.instance IS NULL OR d.kind<>'message' OR (NOT d.session_id=ANY(p.running)
                 AND (d.offered_protocol IS NOT NULL OR d.session_id=ANY(p.managed))))
@@ -190,7 +197,7 @@ priv fn collect_delivery(source: str, instance: str) -> PollResult
             'from',CASE WHEN d.sender_session_id IS NOT NULL THEN jsonb_strip_nulls(jsonb_build_object(
               'session',d.sender_session_id,'source',coalesce(sender.alias,sender.id::text),
               'ref',session_ref(d.sender_source_id,d.sender_session_id))) END,
-            'replayed',d.replayed,'expires_in_ms',(extract(epoch FROM d.created_at+$DELIVERY_AGE-now())*1000)::bigint)
+             'replayed',d.replayed,'expires_in_ms',(extract(epoch FROM d.offer_until-now())*1000)::bigint)
             || CASE WHEN d.kind='start' THEN jsonb_build_object('directory',d.directory) ELSE '{}'::jsonb END
             || CASE WHEN d.model IS NOT NULL THEN jsonb_build_object('model',d.model,'model_wait_ms',
               greatest(0,(extract(epoch FROM d.created_at+interval '20 seconds'-now())*1000)::bigint))
@@ -215,8 +222,8 @@ priv fn cleanup_deliveries() needs { Native, Database } fails { ArchiveError, st
           ORDER BY created_at LIMIT 1000 FOR UPDATE SKIP LOCKED
         )), expired AS (
           SELECT id FROM deliveries d WHERE outcome IS NULL AND created_at>now()-$RECEIPT_AGE
-            AND created_at<=now()-$DELIVERY_AGE AND ($DELIVERY_ACK_DEADLINE)<=now()
-            ORDER BY created_at LIMIT 1000 FOR UPDATE SKIP LOCKED
+            AND offer_until<=now() AND ($DELIVERY_ACK_DEADLINE)<=now()
+            ORDER BY offer_until LIMIT 1000 FOR UPDATE SKIP LOCKED
         )
         UPDATE deliveries d SET text=NULL,directory=NULL,model=NULL,
           outcome=CASE WHEN d.offered_protocol IS NULL THEN 'expired' ELSE 'uncertain' END

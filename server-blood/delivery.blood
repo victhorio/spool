@@ -1,10 +1,9 @@
 namespace spool_archive
 
 priv const DELIVERY_BODY: u64 = 6 * (65536 + 4096 + 2048)
-priv const DELIVERY_AGE: str = "interval '10 minutes'"
 priv const RECEIPT_AGE: str = "interval '65 minutes'"
 priv const DELIVERY_ACK_DEADLINE: str = """
-    d.created_at+$DELIVERY_AGE+CASE WHEN d.offered_instance IS NOT NULL THEN interval '1 minute' ELSE interval '0' END
+    d.offer_until+CASE WHEN d.offered_instance IS NOT NULL THEN interval '1 minute' ELSE interval '0' END
     """
 
 @derive(std.Json)
@@ -17,7 +16,7 @@ priv struct OwnerMessage { session: str, text: str }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct MachineMessage { id: str, session: str, text: str, from: str, verified_sender: bool = false }
+priv struct MachineMessage { id: str, session: str, text: str, from: str }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -28,7 +27,6 @@ priv struct MachineStart {
     machine: str,
     directory: Option<str> = .None,
     model: Option<str> = .None,
-    verified_sender: bool = false,
 }
 
 priv struct DeliveryRequest {
@@ -42,7 +40,6 @@ priv struct DeliveryRequest {
     directory: Option<str> = .None,
     model: Option<str> = .None,
     fingerprint: str = "",
-    verified_sender: bool = false,
 }
 
 priv fn machine_lookup(source: str, input: MachineLookup) -> str
@@ -168,16 +165,11 @@ priv fn delivery_route_on(connection: u64, reference: Reference) -> (str, str, s
             UNION
             SELECT source_id FROM managed_sessions WHERE session_id=a.session_id
             UNION
-            SELECT source_id FROM deliveries d
-            WHERE d.session_id=a.session_id AND d.kind='start'
-              AND (d.outcome='accepted' AND d.created_at>now()-$RECEIPT_AGE
-                   OR d.outcome IS NULL AND d.offered_protocol=2 AND d.created_at>now()-$DELIVERY_AGE)
+            SELECT source_id FROM deliveries
+            WHERE session_id=a.session_id AND kind='start' AND outcome='accepted' AND created_at>now()-$RECEIPT_AGE
             UNION
             SELECT sender_source_id FROM deliveries
-            WHERE sender_session_id=a.session_id AND verified_sender AND created_at>now()-$RECEIPT_AGE
-            UNION
-            SELECT source_id FROM machine_presence
-            WHERE instance IS NULL AND protocol=2 AND polled_at>now()-interval '60 seconds' AND a.session_id=ANY(running)
+            WHERE sender_session_id=a.session_id AND created_at>now()-$RECEIPT_AGE
           ) candidates
           LEFT JOIN sessions archived ON (archived.source_id,archived.session_id)=(candidates.source_id,a.session_id)
           LEFT JOIN managed_sessions managed ON (managed.source_id,managed.session_id)=(candidates.source_id,a.session_id)
@@ -198,29 +190,17 @@ priv fn require_reachable(status: str) fails { ArchiveError } {
 
 priv fn delivery_sender_status(connection: u64, request: DeliveryRequest) -> str
     needs { Native } fails { ArchiveError, std.Malformed } {
-    let source = request.sender
-    let session = request.from
-    if request.verified_sender {
-        let proof = query_on(connection, """
-            SELECT CASE WHEN p.instance IS NOT NULL OR s.format='antigravity.v1' THEN 'unmanaged'
-              WHEN p.protocol=2 AND p.polled_at>now()-interval '60 seconds' THEN 'idle' ELSE 'offline' END
-            FROM sources src LEFT JOIN machine_presence p ON p.source_id=src.id
-            LEFT JOIN sessions s ON (s.source_id,s.session_id)=(src.id,$2)
-            WHERE src.id=$1::uuid AND src.revoked_at IS NULL
-            """, [source.clone(), session.clone()])?
-        defer Native.clear(proof)
-        return if Native.rows(proof) == 0 { "offline" } else { required_text(proof, 0, 0)? }
-    }
-    let (_, _, status) = delivery_route_on(connection, .Source { source: source.clone(), id: session.clone() }) catch {
-        ArchiveError.Missing => {
-            let runtime = query_on(connection, "SELECT 1 FROM machine_presence WHERE source_id=$1::uuid AND instance IS NOT NULL",
-                [source.clone()])?
-            defer Native.clear(runtime)
-            return if Native.rows(runtime) == 0 { "offline" } else { "unmanaged" }
-        },
-        _ => ?,
-    }
-    move status
+    let row = query_on(connection, """
+        SELECT delivery_session_status(src.id,$2,
+          coalesce(s.format,CASE WHEN p.instance IS NULL THEN 'opencode.v2' ELSE 'antigravity.v1' END),
+          src.revoked_at IS NOT NULL OR p.protocol IS DISTINCT FROM 2)
+        FROM sources src LEFT JOIN machine_presence p ON p.source_id=src.id
+        LEFT JOIN sessions s ON (s.source_id,s.session_id)=(src.id,$2)
+        WHERE src.id=$1::uuid
+        """, [request.sender.clone(), request.from.clone()])?
+    defer Native.clear(row)
+    if Native.rows(row) == 0 { return "offline" }
+    required_text(row, 0, 0)?
 }
 
 priv struct DeliveryReceipt { json: str, state: str, fingerprint: Option<str> }
@@ -312,22 +292,21 @@ priv fn enqueue_delivery(request: DeliveryRequest) -> str needs { Native, Databa
     entry.field_str("from_id", request.from)
     entry.field_str("kind", request.kind)
     entry.field_str("fingerprint", request.fingerprint)
-    entry.field_bool("verified_sender", request.verified_sender)
     entry.field("directory", request.directory)
     entry.field("model", request.model)
     entry.end_object()
     let result = query_on(connection, """
-        INSERT INTO deliveries (id,source_id,session_id,text,sender_source_id,sender_session_id,kind,directory,fingerprint,model,verified_sender)
+        INSERT INTO deliveries (id,source_id,session_id,text,sender_source_id,sender_session_id,kind,directory,fingerprint,model,offer_until)
         SELECT r.id,p.source_id,r.session,r.text,nullif(r.sender,'')::uuid,nullif(r.from_id,''),r.kind,r.directory,
-          decode(nullif(r.fingerprint,''),'hex'),r.model,r.verified_sender
+          decode(nullif(r.fingerprint,''),'hex'),r.model,
+          now()+CASE WHEN r.kind='message' AND p.instance IS NOT NULL THEN interval '40 minutes' ELSE interval '10 minutes' END
         FROM json_to_record($1::json) AS r(id uuid,target uuid,session text,text text,sender text,from_id text,
-          kind text,directory text,fingerprint text,model text,verified_sender bool)
+          kind text,directory text,fingerprint text,model text)
         JOIN machine_presence p ON p.source_id=r.target
         JOIN sources s ON s.id=p.source_id JOIN sources sender ON sender.id=coalesce(nullif(r.sender,'')::uuid,s.id)
         WHERE s.revoked_at IS NULL AND sender.revoked_at IS NULL AND p.polled_at>now()-interval '60 seconds'
           AND (r.model IS NULL OR p.model_selection)
-          AND CASE WHEN r.kind='start' THEN p.starts_enabled AND ((r.session='')=(p.instance IS NOT NULL))
-                   ELSE p.instance IS NULL OR r.session=ANY(p.managed) END
+          AND (r.kind='message' OR (p.starts_enabled AND ((r.session='')=(p.instance IS NOT NULL))))
         ON CONFLICT (id) DO NOTHING RETURNING id
         """, [std.json.Writer.finish(move entry)])?
     defer Native.clear(result)
@@ -367,21 +346,14 @@ priv fn machine_message(source: str, input: MachineMessage) -> DeliveryReceipt
     validate_delivery_text(input.text)?
     if !valid_id(input.from) { fail ArchiveError.Malformed }
     let id = delivery_uuid(input.id)?
-    let canonical = std.json.Writer.new()
-    canonical.begin_object()
-    canonical.field_str("id", id)
-    canonical.field_str("session", input.session)
-    canonical.field_str("text", input.text)
-    canonical.field_str("from", input.from)
-    canonical.end_object()
-    let fingerprint = snapshot_hash("message${std.json.Writer.finish(move canonical)}")?
+    let canonical = MachineMessage { id: id.clone(), session: input.session.clone(), text: input.text.clone(), from: input.from.clone() }
+    let fingerprint = snapshot_hash("message${std.json.encode(canonical)}")?
     if replay_delivery(source, id, fingerprint)? is .Some(found) { return move found }
     validate_delivery_age(id)?
     let (target, session, status) = delivery_route(parse_reference(input.session)?)?
     require_reachable(status)?
     queue_tracked(DeliveryRequest { id: move id, kind: "message", source: move target, session: move session,
-        sender: source.clone(), from: input.from.clone(), text: input.text.clone(), fingerprint: move fingerprint,
-        verified_sender: input.verified_sender }, "session_offline")?
+        sender: source.clone(), from: input.from.clone(), text: input.text.clone(), fingerprint: move fingerprint }, "session_offline")?
 }
 
 priv fn machine_start(source: str, input: MachineStart, id: str) -> DeliveryReceipt
@@ -415,5 +387,5 @@ priv fn machine_start(source: str, input: MachineStart, id: str) -> DeliveryRece
     let session = if required_text(row, 0, 6)? == "true" { "" } else { "ses_spool_${id.replace("-", "")}" }
     queue_tracked(DeliveryRequest { id: id.clone(), kind: "start", source: move target, session: move session,
         sender: source.clone(), from: input.from.clone(), text: input.text.clone(), fingerprint: move fingerprint,
-        directory: input.directory.clone(), model: input.model.clone(), verified_sender: input.verified_sender }, "target_unavailable")?
+        directory: input.directory.clone(), model: input.model.clone() }, "target_unavailable")?
 }

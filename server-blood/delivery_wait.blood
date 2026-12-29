@@ -187,7 +187,7 @@ priv fn delivery_request(req: http.Request, meta: http.RequestMeta, source: str)
         let input = std.json.decode<MachineLookup>(body) catch { _ => fail ArchiveError.Malformed }
         return .Reply(json_response(200, machine_lookup(source, input)?))
     }
-    if meta.route_id == OWNER_MESSAGE {
+    if meta.route_id == OWNER_MESSAGE || meta.route_id == DELIVERY_OWNER {
         let input = std.json.decode<OwnerMessage>(body) catch { _ => fail ArchiveError.Malformed }
         return .Reply(json_response(200, owner_message(input)?))
     }
