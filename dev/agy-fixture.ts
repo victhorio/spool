@@ -108,7 +108,7 @@ root=\${0%/*}
 exec /usr/bin/sandbox-exec -D "ROOT=$root" -f "$root/agy-fixture.sb" "$root/agy-bin" "$@"
 `, { mode: 0o700 })
   return {
-    executable: wrapper, settings,
+    executable: wrapper,
     env: {
       GEMINI_API_KEY: "synthetic-noncredential-placeholder",
       GOOGLE_GEMINI_BASE_URL: provider,

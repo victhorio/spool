@@ -41,16 +41,19 @@ submission; provider errors can still occur during execution.
 
 ## Message an existing session
 
-Agents use `spool_send_message`; the owner can send a message from the reader.
+Agents use `spool_send_message`. The owner can send from the reader or
+[the CLI](cli.md#send-a-message).
 OpenCode admits the message as a prompt or as steering for a running turn.
 Antigravity handles follow-ups in order on the same connection, after the
-current turn finishes.
+current turn finishes. Spool can offer a message to a managed Antigravity
+session for up to 40 minutes after queueing it. Other requests have ten minutes.
 Agent tasks and follow-ups start with a line such as
 `<spool>From agent 0/39501 on home-m4, not the user.</spool>`.
 Antigravity's opening tag also includes the delivery request ID.
 Use `0/39501` to reply. When the address has a live return route, replies can
 arrive before its first capture. An Antigravity start reserves its reply
-address before submitting the first prompt. The owner’s message text is unchanged.
+address before submitting the first prompt. Owner messages have no agent
+reply address.
 
 Independently opened Antigravity sessions are searchable and read-only.
 Messages to them return `session_unmanaged`. A managed session becomes read-only
@@ -74,7 +77,7 @@ the tool returns `delivery_outcome_unknown`.
 | `accepted` | The destination admitted the prompt. The agent may still be working. |
 | `failed` | The destination reported a rejection, with a reason. |
 | `cancelled` | A session was purged or a source revoked before handoff. |
-| `expired` | Spool never offered the request before its ten-minute deadline. |
+| `expired` | Spool never offered the request before its delivery deadline. |
 | `uncertain` | Spool cannot confirm what happened after offering the request. A start includes the possible session reference. |
 
 The daemon uses stable OpenCode session and prompt IDs when replaying a
@@ -85,5 +88,6 @@ when a delivery ends.
 
 To check an uncertain submission, use `spool_delivery_status` with the original
 `request`, or resubmit the identical arguments and request ID to get the existing
-receipt. A fresh request ID is a new prompt or task. The reader confirms queuing
-only. If it loses the response, check the target before sending again.
+receipt. A fresh request ID is a new prompt or task. The reader and CLI
+confirm queuing only. If you lose the response, check the target before sending
+again.

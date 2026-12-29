@@ -2,7 +2,6 @@ import assert from "node:assert/strict"
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { openArchive } from "../plugin/src/archive"
 import { buildAgyMcp } from "../scripts/build-agy-mcp"
 import { isolateAgy, scriptedGemini } from "./agy-fixture"
 import { flightTranscript } from "./antigravity"
@@ -21,6 +20,12 @@ interface Delivery {
   error?: { code: string }
 }
 
+interface Registration {
+  id: string
+  session: string
+  instance: string
+}
+
 const repository = path.resolve(import.meta.dir, "..")
 const root = await realpath(await mkdtemp(path.join(tmpdir(), "sa-")))
 const stack = new RetrievalRuntime(root, repository)
@@ -34,6 +39,7 @@ const marker = path.join(settings, "allow-antigravity-delivery")
 let host: Awaited<ReturnType<typeof startOpenCode>> | undefined
 let gemini: ReturnType<typeof scriptedGemini> | undefined
 let capturePaused = true
+let lostRegistration: { request: Registration; polled: boolean; confirmed: boolean } | undefined
 let lostAcceptance: { request: string; seen: () => void } | undefined
 let passed = false
 const proxy = Bun.serve({
@@ -42,13 +48,25 @@ const proxy = Bun.serve({
     server.timeout(request, 0)
     const url = new URL(request.url)
     if (capturePaused && url.pathname.endsWith("/snapshot")) return new Response(null, { status: 503 })
+    const registration = url.pathname === "/v1/delivery/register"
+      ? await request.clone().json() as Registration
+      : undefined
+    const retry = lostRegistration && !lostRegistration.confirmed &&
+      registration?.id === lostRegistration.request.id ? lostRegistration : undefined
+    if (retry && registration) {
+      assert.deepEqual(registration, retry.request)
+      const log = nativeLog(registration.session)
+      if (await Bun.file(log).exists()) assert.deepEqual(await nativeInputs(log), [], "ACP must wait for registration confirmation")
+    }
     const headers = new Headers(request.headers)
     let body: BodyInit | null = request.body
     const fault = lostAcceptance
-    if (fault && url.pathname === "/v1/delivery/poll") {
-      const poll = await request.json() as { outcomes: { id: string; result: { state: string } }[] }
+    const registrationPending = lostRegistration && !lostRegistration.confirmed ? lostRegistration : undefined
+    if ((fault || registrationPending) && url.pathname === "/v1/delivery/poll") {
+      const poll = await request.json() as { instance?: string; outcomes: { id: string; result: { state: string } }[] }
+      if (registrationPending && poll.instance === registrationPending.request.instance) registrationPending.polled = true
       poll.outcomes = poll.outcomes.filter(outcome => {
-        if (outcome.id !== fault.request) return true
+        if (!fault || outcome.id !== fault.request) return true
         assert.equal(outcome.result.state, "accepted", JSON.stringify(outcome))
         fault.seen()
         return false
@@ -56,10 +74,17 @@ const proxy = Bun.serve({
       body = JSON.stringify(poll)
       headers.delete("content-length")
     }
-    return fetch(`${stack.url}${url.pathname}${url.search}`, {
+    const response = await fetch(`${stack.url}${url.pathname}${url.search}`, {
       method: request.method, body, headers, redirect: "error",
       signal: stack.signal,
     })
+    if (registration && !lostRegistration && response.ok) {
+      lostRegistration = { request: registration, polled: false, confirmed: false }
+      await response.body?.cancel()
+      return new Response(null, { status: 503 })
+    }
+    if (retry && response.ok) retry.confirmed = true
+    return response
   },
 })
 
@@ -79,6 +104,18 @@ async function archive(source: Source, route: string, body: object) {
     method: "POST", body: JSON.stringify(body), signal: stack.signal,
     headers: { authorization: `Bearer ${source.token}`, "content-type": "application/json" },
   })
+}
+
+async function nativeInputs(log: string): Promise<string[]> {
+  return (await Bun.file(log).text()).split("\n").slice(0, -1)
+    .flatMap(line => {
+      const { type, content } = JSON.parse(line)
+      return type === "USER_INPUT" && typeof content === "string" ? [content] : []
+    })
+}
+
+function nativeLog(session: string): string {
+  return path.join(home, ".gemini/antigravity-cli/brain", session, ".system_generated/logs/transcript_full.jsonl")
 }
 
 try {
@@ -175,6 +212,8 @@ try {
 
   const [first, second] = await Promise.all(["A", "B"].map(async name => accepted(await start(`[SPOOL-FIRST-${name}]`))))
   assert.notEqual(first, second)
+  assert.ok(lostRegistration?.polled, "Antigravity must keep polling while registration is pending")
+  assert.ok(lostRegistration.confirmed, "Antigravity must retry registration after losing the response")
   await waitFor("both isolated pre-capture replies in the originating OpenCode session", async () => {
     const { messages } = await client.experimental.session.export({ sessionID: origin.id })
     const prompts = messages.filter(message => message.type === "user")
@@ -184,25 +223,12 @@ try {
     }) || undefined
   }, 30_000, stack.signal)
   assert.equal((await send(`${agy.alias}/${independentID}`, "This must be rejected.")).error?.code, "session_unmanaged")
-  const forged = { id: Bun.randomUUIDv7(), from: independentID, session: first, text: "This must be rejected." }
-  const forgedRemote = await archive(agy, "/v1/delivery/message", forged)
-  assert.equal(forgedRemote.status, 409)
-  assert.equal((await forgedRemote.json()).error.code, "session_unmanaged")
-  const local = await openArchive(socket)
-  for (const prefix of ["/local", "/v1"]) {
-    const forgedLocal = await local.fetch(`${prefix}/delivery/message`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...forged, from: origin.id }),
-    })
-    assert.equal((await forgedLocal.json()).error.code, "sender_unverified")
-  }
-  const cli = Bun.spawn([process.execPath, "scripts/spool.ts", "send"], {
-    cwd: repository, env,
-    stdin: new Blob([JSON.stringify({ from: origin.id, session: first, text: "This must be rejected." })]),
-    stdout: "pipe", stderr: "inherit",
+  const independentSend = await archive(agy, "/v1/delivery/message", {
+    id: Bun.randomUUIDv7(), from: independentID, session: first, text: "This must be rejected.",
   })
-  assert.equal((await new Response(cli.stdout).json()).error.code, "sender_unverified")
-  assert.equal(await cli.exited, 1)
-  console.log("PASS: distinct scoped replies before capture; independent session and self-asserted senders rejected")
+  assert.equal(independentSend.status, 409)
+  assert.equal((await independentSend.json()).error.code, "session_unmanaged")
+  console.log("PASS: distinct scoped replies arrive before capture; independent Antigravity stays read-only")
 
   const explicit = await execute("spool_start_session", { machine: agy.alias, directory: project, text: "Denied", model: "gemini/default" })
   assert.equal(explicit.error?.code, "model_selection_unsupported", JSON.stringify(explicit))
@@ -223,6 +249,14 @@ try {
   const returned = await settled(await execute("spool_send_message",
     { session: first, text: "[SPOOL-REVERSE-REPLY]" }, reverseID as typeof origin.id), "OpenCode reply to the Antigravity start")
   assert.equal(returned.state, "accepted", JSON.stringify(returned))
+  const reverseRef = await stack.sql(`SELECT session_ref('${oc.source_id}', '${reverseID}')`)
+  assert.match(reverseRef, /^0\/[1-9]\d*$/)
+  const nativeID = await stack.sql(`SELECT session_id FROM managed_sessions
+    WHERE source_id='${agy.source_id}' AND session_ref(source_id, session_id)='${first}'`)
+  assert.match(nativeID, /^[0-9a-f-]{36}$/)
+  const history = nativeLog(nativeID)
+  const reply = `<spool delivery="${returned.request}">From agent ${reverseRef} on ${oc.alias}, not the user.</spool>\n\n[SPOOL-REVERSE-REPLY]`
+  assert.ok((await nativeInputs(history)).some(input => input.includes(reply)), "The reply must name its OpenCode sender before capture")
   const rows = await stack.sql(`SELECT session_id FROM sessions WHERE source_id IN ('${agy.source_id}', '${oc.source_id}') ORDER BY session_id`)
   assert.equal(rows, independentID, "Managed session links and replies must not depend on capture")
   console.log("PASS: Antigravity starts OpenCode and receives its reply before capture")
@@ -234,15 +268,8 @@ try {
     assert.equal(receipt.state, "accepted", JSON.stringify(receipt))
     assert.equal(receipt.request, request)
   }
-  const nativeID = await stack.sql(`SELECT session_id FROM deliveries
-    WHERE id='${requestID}' AND source_id='${agy.source_id}'`)
-  assert.match(nativeID, /^[0-9a-f-]{36}$/)
-  const history = path.join(isolated.settings, "brain", nativeID, ".system_generated/logs/transcript_full.jsonl")
-  const inputSteps = await Bun.file(history).text()
-  assert.match(inputSteps, /\[SPOOL-REVERSE-REPLY\]/, "The reverse reply must reach the original managed Antigravity session")
-  const prompts = inputSteps.trimEnd().split("\n").map(line => JSON.parse(line))
-    .filter(step => step.type === "USER_INPUT" && step.content?.includes(repeated))
-  assert.equal(prompts.length, 2, "Identical text with distinct IDs executes twice; replay of the same ID executes once")
+  assert.equal((await nativeInputs(history)).filter(text => text.includes(repeated)).length, 2,
+    "Identical text with distinct IDs executes twice; replay of the same ID executes once")
 
   capturePaused = false
   await client.session.command({ sessionID: origin.id, name: "spool-repair", text: "" })
@@ -254,6 +281,44 @@ try {
     assert.equal(transcript.session, reference)
     assert.match(JSON.stringify(transcript), new RegExp(`SPOOL-FIRST-${name}`))
   }
+
+  async function cliSend(input: { session: string; text: string; from?: string }) {
+    const cli = Bun.spawn([process.execPath, "scripts/spool.ts", "send"], {
+      cwd: repository, env, stdin: new Blob([JSON.stringify(input)]), stdout: "pipe", stderr: "inherit",
+    })
+    const result = await new Response(cli.stdout).json()
+    return { exit: await cli.exited, result }
+  }
+  const ocNote = "[SPOOL-OWNER-OC]"
+  const agyNote = "[SPOOL-OWNER-AGY]"
+  const legacy = await cliSend({ session: first, text: "[SPOOL-REJECT-LEGACY]", from: origin.id })
+  assert.equal(legacy.exit, 1)
+  assert.equal(legacy.result.error?.code, "malformed_request")
+  assert.match(legacy.result.error?.message, /Remove from/)
+  const readOnly = await cliSend({ session: `${agy.alias}/${independentID}`, text: "[SPOOL-REJECT-INDEPENDENT]" })
+  assert.equal(readOnly.exit, 1)
+  assert.equal(readOnly.result.error?.code, "session_unmanaged")
+  async function sendOwner(session: string, text: string): Promise<string> {
+    const { exit, result } = await cliSend({ session, text })
+    assert.equal(exit, 0, JSON.stringify(result))
+    assert.match(result.id, /^[0-9a-f-]{36}$/)
+    assert.match(result.status, /^(idle|running)$/)
+    return result.id
+  }
+  const ocReceipt = await sendOwner(`${oc.alias}/${origin.id}`, ocNote)
+  const agyReceipt = await sendOwner(first, agyNote)
+  await waitFor("owner prompts delivered without agent attribution", async () => {
+    const { messages } = await client.experimental.session.export({ sessionID: origin.id })
+    const ocOwner = messages.find(message => message.id === `msg_spool_${ocReceipt.replaceAll("-", "")}`)
+    const agyOwner = (await nativeInputs(history)).filter(text => text.includes(agyNote))
+    if (!ocOwner || !agyOwner.length) return
+    assert.equal(ocOwner.type, "user")
+    assert.equal(ocOwner.text, ocNote)
+    assert.equal(agyOwner.length, 1)
+    assert.ok(agyOwner[0]!.includes(`<spool delivery="${agyReceipt}"></spool>\n\n${agyNote}`))
+    return true
+  }, 30_000, stack.signal)
+  console.log("PASS: CLI queues delivery as the owner to both runtimes and rejects the old from field")
 
   const held = await send(second, "[SPOOL-HOLD]")
   assert.ok(held.request)
@@ -301,9 +366,7 @@ try {
   const recovered = await accepted(interrupted)
   assert.equal((await execute("spool_start_session", crashArgs)).session, recovered)
   assert.equal((await send(recovered, "This must be rejected after the crash.")).error?.code, "session_offline")
-  const recoveredLog = path.join(isolated.settings, "brain", registeredID, ".system_generated/logs/transcript_full.jsonl")
-  const native = (await Bun.file(recoveredLog).text()).trimEnd().split("\n").map(line => JSON.parse(line))
-  assert.equal(native.filter(step => step.type === "USER_INPUT" && step.content?.includes("[SPOOL-CRASH-ACK]")).length, 1)
+  assert.equal((await nativeInputs(nativeLog(registeredID))).filter(text => text.includes("[SPOOL-CRASH-ACK]")).length, 1)
   assert.equal(activeGemini.observations.filter(item => item.marker === "CRASH-ACK" && item.tools.length > 0).length, 1)
   console.log("PASS: SIGKILL before acknowledgement preserves the original receipt without repeating or resuming its turn")
   passed = true

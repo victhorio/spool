@@ -638,7 +638,7 @@ try {
   const recipient = await stack.source("other-delivery-fixture")
   const receiving = testArchive(origin, recipient.token)
   const emptyPoll = { running: [], starts_enabled: true, model_selection: true, outcomes: [] }
-  const recipientPoll = jsonCall(receiving, "/v1/delivery/poll", { ...emptyPoll, running: ["local-fixture"] })
+  const recipientPoll = jsonCall(receiving, "/v1/delivery/poll", emptyPoll)
   // Keep another request waiting while normal request workers handle enrollment and sends.
   const senderPoll = jsonCall(candidate, "/v1/delivery/poll", { ...emptyPoll, running: [session] })
   await waitFor("Blood machine presence", async () => {
@@ -648,8 +648,6 @@ try {
       ? true : undefined
   }, 5000, stack.signal)
   const message = { id: Bun.randomUUIDv7(), from: "local-fixture", session: `${senderAlias}/${session}`, text: "Delivery 雪" }
-  assert.equal((await jsonCall(receiving, "/v1/delivery/message", { ...message, from: "unknown-fixture" }, "POST", 409))
-    .error.code, "session_offline")
   const queued = await jsonCall(receiving, "/v1/delivery/message", message)
   assert.deepEqual(queued, { request: message.id, state: "queued" })
   const offered = (await senderPoll).commands[0]
@@ -670,12 +668,44 @@ try {
   assert.deepEqual(await started, { request: start.id, state: "accepted", session: `${recipient.source_id}/${startedCommand.session}`, session_ref: startRef })
   assert.deepEqual(await jsonCall(archive, "/v1/delivery/start", start), await started)
   assert.deepEqual(await jsonCall(testArchive(stack.url, recipient.token), "/v1/delivery/message", message), queued)
-  const followup = await readerCall(origin, "/api/messages", "POST", {
-    session: startRef, text: "Follow-up",
+  const owner = { session: startRef, text: "Owner follow-up through the source API" }
+  for (const [route, headers, expected] of [
+    ["/v1/delivery/owner", {}, 401],
+    ["/v1/delivery/owner", readerHeaders, 401],
+    ["/v1/delivery/owner", { authorization: "Bearer invalid-fixture-token" }, 401],
+    ["/api/messages", {}, 403],
+    ["/api/messages", { authorization: `Bearer ${credential.token}` }, 403],
+  ] as const) {
+    const response = await fetch(origin + route, {
+      method: "POST", headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify(owner), signal: stack.signal,
+    })
+    assert.equal(response.status, expected, route)
+    await response.body?.cancel()
+  }
+  await jsonCall(machine, "/v1/delivery/message", { ...owner, id: Bun.randomUUIDv7() }, "POST", 400)
+  await jsonCall(machine, "/v1/delivery/owner", { ...owner, from: session }, "POST", 400)
+  const ownerReceipt = await jsonCall(machine, "/v1/delivery/owner", owner)
+  assert.equal(ownerReceipt.status, "idle")
+  const { commands: ownerCommands } = await ack
+  assert.equal(ownerCommands.length, 1)
+  const ownerCommand = ownerCommands[0]
+  assert.equal(ownerCommand.kind, "message")
+  assert.equal(ownerCommand.session, startedCommand.session)
+  assert.equal(ownerCommand.id, ownerReceipt.id)
+  assert.equal(ownerCommand.text, owner.text)
+  assert.equal(ownerCommand.from, null)
+
+  const readerPoll = jsonCall(receiving, "/v1/delivery/poll", {
+    ...emptyPoll, outcomes: [{ id: ownerCommand.id, result: { state: "accepted" } }],
   })
+  const followup = await readerCall(origin, "/api/messages", "POST", { session: startRef, text: "Owner follow-up through the reader" })
   assert.equal(followup.status, 200, await followup.clone().text())
-  assert.equal((await ack).commands[0].text, "Follow-up")
-  console.log("PASS device enrollment and long-poll delivery work, including cross-server request replay")
+  const readerReceipt = await followup.json()
+  assert.equal(readerReceipt.status, ownerReceipt.status)
+  assert.deepEqual((await readerPoll).commands.map(({ id, text, from }: { id: string; text: string; from: unknown }) => ({ id, text, from })),
+    [{ id: readerReceipt.id, text: "Owner follow-up through the reader", from: null }])
+  console.log("PASS device enrollment, delivery replay, and separately authenticated owner messages")
 
   await validateManagedDelivery(origin, await stack.source("routing-opencode"), await stack.source("routing-antigravity"),
     stack.signal, statement => stack.sql(statement), async reference => {

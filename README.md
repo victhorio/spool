@@ -54,7 +54,8 @@ Model calls and tool execution stay in OpenCode or Antigravity on the target mac
 
    It prints a code; approve it in the reader, and capture starts.
 
-Shell clients can search and read with the [Spool CLI](docs/cli.md).
+Use the [Spool CLI](docs/cli.md) to search and read the archive, or send a
+message as the owner.
 
 More in [client setup](docs/client-setup.md) and
 [local development](docs/development.md).

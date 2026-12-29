@@ -56,7 +56,9 @@ bun run install-plugin --allow-antigravity-delivery \
 
 Repeat `--antigravity-workspace` for each directory to allow. Spool checks the
 exact resolved directory; a parent directory does not allow its subdirectories
-or other worktrees. Updating the workspace list replaces the previous list.
+or other worktrees. Antigravity's ACP mode can run repository hooks without a
+trust prompt. List only workspaces you trust. Updating the workspace list
+replaces the previous list.
 The destination uses the Antigravity alias from sync setup. OpenCode remote
 starts are a separate setting.
 

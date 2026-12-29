@@ -80,9 +80,17 @@ archive keeps current revisions only.
 
 ## Send a message
 
-`spool send` now returns `sender_unverified`. Supplying a `from` ID on stdin
-cannot prove that the command is running in that session. Use the reader to send
-a message as the owner, or `spool_send_message` from an OpenCode session or a
-live Spool-managed Antigravity session. The daemon verifies the agent's return
-route before forwarding the request. This is an application-level check for
-supported tools, not isolation from other processes running as the same OS user.
+```sh
+bun run spool send <<'JSON'
+{"session":"0/39501","text":"Please summarize the rollback plan."}
+JSON
+```
+
+The CLI sends as the owner, like the reader. It accepts only `session` and
+`text`; remove `from` from older scripts. `text` must be nonempty and at most
+64 KiB. A successful response includes the message `id` and the target's
+status when Spool queued it. Check the target before resending if you lose the
+response.
+
+For an agent message with a reply address, use `spool_send_message` from
+OpenCode or a live Spool-managed Antigravity session.
