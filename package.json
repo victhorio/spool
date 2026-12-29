@@ -15,6 +15,7 @@
     "daemon:validate": "bun dev/daemon-validate.ts",
     "antigravity:validate": "bun dev/agy-delivery-validate.ts",
     "artifact-model:validate": "bun dev/artifact-model-validate.ts",
+    "artifact-attachments:validate": "bun dev/artifact-attachments-validate.ts",
     "timeline:validate": "bun dev/timeline-validate.ts",
     "local:up": "bun dev/stack.ts up",
     "local:down": "bun dev/stack.ts down",
@@ -26,7 +27,6 @@
   },
   "dependencies": {
     "entities": "9.0.0",
-    "marked": "18.1.3",
-    "parse5-sax-parser": "8.0.1"
+    "parse5": "8.1.1"
   }
 }

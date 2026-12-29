@@ -1,0 +1,162 @@
+namespace spool_archive
+
+priv const ATTACHMENT_BATCH_TYPE: str = "application/vnd.spool.attachment-batch"
+priv const ATTACHMENT_MANIFEST_LIMIT: u64 = 64 * 1024
+priv const ATTACHMENT_BATCH_LIMIT: u64 = 64
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct AttachmentUpload {
+    name: str,
+    type: str = "application/octet-stream",
+    size: u64,
+}
+
+priv fn valid_attachment_id(id: str) -> bool { valid_artifact_entity_id(id, "att_") }
+
+priv fn valid_attachment_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 || name == "." || name == ".." { return false }
+    for c in name.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || c == '/' || c == '\\' || c == ':' { return false }
+    }
+    true
+}
+
+priv fn valid_attachment_media(media: str) -> bool {
+    if media.len() > 127 { return false }
+    let slash = media.find("/") ?? return false
+    if slash == 0 || slash + 1 == media.len() { return false }
+    for i in 0..media.len() {
+        if i == slash { continue }
+        let c = media.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '!' || c == '#' || c == '$' || c == '&' || c == '^' || c == '_' || c == '-' || c == '.' || c == '+') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn upload_attachments(req: http.Request, artifact: str) -> str
+    needs { Native, Database, std.sys.Random } fails { ArchiveError, std.Malformed, std.Overflow } {
+    require_identity(req)?
+    if req.header("content-type") != .Some(ATTACHMENT_BATCH_TYPE) { fail ArchiveError.UnsupportedContentType }
+    let bytes = req.body_bytes()
+    if bytes.len > ARTIFACT_LIMIT { fail ArchiveError.TooLarge }
+    let search = std.num.min(bytes.len, ATTACHMENT_MANIFEST_LIMIT + 1)
+    let separator = std.bytes.find_byte(bytes, 0, search, '\n')
+    if separator == search {
+        if search > ATTACHMENT_MANIFEST_LIMIT { fail ArchiveError.TooLarge }
+        fail ArchiveError.Malformed
+    }
+    let manifest = std.text.from_utf8_slice(bytes[0..separator])?
+    let entries = std.json.decode<Vec<AttachmentUpload>>(manifest) catch { _ => fail ArchiveError.Malformed }
+    if entries.is_empty() || entries.len() > ATTACHMENT_BATCH_LIMIT { fail ArchiveError.Malformed }
+    let body = bytes[separator + 1..bytes.len]
+    let offset: u64 = 0
+    let names = Set.new<str>()
+    let items = std.json.Writer.new()
+    items.begin_array()
+    for entry in entries {
+        if !valid_attachment_name(entry.name) || !valid_attachment_media(entry.type) || entry.size > body.len - offset {
+            fail ArchiveError.Malformed
+        }
+        if !names.insert(entry.name.clone()) { fail ArchiveError.AttachmentNameConflict(entry.name.clone()) }
+        items.begin_object()
+        items.field_str("id", new_artifact_entity_id("att_")?)
+        items.field_str("name", entry.name)
+        items.field_str("media", entry.type)
+        items.field_u64("size", entry.size)
+        items.field_u64("offset_bytes", offset)
+        items.end_object()
+        offset += entry.size
+    }
+    if offset != body.len { fail ArchiveError.Malformed }
+    items.end_array()
+    let metadata = std.json.Writer.finish(move items)
+    let connection = Database.acquire()?
+    defer Database.release(connection)
+    execute_on(connection, "BEGIN")?
+    let owner = lock_artifact(connection, artifact)?
+    let conflict = query_on(connection, """
+        SELECT prior.name FROM ROWS FROM (json_to_recordset($2::json) AS (name text)) WITH ORDINALITY f
+        JOIN artifact_attachments prior ON prior.artifact_id=$1 AND prior.name=f.name
+        ORDER BY f.ordinality LIMIT 1
+        """, [artifact.clone(), metadata.clone()])?
+    defer Native.clear(conflict)
+    if Native.rows(conflict) > 0 { fail ArchiveError.AttachmentNameConflict(required_text(conflict, 0, 0)?) }
+    check_artifact_quota(connection, owner, 0, body.len)?
+    let result = insert_attachment_batch(connection, artifact, metadata, body)?
+    defer Native.clear(result)
+    if Native.rows(result).to_u64() != entries.len() { fail ArchiveError.Http { status: 503, code: "try_again" } }
+    let output = std.json.Writer.new()
+    output.begin_object()
+    output.key("attachments")
+    output.begin_array()
+    for row in 0..Native.rows(result) {
+        output.begin_object()
+        output.field_str("attachment_id", required_text(result, row, 0)?)
+        output.field_str("name", required_text(result, row, 1)?)
+        output.field_str("type", required_text(result, row, 2)?)
+        output.field_u64("size", std.num.parse_u64(required_text(result, row, 3)?)?)
+        output.end_object()
+    }
+    output.end_array()
+    output.end_object()
+    execute_on(connection, "COMMIT")?
+    std.json.Writer.finish(move output)
+}
+
+priv fn insert_attachment_batch(connection: u64, artifact: str, metadata: str, body: [u8]) -> u64
+    needs { Native } fails { ArchiveError, std.Malformed } {
+    let sql = """
+        WITH files AS MATERIALIZED (
+            SELECT * FROM ROWS FROM (json_to_recordset($2::json)
+                AS (id text,name text,media text,size int,offset_bytes int)) WITH ORDINALITY f
+        ), inserted AS (
+            INSERT INTO artifact_attachments(id,artifact_id,name,media_type,size,content)
+            SELECT id,$1,name,media,size,substring($3::bytea FROM offset_bytes + 1 FOR size) FROM files
+            ON CONFLICT DO NOTHING RETURNING id,name
+        )
+        SELECT inserted.id,f.name,f.media,f.size::text
+        FROM files f JOIN inserted ON inserted.id=f.id AND inserted.name=f.name
+        ORDER BY f.ordinality
+        """
+    let result = provide { std.mem.Arena } {
+        Native.insert_attachments(connection, std.ffi.CStr.from_str(sql)?, std.ffi.CStr.from_str(artifact)?,
+            std.ffi.CStr.from_str(metadata)?, body)
+    }
+    if result == 0 { fail ArchiveError.Database }
+    result
+}
+
+priv fn download_attachment(id: str) -> (http.ResponseHead, DownloadBody)
+    needs { Native, Database } fails { ArchiveError, std.Malformed } {
+    if !valid_attachment_id(id) { fail ArchiveError.Missing }
+    let result = query("SELECT name,media_type,content FROM artifact_attachments WHERE id=$1", [id.clone()])?
+    defer Native.clear(result)
+    if Native.rows(result) == 0 { fail ArchiveError.Missing }
+    attachment_content(result, 0)?
+}
+
+priv fn attachment_content(result: u64, row: i32) -> (http.ResponseHead, DownloadBody)
+    needs { Native } fails { ArchiveError, std.Malformed } {
+    let name = required_text(result, row, 0)?
+    let media = required_text(result, row, 1)?
+    let .Some(content) = read_cell(result, row, 2) else { fail ArchiveError.InvalidEvidence }
+    let encoded = ""
+    std.url.encode_component(mut encoded, name)
+    let head = raw_artifact_head(media, content.len())?
+    let headers = try {
+        head.with_header("content-disposition", "attachment; filename*=UTF-8''$encoded")?
+    } catch { _ => fail ArchiveError.InvalidEvidence }
+    (move headers, .Binary(move content))
+}
+
+priv fn raw_artifact_head(media: str, size: u64) -> http.ResponseHead fails { ArchiveError } {
+    try {
+        let head = http.ResponseHead.ok().with_content_type(media)?
+        let sized = head.with_header("spool-content-length", "$size")?
+        sized.with_header("x-content-type-options", "nosniff")?
+    } catch { _ => fail ArchiveError.InvalidEvidence }
+}

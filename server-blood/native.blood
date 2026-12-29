@@ -5,6 +5,7 @@ priv shareable extern service Native {
     fn disconnect(connection: u64) = "spool_archive_disconnect"
     fn reset_transaction(connection: u64) -> i32 = "spool_archive_reset_transaction"
     fn query(connection: u64, sql: std.ffi.CStr, addresses: [u64]) -> u64 = "spool_archive_query"
+    fn insert_attachments(connection: u64, sql: std.ffi.CStr, artifact: std.ffi.CStr, metadata: std.ffi.CStr, bytes: [u8]) -> u64 = "spool_archive_insert_attachments"
     fn script(connection: u64, sql: std.ffi.CStr) -> i32 = "spool_archive_script"
     fn clear(result: u64) = "spool_archive_clear"
     fn rows(result: u64) -> i32 = "spool_archive_rows"
@@ -28,6 +29,7 @@ priv enum ArchiveError {
     Http { status: u16, code: str },
     Edit { code: str, index: u64 },
     PageTitleConflict(str),
+    AttachmentNameConflict(str),
     Database,
     Missing,
     RevisionChanged(str),

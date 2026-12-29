@@ -6,7 +6,7 @@ priv shareable service ArtifactReferences {
 
 priv layer ArtifactWorker(command: Option<std.sys.Command>): ArtifactReferences needs { std.sys.Process } {
     fn names(media: str, text: str) -> str fails { ArchiveError, std.Malformed, std.sys.IoError } {
-        if !(media == "text/html" || media == "text/markdown" || media == "image/svg+xml") { return "[]" }
+        if !(media == "text/html" || media == "text/markdown") { return "[]" }
         let .Some(worker) = command else { fail ArchiveError.Http { status: 503, code: "unavailable" } }
         let request = "{\"operation\":\"references\",\"media\":\"$media\"}"
         let names = run_artifact_worker(worker, request, text, ARTIFACT_LIMIT)?

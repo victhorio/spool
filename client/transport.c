@@ -21,6 +21,7 @@ typedef struct {
     int socket;
     int started;
     int too_large;
+    int file;
     const char *reader;
 } Http;
 
@@ -85,13 +86,41 @@ static int send_all(int fd, const char *data, size_t len) {
     return 1;
 }
 
-static int start_response(Http *http, int status) {
-    char head[160];
-    int len = snprintf(head, sizeof head,
-        "HTTP/1.1 %d Spool\r\nConnection: close\r\nContent-Type: %s\r\n",
-        status, http->limit == 0 && status == 200 ? "application/x-ndjson" : "application/json");
+static const char *response_header(CURL *curl, const char *name) {
+    struct curl_header *header;
+    if (curl_easy_header(curl, name, 0, CURLH_HEADER, -1, &header) != CURLHE_OK ||
+        header->amount != 1 || strpbrk(header->value, "\r\n")) return NULL;
+    return header->value;
+}
+
+static int start_response(Http *http, int status, size_t first_chunk, int complete) {
+    const char *type = http->limit == 0 && status == 200 ? "application/x-ndjson" : "application/json";
+    const char *disposition = NULL;
+    char size[48] = "";
+    if (http->file && status == 200) {
+        type = response_header(http->easy, "Content-Type");
+        const char *length = response_header(http->easy, "Spool-Content-Length");
+        if (!type || strlen(type) > 127 || !length || !*length) return 0;
+        size_t total = 0;
+        for (const char *p = length; *p; p++) {
+            if (*p < '0' || *p > '9') return 0;
+            total = total * 10 + (*p - '0');
+            if (total > http->limit) return 0;
+        }
+        if (first_chunk > total || (complete && total != 0)) return 0;
+        http->limit = total;
+        disposition = response_header(http->easy, "Content-Disposition");
+        if (disposition && strlen(disposition) > 1024) return 0;
+        snprintf(size, sizeof size, "Content-Length: %zu\r\n", total);
+    }
+    char head[256];
+    int len = snprintf(head, sizeof head, "HTTP/1.1 %d Spool\r\nConnection: close\r\nContent-Type: %s\r\n%s",
+                       status, type, size);
     http->started = 1;
     return send_all(http->socket, head, (size_t)len) &&
+           (!disposition || (send_all(http->socket, "Content-Disposition: ", 21) &&
+                             send_all(http->socket, disposition, strlen(disposition)) &&
+                             send_all(http->socket, "\r\n", 2))) &&
            (!http->reader[0] || (send_all(http->socket, http->reader, strlen(http->reader)) &&
                                 send_all(http->socket, "\r\n", 2))) &&
            send_all(http->socket, "\r\n", 2);
@@ -100,12 +129,13 @@ static int start_response(Http *http, int status) {
 static size_t forward(char *data, size_t unit, size_t count, void *context) {
     Http *http = context;
     size_t len = unit * count;
+    if (!len) return 0;
     if (!http->started) {
         long status = 0;
         curl_easy_getinfo(http->easy, CURLINFO_RESPONSE_CODE, &status);
-        if (!status || !start_response(http, (int)status)) return 0;
+        if (!status || !start_response(http, (int)status, len, 0)) return 0;
     }
-    if (http->limit && len > http->limit - http->len) return 0;
+    if ((http->file || http->limit) && len > http->limit - http->len) return 0;
     if (!send_all(http->socket, data, len)) return 0;
     http->len += len;
     return len;
@@ -133,7 +163,7 @@ done:
 int32_t spool_http_request(uint64_t handle, const char *url, const char *method,
                           const char *credential, const char *type, const char *reader, int32_t local,
                           const unsigned char *body, size_t length,
-                          uint64_t timeout, uint64_t limit, int32_t output) {
+                          uint64_t timeout, uint64_t limit, int32_t output, int32_t file) {
     Http *http = (Http *)(uintptr_t)handle;
     CURL *curl = http->easy;
     http->len = 0;
@@ -141,6 +171,7 @@ int32_t spool_http_request(uint64_t handle, const char *url, const char *method,
     http->socket = output;
     http->started = 0;
     http->too_large = 0;
+    http->file = file;
     http->reader = reader;
     curl_easy_reset(curl);
     curl_easy_setopt(curl, CURLOPT_URL, url);
@@ -191,7 +222,7 @@ int32_t spool_http_request(uint64_t handle, const char *url, const char *method,
         status = 413;
     }
     if (output >= 0) {
-        if (status && !http->started) start_response(http, (int)status);
+        if (status && !http->started && !start_response(http, (int)status, 0, 1)) status = 0;
         if (http->started) status = 200; // The caller must not send a second HTTP response.
     }
     curl_slist_free_all(headers);
