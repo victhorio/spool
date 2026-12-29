@@ -13,6 +13,7 @@ test("scoped MCP uses the Antigravity source and can cancel while resolving a re
   const reader = "https://spool.example"
   const statusRequested = Promise.withResolvers<void>()
   const releaseStatus = Promise.withResolvers<void>()
+  const releaseBatch = Promise.withResolvers<void>()
   const submissions: unknown[] = []
   const routes: string[] = []
   const server = Bun.serve({ unix: socket, async fetch(request) {
@@ -25,7 +26,11 @@ test("scoped MCP uses the Antigravity source and can cancel while resolving a re
     expect(request.headers.get("authorization")).toBeNull()
     expect(request.headers.get("spool-runtime")).toBe("antigravity")
     routes.push(pathname)
-    if (pathname === "/v1/delivery/machines") return Response.json({ machines: [] })
+    if (pathname === "/v1/delivery/machines") {
+      const input = await request.json()
+      if (input.machine) await releaseBatch.promise
+      return Response.json({ machines: [] })
+    }
     if (request.method === "GET") return Response.json({ request: pathname.split("/").at(-1), state: "queued" })
     const body = await request.json()
     submissions.push(body)
@@ -73,8 +78,23 @@ test("scoped MCP uses the Antigravity source and can cancel while resolving a re
     tool(7, "delivery_status", { request })
     expect(JSON.parse((await next()).result.content[0].text)).toEqual({ request, state: "queued" })
     expect(routes).toEqual(["/v1/delivery/message", "/v1/delivery/machines", `/v1/delivery/${request}`])
+
+    const batch = [10, 11, 12, 13, 14, 15, 16, 17, 18]
+    for (const id of batch) tool(id, "list_machines", { machine: "loopback" })
+    tool(18, "list_machines", { machine: "loopback" })
+    expect(await next()).toMatchObject({ id: 18, error: { code: -32600 } })
+    releaseBatch.resolve()
+    const seen: number[] = []
+    for (const _ of batch) {
+      const reply = await next()
+      expect(reply.error).toBeUndefined()
+      expect(JSON.parse(reply.result.content[0].text)).toEqual({ machines: [] })
+      seen.push(reply.id)
+    }
+    expect(seen.sort((a, b) => a - b)).toEqual(batch)
   } finally {
     releaseStatus.resolve()
+    releaseBatch.resolve()
     lines.close()
     mcp.kill()
     await mcp.exited

@@ -83,8 +83,8 @@ for await (const line of input) {
       } })
       break
     case "tools/call": {
-      if (pending.has(id) || pending.size >= 8) {
-        respond(id, { error: { code: -32600, message: "Duplicate or too many pending tool calls" } })
+      if (pending.has(id)) {
+        respond(id, { error: { code: -32600, message: "Duplicate pending tool call ID" } })
         break
       }
       const controller = new AbortController()
