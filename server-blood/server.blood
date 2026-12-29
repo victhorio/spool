@@ -638,7 +638,7 @@ priv fn serve(url: str, port: u16, migrate_at_start: bool) -> u8
             let ready = query("""
                 SELECT 1 FROM archive_revision_state
                 WHERE epoch=$1::bigint AND EXISTS (
-                  SELECT FROM pg_attribute WHERE attrelid=to_regclass('deliveries') AND attname='offer_until' AND NOT attisdropped
+                   SELECT FROM pg_attribute WHERE attrelid=to_regclass('deliveries') AND attname='waiting_lease' AND NOT attisdropped
                 )
                 """, ["$epoch"])?
             defer Native.clear(ready)

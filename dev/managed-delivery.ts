@@ -88,7 +88,8 @@ export async function validateManagedDelivery(
     assert.match(registered.session_ref, /^0\/[1-9]\d*$/)
     assert.equal((await call(antigravity, `${prefix}/register`, { ...registration, session: independent }, 409)).error.code,
       "registration_conflict")
-    const first = await send(opencode, localOpen, registered.session_ref, "Reply during registration retry")
+    const firstBody = { id: Bun.randomUUIDv7(), from: localOpen, session: registered.session_ref, text: "Reply during registration retry" }
+    const first = await call(opencode, `${prefix}/message`, firstBody)
     const duringRetry = (await poll()).commands
     assert(duringRetry.every((item: { id: string }) => item.id === agyStart.id))
     assert.equal((await call(opencode, `${prefix}/${first.request}`)).state, "queued")
@@ -103,19 +104,36 @@ export async function validateManagedDelivery(
     const second = await send(opencode, localOpen, received.from.ref, "Second OpenCode reply")
     assert.deepEqual((await poll({ managed: [managed], running: [managed], outcomes: [ack(agyStart.id)] })).commands, [])
     assert.deepEqual(await agyStart.receipt, { request: agyStart.id, state: "accepted", ...registered })
-    // A reply queued at the start of an active turn can still be offered after the turn.
-    await sql(`UPDATE deliveries SET created_at=created_at-interval '31 minutes', offer_until=offer_until-interval '31 minutes'
+    // Advance the queue past both the old offer deadline and the receipt retention period.
+    await sql(`UPDATE deliveries SET created_at=created_at-interval '2 hours',offer_until=offer_until-interval '2 hours'
       WHERE id IN ('${first.request}','${second.request}')`)
     assert.deepEqual((await poll({ managed: [managed], running: [managed] })).commands, [])
     assert.equal((await call(opencode, `${prefix}/${first.request}`)).state, "queued")
-    assert.deepEqual((await poll({ managed: [managed] })).commands.map((item: { id: string }) => item.id), [first.request])
+    assert.deepEqual(await call(opencode, `${prefix}/message`, firstBody), first)
+    const [firstOffer, ...more] = (await poll({ managed: [managed] })).commands
+    assert.deepEqual(more, [])
+    assert.equal(firstOffer.id, first.request)
+    assert.equal(firstOffer.replayed, false)
+    assert.ok(firstOffer.expires_in_ms > 39 * 60_000 && firstOffer.expires_in_ms <= 40 * 60_000)
     assert.deepEqual((await poll({ managed: [managed] })).commands, [])
+    assert.equal((await call(opencode, `${prefix}/${second.request}`)).state, "queued")
+    await sql(`UPDATE deliveries SET offered_at=now()-interval '6 seconds',offer_until=now()+interval '10 minutes'
+      WHERE id='${first.request}'`)
+    const [retryOffer, ...extra] = (await poll({ managed: [managed] })).commands
+    assert.deepEqual(extra, [])
+    assert.equal(retryOffer.id, first.request)
+    assert.equal(retryOffer.replayed, true)
+    assert.ok(retryOffer.expires_in_ms > 9 * 60_000 && retryOffer.expires_in_ms <= 10 * 60_000)
     assert.deepEqual((await poll({ managed: [managed], outcomes: [ack(first.request)] })).commands
       .map((item: { id: string }) => item.id), [second.request])
+    assert.equal((await call(opencode, `${prefix}/${first.request}`)).state, "accepted")
+    assert.equal((await call(opencode, `${prefix}/message`, firstBody)).state, "accepted")
     await sql(`UPDATE deliveries SET offer_until=now()-interval '30 seconds' WHERE id='${second.request}'`)
     assert.equal((await call(opencode, `${prefix}/${second.request}`)).state, "queued")
     await poll({ managed: [managed], outcomes: [ack(second.request)] })
     assert.equal((await call(opencode, `${prefix}/${second.request}`)).state, "accepted")
+    await sql(`UPDATE deliveries SET receipt_since=now()-interval '66 minutes' WHERE id='${first.request}'`)
+    await call(opencode, `${prefix}/${first.request}`, undefined, 404)
 
     const ownerRoute = `${prefix}/owner`
     const ownerBody = { session: command.from.ref, text: "Owner to OpenCode" }
@@ -181,6 +199,63 @@ export async function validateManagedDelivery(
     assert.deepEqual(await call(opencode, `${prefix}/${undelivered.request}`), {
       request: undelivered.request, state: "failed", code: "session_offline",
     })
+
+    const existingSessions = Array.from({ length: 100 }, () => crypto.randomUUID())
+    const provisioned = existingSessions.map(session => ({ session, id: crypto.randomUUID() }))
+    await sql(`INSERT INTO managed_sessions(source_id, session_id, start_id, instance)
+      SELECT '${antigravity.source_id}', fixture.session, fixture.id, '${instance}'
+      FROM jsonb_to_recordset('${JSON.stringify(provisioned)}') AS fixture(session text, id uuid)`)
+    await poll({ managed: existingSessions, running: existingSessions })
+
+    const additionalStart = start(opencode, antigravity.source_id, localOpen)
+    assert.equal((await nextAgyCommand(existingSessions)).id, additionalStart.id)
+    const additional = crypto.randomUUID()
+    const largeRegistration = { id: additionalStart.id, session: additional, instance }
+    const additionalAddress = await call(antigravity, `${prefix}/register`, largeRegistration)
+    assert.deepEqual(await call(antigravity, `${prefix}/register`, largeRegistration), additionalAddress)
+    await capture(additional)
+    assert.equal(await readStatus(additionalAddress.session_ref), "idle")
+
+    const liveSessions = [...existingSessions, additional]
+    const pending = existingSessions.map(session => ({ session, id: crypto.randomUUID() }))
+    await sql(`INSERT INTO deliveries(id, source_id, session_id, text, offered_protocol, offered_instance)
+      SELECT fixture.id, '${antigravity.source_id}', fixture.session, 'Fixture outcome', 2, '${instance}'
+      FROM jsonb_to_recordset('${JSON.stringify(pending)}') AS fixture(session text, id uuid)`)
+    const outcomes = [...pending.map(item => ack(item.id)), ack(additionalStart.id)]
+    assert.deepEqual((await poll({ managed: liveSessions, running: liveSessions,
+      outcomes })).commands, [])
+    assert.equal((await additionalStart.receipt).state, "accepted")
+    assert.equal(await sql(`SELECT count(*) FROM deliveries
+      WHERE source_id='${antigravity.source_id}' AND offered_instance='${instance}'
+        AND id IN (${pending.map(item => `'${item.id}'`).join(",")})
+        AND outcome='accepted' AND text IS NULL`), String(pending.length))
+    assert.equal(await readStatus(additionalAddress.session_ref), "running")
+    assert.equal((await poll({ managed: liveSessions, running: [...liveSessions, independent] }, 400)).error.code, "malformed_request")
+    assert.equal((await poll({ managed: [...liveSessions, additional] }, 400)).error.code, "malformed_request")
+    assert.equal((await poll({ managed: [...liveSessions, independent] }, 409)).error.code, "presence_conflict")
+    assert.equal(await readStatus(additionalAddress.session_ref), "running")
+    const replyToBusy = await send(opencode, localOpen, additionalAddress.session_ref, "Only offer when idle")
+    assert.deepEqual((await poll({ managed: liveSessions, running: liveSessions })).commands, [])
+    assert.equal((await call(opencode, `${prefix}/${replyToBusy.request}`)).state, "queued")
+    const nowIdle = await poll({ managed: liveSessions, running: existingSessions })
+    assert.deepEqual(nowIdle.commands.map((item: { id: string }) => item.id), [replyToBusy.request])
+    await poll({ managed: liveSessions, outcomes: [ack(replyToBusy.request)] })
+    assert.equal((await call(opencode, `${prefix}/${replyToBusy.request}`)).state, "accepted")
+    for (const body of [{ ...openPoll, running: liveSessions }, { ...openPoll, outcomes }]) {
+      assert.equal((await call(opencode, `${prefix}/poll`, body, 400)).error.code, "malformed_request")
+    }
+
+    await poll({ managed: liveSessions, running: [additional] })
+    const lost = await send(opencode, localOpen, additionalAddress.session_ref, "Do not carry this past a dead lease")
+    await sql(`UPDATE deliveries SET created_at=created_at-interval '2 hours' WHERE id='${lost.request}';
+      UPDATE machine_presence SET polled_at=now()-interval '61 seconds' WHERE source_id='${antigravity.source_id}'`)
+    const offline = { request: lost.request, state: "failed", code: "session_offline" }
+    assert.deepEqual((await poll({ managed: liveSessions })).commands, [])
+    assert.deepEqual(await call(opencode, `${prefix}/${lost.request}`), offline)
+    const afterGap = await send(opencode, localOpen, additionalAddress.session_ref, "New delivery after recovery")
+    assert.equal((await nextAgyCommand(liveSessions)).id, afterGap.request)
+    await poll({ managed: liveSessions, outcomes: [ack(afterGap.request)] })
+
     const replacement = crypto.randomUUID()
     assert.equal((await poll({ instance: replacement, managed: [managed] }, 409)).error.code, "presence_conflict")
     await poll({ instance: replacement, starts_enabled: false })
