@@ -1,0 +1,263 @@
+namespace spool_archive
+
+priv const PAGE_EDIT_WORK_LIMIT: u64 = 256 * 1024 * 1024
+
+priv struct PageUpload {
+    media: str,
+    size: u64,
+    payload: str,
+    is_text: bool,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PageEdit { old: str, new: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PagePatch {
+    expected_revision: str,
+    title: Option<str> = .None,
+    edits: Option<Vec<PageEdit>> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PageDeletion { expected_revision: str, delete: bool }
+
+priv enum PageChange {
+    Delete,
+    Rename(str),
+    Edit { title: Option<str>, edits: Vec<PageEdit> },
+    Replace { title: Option<str>, upload: PageUpload },
+}
+
+priv fn parse_page_upload(req: http.Request) -> PageUpload fails { ArchiveError } {
+    require_identity(req)?
+    let .Some(header) = req.header("content-type") else { fail ArchiveError.UnsupportedContentType }
+    let parts = header.split(";")
+    let media = parts[0].trim().lower()
+    let text = media == "text/markdown" || media == "text/html" || media == "text/plain" || media == "image/svg+xml"
+    let image = media == "image/png" || media == "image/jpeg" || media == "image/gif" || media == "image/webp"
+    if !text && !image { fail ArchiveError.UnsupportedContentType }
+    for i in 1..parts.len() {
+        let param = parts[i]
+        let equals = param.find("=") ?? fail ArchiveError.UnsupportedContentType
+        let name = param[0..equals].clone().trim().lower()
+        let value = param[equals + 1..param.len()].clone().trim().lower()
+        if !text || name != "charset" || !(value == "utf-8" || value == "\"utf-8\"") {
+            fail ArchiveError.UnsupportedContentType
+        }
+    }
+    let bytes = req.body_bytes()
+    if bytes.len > ARTIFACT_LIMIT { fail ArchiveError.TooLarge }
+    if text {
+        let value = std.bytes.to_str(bytes) catch { _ => fail ArchiveError.Http { status: 422, code: "invalid_content" } }
+        if value.contains("\0") { fail ArchiveError.Http { status: 422, code: "invalid_content" } }
+        return PageUpload { media: move media, size: bytes.len, payload: move value, is_text: true }
+    }
+    let recognized = match media {
+        "image/png" => std.bytes.starts_with(bytes, b"\x89PNG\r\n\x1a\n"),
+        "image/jpeg" => std.bytes.starts_with(bytes, b"\xff\xd8\xff"),
+        "image/gif" => std.bytes.starts_with(bytes, b"GIF87a") || std.bytes.starts_with(bytes, b"GIF89a"),
+        _ => bytes.len >= 12 && bytes[0..4] == b"RIFF" && bytes[8..12] == b"WEBP",
+    }
+    if !recognized { fail ArchiveError.Http { status: 422, code: "invalid_content" } }
+    PageUpload { media: move media, size: bytes.len, payload: std.enc.base64_str(bytes, .Standard), is_text: false }
+}
+
+priv fn check_page_title(connection: u64, artifact: str, page: str, title: str)
+    needs { Native } fails { ArchiveError, std.Malformed } {
+    let result = query_on(connection, """
+        SELECT 1 FROM artifact_pages WHERE artifact_id=$1 AND title=$2 AND id<>$3
+        """, [artifact.clone(), title.clone(), page.clone()])?
+    defer Native.clear(result)
+    if Native.rows(result) != 0 { fail ArchiveError.PageTitleConflict(title.clone()) }
+}
+
+priv fn page_receipt(origin: str, artifact: str, id: str, title: str, revision: str) -> str {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("page_id", id)
+    out.field_str("title", title)
+    out.field_str("revision", revision)
+    out.field_str("url", page_url(origin, artifact, id))
+    out.end_object()
+    std.json.Writer.finish(move out)
+}
+
+priv fn add_page(artifact: str, raw_title: str, upload: PageUpload, origin: str) -> str
+    needs { Native, Database, std.sys.Random, ArtifactReferences }
+    fails { ArchiveError, std.Malformed, std.Overflow, std.sys.IoError } {
+    if !valid_artifact_id(artifact) { fail ArchiveError.Missing }
+    let title = valid_title(raw_title)?
+    let names = ArtifactReferences.names(upload.media, upload.payload)?
+    let connection = Database.acquire()?
+    defer Database.release(connection)
+    execute_on(connection, "BEGIN")?
+    let source = lock_artifact(connection, artifact)?
+    check_page_title(connection, artifact, "", title)?
+    check_artifact_quota(connection, source, 0, upload.size)?
+    for _ in 0..3 {
+        let id = new_artifact_entity_id("page_")?
+        let result = query_on(connection, """
+            INSERT INTO artifact_pages (id,artifact_id,title,media_type,size,text_content,binary_content)
+            VALUES ($1,$2,$3,$4,$5::int,
+                CASE WHEN $6::bool THEN $7 END,
+                CASE WHEN NOT $6::bool THEN decode($7,'base64') END)
+            ON CONFLICT (id) DO NOTHING RETURNING id
+            """, [id.clone(), artifact.clone(), title.clone(), upload.media.clone(),
+                "${upload.size}", "${upload.is_text}", upload.payload.clone()])?
+        defer Native.clear(result)
+        if Native.rows(result) == 0 { continue }
+        if names != "[]" { write_page_references(connection, artifact, id, names)? }
+        Native.clear(query_on(connection, """
+            UPDATE artifacts SET updated_at=greatest(updated_at,statement_timestamp()),
+                published_at=coalesce(published_at,statement_timestamp()) WHERE id=$1
+            """, [artifact.clone()])?)
+        execute_on(connection, "COMMIT")?
+        return page_receipt(origin, artifact, id, title, "1")
+    }
+    fail ArchiveError.Http { status: 503, code: "try_again" }
+}
+
+priv fn page_artifact_id(connection: u64, page: str) -> str
+    needs { Native } fails { ArchiveError, std.Malformed } {
+    if !valid_page_id(page) { fail ArchiveError.Missing }
+    let result = query_on(connection, "SELECT artifact_id FROM artifact_pages WHERE id=$1", [page.clone()])?
+    defer Native.clear(result)
+    if Native.rows(result) == 0 { fail ArchiveError.Missing }
+    required_text(result, 0, 0)?
+}
+
+priv fn page_revision(expected: str) -> i64 fails { ArchiveError } {
+    let revision = std.num.parse_i64(expected) ?? 0
+    if revision <= 0 { fail ArchiveError.Malformed }
+    revision
+}
+
+priv fn optional_page_title(title: Option<str>) -> Option<str> fails { ArchiveError } {
+    if title is .Some(value) { return .Some(valid_title(value)?) }
+    .None
+}
+
+priv fn parse_page_change(body: str) -> (str, PageChange) fails { ArchiveError } {
+    let deletion: Option<PageDeletion> = try std.json.decode<PageDeletion>(body)
+    if deletion is .Some(input) {
+        if !input.delete { fail ArchiveError.Malformed }
+        return (input.expected_revision.clone(), .Delete)
+    }
+    let input = std.json.decode<PagePatch>(body) catch { _ => fail ArchiveError.Malformed }
+    let title = optional_page_title(input.title)?
+    if input.edits is .Some(edits) {
+        if edits.is_empty() { fail ArchiveError.Malformed }
+        if edits.len() > 256 { fail ArchiveError.Http { status: 422, code: "page_edit_limit_exceeded" } }
+        for edit in edits {
+            if edit.old.is_empty() || edit.old.contains("\0") || edit.new.contains("\0") { fail ArchiveError.Malformed }
+        }
+        return (input.expected_revision.clone(), .Edit { title: move title, edits: edits.clone() })
+    }
+    let .Some(name) = title else { fail ArchiveError.Malformed }
+    (input.expected_revision.clone(), .Rename(move name))
+}
+
+priv fn update_page(id: str, raw_revision: str, move change: PageChange, origin: str) -> str
+    needs { Native, Database, ArtifactReferences }
+    fails { ArchiveError, std.Malformed, std.Overflow, std.sys.IoError } {
+    if !valid_page_id(id) { fail ArchiveError.Missing }
+    let expected = page_revision(raw_revision)?
+    let deleting = change is .Delete
+    let (new_title, upload): (Option<str>, Option<PageUpload>) = match move change {
+        .Rename(title) => (.Some(move title), .None),
+        .Edit { title, edits } => (move title, .Some(edit_page_content(id, expected, edits)?)),
+        .Replace { title, upload } => (move title, .Some(move upload)),
+        .Delete => (.None, .None),
+    }
+    let names = if upload is .Some(content) { ArtifactReferences.names(content.media, content.payload)? } else { "[]" }
+    let connection = Database.acquire()?
+    defer Database.release(connection)
+    execute_on(connection, "BEGIN")?
+    let artifact = page_artifact_id(connection, id)?
+    let source = lock_artifact(connection, artifact)?
+    let current = query_on(connection, """
+        SELECT revision::text,title,size::text FROM artifact_pages WHERE id=$1
+        """, [id.clone()])?
+    defer Native.clear(current)
+    if Native.rows(current) == 0 { fail ArchiveError.Missing }
+    let prior = required_text(current, 0, 0)?
+    if expected != std.num.parse_i64(prior)? { fail ArchiveError.RevisionConflict(move prior) }
+    if deleting {
+        Native.clear(query_on(connection, "DELETE FROM artifact_pages WHERE id=$1", [id.clone()])?)
+        Native.clear(query_on(connection, """
+            UPDATE artifacts SET updated_at=greatest(updated_at,statement_timestamp()),
+                published_at=CASE WHEN EXISTS (SELECT 1 FROM artifact_pages WHERE artifact_id=$1)
+                THEN published_at END WHERE id=$1
+            """, [artifact.clone()])?)
+        execute_on(connection, "COMMIT")?
+        return "{\"page_id\":\"$id\"}"
+    }
+    let current_title = required_text(current, 0, 1)?
+    let title = move new_title ?? current_title.clone()
+    if title != current_title { check_page_title(connection, artifact, id, title)? }
+    let revision = if move upload is .Some(content) {
+        let size = std.num.parse_u64(required_text(current, 0, 2)?)?
+        check_artifact_quota(connection, source, size, content.size)?
+        save_page_content(connection, artifact, id, title, content, names)?
+    } else {
+        let updated = query_on(connection, """
+            UPDATE artifact_pages SET revision=revision+1,title=$2 WHERE id=$1 RETURNING revision::text
+            """, [id.clone(), title.clone()])?
+        defer Native.clear(updated)
+        required_text(updated, 0, 0)?
+    }
+    Native.clear(query_on(connection, """
+        UPDATE artifacts SET updated_at=greatest(updated_at,statement_timestamp()) WHERE id=$1
+        """, [artifact.clone()])?)
+    execute_on(connection, "COMMIT")?
+    page_receipt(origin, artifact, id, title, revision)
+}
+
+priv fn save_page_content(connection: u64, artifact: str, id: str, title: str, upload: PageUpload, names: str)
+    -> str needs { Native } fails { ArchiveError, std.Malformed } {
+    let result = query_on(connection, """
+        UPDATE artifact_pages SET media_type=$2,size=$3::int, title=$6, revision=revision+1,
+            text_content=CASE WHEN $4::bool THEN $5 END,
+            binary_content=CASE WHEN NOT $4::bool THEN decode($5,'base64') END
+        WHERE id=$1 RETURNING revision::text
+        """, [id.clone(), upload.media.clone(), "${upload.size}", "${upload.is_text}", upload.payload.clone(), title.clone()])?
+    defer Native.clear(result)
+    write_page_references(connection, artifact, id, names)?
+    required_text(result, 0, 0)?
+}
+
+priv fn edit_page_content(id: str, expected: i64, edits: [PageEdit]) -> PageUpload
+    needs { Native, Database } fails { ArchiveError, std.Malformed, std.Overflow } {
+    let result = query("""
+        SELECT revision::text,media_type,CASE WHEN revision=$2::bigint THEN text_content END
+        FROM artifact_pages WHERE id=$1
+        """, [id.clone(), "$expected"])?
+    defer Native.clear(result)
+    if Native.rows(result) == 0 { fail ArchiveError.Missing }
+    let revision = required_text(result, 0, 0)?
+    if std.num.parse_i64(revision)? != expected { fail ArchiveError.RevisionConflict(move revision) }
+    let .Some(original) = read_text(result, 0, 2)? else { fail ArchiveError.Http { status: 422, code: "not_text" } }
+    let text = apply_artifact_edits(move original, edits)?
+    if text.len() > ARTIFACT_LIMIT { fail ArchiveError.TooLarge }
+    PageUpload { media: required_text(result, 0, 1)?, size: text.len(), payload: move text, is_text: true }
+}
+
+priv fn apply_artifact_edits(move original: str, edits: [PageEdit]) -> str fails { ArchiveError } {
+    let text = move original
+    let work: u64 = 0
+    for i in 0..edits.len {
+        let edit = edits[i]
+        work += text.len() + edit.new.len()
+        if work > PAGE_EDIT_WORK_LIMIT { fail ArchiveError.Http { status: 422, code: "page_edit_limit_exceeded" } }
+        let start = text.find(edit.old) catch { _ => fail ArchiveError.Edit { code: "edit_not_found", index: i } }
+        let next = start + std.text.decode_char(text, start).len
+        let later: Option<u64> = try text.find_from(edit.old, next)
+        if later.is_some() { fail ArchiveError.Edit { code: "edit_not_unique", index: i } }
+        text = "${text[0..start]}${edit.new}${text[start + edit.old.len()..text.len()]}"
+    }
+    move text
+}

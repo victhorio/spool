@@ -1,24 +1,11 @@
 namespace spool_archive
 
-priv const RETENTION_RULE: str = """
-    FROM artifacts a
-    LEFT JOIN artifact_owner owner ON owner.artifact_id=a.id
-    CROSS JOIN LATERAL (SELECT greatest(owner.grace_until,CASE
-      WHEN owner.last_opened_at IS NULL THEN a.created_at+interval '48 hours'
-      ELSE owner.last_opened_at+interval '1440 hours' END) AS expires_at) expiry
-    WHERE a.share_token IS NULL AND a.created_at<=now()-interval '48 hours'
-      AND NOT coalesce(owner.favorite,false) AND expiry.expires_at<=now()
-      AND (a.media_type NOT LIKE 'image/%' OR NOT EXISTS (
-        SELECT 1 FROM artifact_image_references ref WHERE ref.image_id=a.id
-      ))
-    """
-
 priv fn purge_session(source: str, session: str, epoch: u32) -> str
     needs { Native, Database } fails { ArchiveError, std.Malformed } {
     let connection = Database.acquire()?
     defer Database.release(connection)
     begin_archive_write(connection, epoch)?
-    execute_on(connection, "SELECT pg_advisory_xact_lock_shared(187394170,10)")?
+    lock_artifact_lifecycle(connection)?
     cancel_deliveries(connection, source, .Some(session.clone()))?
     let pair = [source.clone(), session.clone()]
     let inserted = query_on(connection, """
@@ -84,7 +71,7 @@ priv fn purge_artifact(id: str) -> str needs { Native, Database } fails { Archiv
     let connection = Database.acquire()?
     defer Database.release(connection)
     execute_on(connection, "BEGIN")?
-    execute_on(connection, "SELECT pg_advisory_xact_lock_shared(187394170,10)")?
+    lock_artifact_lifecycle(connection)?
     let removed = query_on(connection, """
         WITH live AS (DELETE FROM artifacts WHERE id=$1 RETURNING id),
         expired AS (DELETE FROM expired_artifacts WHERE id=$1 RETURNING id)
@@ -94,37 +81,6 @@ priv fn purge_artifact(id: str) -> str needs { Native, Database } fails { Archiv
     if Native.rows(removed) == 0 { fail ArchiveError.Missing }
     execute_on(connection, "COMMIT")?
     "{\"id\":\"$id\",\"deleted\":true}"
-}
-
-priv fn preview_retention() -> str needs { Native, Database } fails { ArchiveError, std.Malformed } {
-    let result = query("""
-        WITH pending AS (SELECT EXISTS (SELECT 1 FROM artifact_reference_backfill) AS value),
-        eligible AS (
-          SELECT a.id,a.title,${timestamp_sql("expiry.expires_at")} AS expires_at
-          $RETENTION_RULE AND NOT (SELECT value FROM pending) ORDER BY a.created_at,a.id LIMIT 101
-        )
-        SELECT pending.value::text,eligible.id,eligible.title,eligible.expires_at FROM pending LEFT JOIN eligible ON true
-        """, [])?
-    defer Native.clear(result)
-    let pending = required_text(result, 0, 0)? == "true"
-    let count = if Native.cell_size(result, 0, 1) < 0 { 0 } else { Native.rows(result).to_u64() }
-    let out = std.json.Writer.new()
-    out.begin_object()
-    out.field_bool("references_pending", pending)
-    out.field_bool("more", count > 100)
-    out.key("eligible")
-    out.begin_array()
-    for i in 0..std.num.min(count, 100) {
-        let row = i.to_i32()
-        out.begin_object()
-        out.field_str("id", required_text(result, row, 1)?)
-        out.field_str("title", required_text(result, row, 2)?)
-        out.field_str("expires_at", required_text(result, row, 3)?)
-        out.end_object()
-    }
-    out.end_array()
-    out.end_object()
-    std.json.Writer.finish(move out)
 }
 
 priv struct UnpackResult { converted: u64 = 0, invalid: u64 = 0, first_error: Option<str> = .None }

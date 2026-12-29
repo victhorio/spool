@@ -1,0 +1,69 @@
+namespace spool_archive
+
+priv fn bind_machine_artifacts(mut routes: http.RouterBuilder) fails { http.RouteConflict } {
+    let read = http.RoutePolicy { body_plan: .Worker { max_bytes: .Some(0) }, encoding: .Encoded }
+    let metadata = http.RoutePolicy { body_plan: .Worker { max_bytes: .Some(ARTIFACT_METADATA_LIMIT) }, encoding: .Encoded }
+    let page = http.RoutePolicy { body_plan: .Worker { max_bytes: .Some(ARTIFACT_LIMIT) }, encoding: .Encoded }
+    routes.add(.Get, "/v1/artifacts", ARTIFACT_LIST, read)?
+    routes.add(.Post, "/v1/artifacts", ARTIFACT_CREATE, metadata)?
+    routes.add(.Get, "/v1/artifacts/{id}", ARTIFACT_READ, read)?
+    routes.add(.Patch, "/v1/artifacts/{id}", ARTIFACT_RENAME, metadata)?
+    routes.add(.Post, "/v1/artifacts/{id}/pages", PAGE_ADD, page)?
+    routes.add(.Get, "/v1/pages/{id}", PAGE_READ, read)?
+    routes.add(.Get, "/v1/pages/{id}/content", PAGE_CONTENT, read)?
+    routes.add(.Put, "/v1/pages/{id}", PAGE_REPLACE, page)?
+    routes.add(.Patch, "/v1/pages/{id}", PAGE_CHANGE, page)?
+}
+
+priv fn artifact_machine_route(route: u32) -> bool {
+    route == ARTIFACT_CREATE || route == ARTIFACT_READ || route == ARTIFACT_RENAME || route == PAGE_ADD ||
+        route == PAGE_READ || route == PAGE_CONTENT || route == PAGE_REPLACE || route == PAGE_CHANGE
+}
+
+priv fn artifact_machine_request(req: http.Request, meta: http.RequestMeta, source: str, pairs: [(str, str)]) -> http.Outcome
+    needs { Native, Database, Downloads, ArtifactReferences, std.sys.Random }
+    fails { ArchiveError, std.Malformed, std.Overflow, std.sys.IoError } {
+    let route = meta.route_id
+    let origin = reader_url(req)? ?? ""
+    if route == ARTIFACT_CREATE {
+        for (name, _) in pairs { if name != "session" { fail ArchiveError.Malformed } }
+        let session = optional_param(pairs, "session")?
+        let body = json_body(req, ARTIFACT_METADATA_LIMIT)?
+        return .Reply(json_response(201, create_artifact(source, session, body)?))
+    }
+    let id = route_param(req, 0)?
+    if route == PAGE_ADD || route == PAGE_REPLACE {
+        for (name, _) in pairs {
+            if name != "title" && !(route == PAGE_REPLACE && name == "expected_revision") { fail ArchiveError.Malformed }
+        }
+        if route == PAGE_ADD {
+            let title = required_param(pairs, "title")?
+            return .Reply(json_response(201, add_page(id, title, parse_page_upload(req)?, origin)?))
+        }
+        let expected = required_param(pairs, "expected_revision")?
+        let title = optional_page_title(optional_param(pairs, "title")?)?
+        let upload = parse_page_upload(req)?
+        return .Reply(json_response(200, update_page(id, expected, .Replace { title: move title, upload: move upload }, origin)?))
+    }
+    if route == PAGE_CONTENT {
+        for (name, _) in pairs { if name != "revision" { fail ArchiveError.Malformed } }
+        let (head, body) = download_page(id, required_param(pairs, "revision")?)?
+        return send_buffered(req, meta, move head, move body)?
+    }
+    if route == ARTIFACT_READ || route == PAGE_READ {
+        for (name, _) in pairs { if name != "cursor" { fail ArchiveError.Malformed } }
+        let cursor = optional_param(pairs, "cursor")?
+        let result = if route == ARTIFACT_READ { artifact_index(id, origin, cursor)? } else { read_page(id, origin, cursor)? }
+        return .Reply(json_response(200, move result))
+    }
+    if !pairs.is_empty() { fail ArchiveError.Malformed }
+    let result = match route {
+        ARTIFACT_RENAME => rename_artifact(id, json_body(req, ARTIFACT_METADATA_LIMIT)?, origin)?,
+        PAGE_CHANGE => {
+            let (expected, change) = parse_page_change(json_body(req, ARTIFACT_LIMIT)?)?
+            update_page(id, expected, move change, origin)?
+        },
+        _ => fail ArchiveError.Missing,
+    }
+    .Reply(json_response(200, move result))
+}

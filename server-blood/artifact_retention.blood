@@ -1,6 +1,17 @@
 namespace spool_archive
 
-priv fn maintain_artifacts() needs { Native, Database, ArtifactReferences, std.sys.Clock, std.sys.Stdio } {
+priv const RETENTION_RULE: str = """
+    FROM artifacts a
+    LEFT JOIN artifact_owner owner ON owner.artifact_id=a.id
+    CROSS JOIN LATERAL (SELECT greatest(
+        a.published_at+interval '48 hours',owner.last_opened_at+interval '1440 hours'
+    ) AS expires_at) expiry
+    WHERE a.published_at<=now()-interval '48 hours'
+      AND expiry.expires_at<=now() AND NOT coalesce(owner.favorite,false)
+      AND NOT EXISTS (SELECT 1 FROM artifact_pages p WHERE p.artifact_id=a.id AND p.share_token IS NOT NULL)
+    """
+
+priv fn maintain_artifacts() needs { Native, Database, std.sys.Clock, std.sys.Stdio } {
     let next: u64 = 0
     while !std.tasks.scope_cancelled() {
         let now = std.sys.Clock.now()
@@ -12,11 +23,7 @@ priv fn maintain_artifacts() needs { Native, Database, ArtifactReferences, std.s
     }
 }
 
-priv fn maintain_artifact_batch() needs { Native, Database, ArtifactReferences }
-    fails { ArchiveError, std.Malformed, std.sys.IoError } {
-    if ArtifactReferences.enabled() {
-        for _ in 0..16 { if !backfill_artifact()? { break } }
-    }
+priv fn maintain_artifact_batch() needs { Native, Database } fails { ArchiveError, std.Malformed } {
     let connection = Database.acquire()?
     defer Database.release(connection)
     execute_on(connection, "BEGIN")?
@@ -27,8 +34,7 @@ priv fn maintain_artifact_batch() needs { Native, Database, ArtifactReferences }
     if required_text(gate, 0, 0)? != "true" { execute_on(connection, "ROLLBACK")?; return }
     execute_on(connection, "DELETE FROM artifact_previews WHERE expires_at<=now()")?
     let candidates = query_on(connection, """
-        SELECT a.id $RETENTION_RULE AND NOT EXISTS (SELECT 1 FROM artifact_reference_backfill)
-        ORDER BY a.created_at,a.id LIMIT 100 FOR UPDATE OF a SKIP LOCKED
+        SELECT a.id $RETENTION_RULE ORDER BY a.published_at,a.id LIMIT 100 FOR UPDATE OF a SKIP LOCKED
         """, [])?
     defer Native.clear(candidates)
     let ids: Vec<str> = []
@@ -36,35 +42,41 @@ priv fn maintain_artifact_batch() needs { Native, Database, ArtifactReferences }
     if !ids.is_empty() {
         // Recheck owner activity after the candidate row locks are held.
         Native.clear(query_on(connection, """
-            WITH expired AS (
+            WITH deleted AS (
               DELETE FROM artifacts WHERE id IN (
                 SELECT a.id $RETENTION_RULE AND a.id IN (SELECT json_array_elements_text($1::json))
               )
-              RETURNING id,title,media_type,revision,size,source_id,session_id,created_at,updated_at
+              RETURNING id,source_id,session_id,title,created_at,updated_at
             )
             INSERT INTO expired_artifacts
-              (id,title,media_type,revision,size,source_id,session_id,created_at,updated_at,expired_at)
-            SELECT expired.*,now() FROM expired
+              (id,source_id,session_id,title,created_at,updated_at,expired_at)
+            SELECT deleted.*,now() FROM deleted
             """, [std.json.encode(ids)])?)
     }
     execute_on(connection, "COMMIT")?
 }
 
-priv fn backfill_artifact() -> bool needs { Native, Database, ArtifactReferences }
-    fails { ArchiveError, std.Malformed, std.sys.IoError } {
-    let connection = Database.acquire()?
-    defer Database.release(connection)
-    artifact_lock(connection)?
-    let result = query_on(connection, """
-        SELECT a.id,a.media_type,a.text_content FROM artifact_reference_backfill pending
-        JOIN artifacts a ON a.id=pending.document_id ORDER BY a.id LIMIT 1 FOR UPDATE OF a SKIP LOCKED
+priv fn preview_retention() -> str needs { Native, Database } fails { ArchiveError, std.Malformed } {
+    let result = query("""
+        SELECT a.id,a.title,${timestamp_sql("expiry.expires_at")} $RETENTION_RULE
+        ORDER BY a.published_at,a.id LIMIT 101
         """, [])?
     defer Native.clear(result)
-    let found = Native.rows(result) == 1
-    if found {
-        ArtifactReferences.update(connection, required_text(result, 0, 0)?, required_text(result, 0, 1)?,
-            read_text(result, 0, 2)? ?? "")?
+    let count = Native.rows(result).to_u64()
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_bool("more", count > 100)
+    out.key("eligible")
+    out.begin_array()
+    for i in 0..std.num.min(count, 100) {
+        let row = i.to_i32()
+        out.begin_object()
+        out.field_str("id", required_text(result, row, 0)?)
+        out.field_str("title", required_text(result, row, 1)?)
+        out.field_str("expires_at", required_text(result, row, 2)?)
+        out.end_object()
     }
-    execute_on(connection, "COMMIT")?
-    found
+    out.end_array()
+    out.end_object()
+    std.json.Writer.finish(move out)
 }

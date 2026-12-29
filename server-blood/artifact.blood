@@ -1,0 +1,116 @@
+namespace spool_archive
+
+priv const ARTIFACT_LIMIT: u64 = 32 * 1024 * 1024
+priv const ARTIFACT_METADATA_LIMIT: u64 = 4096
+priv const ARTIFACT_ID_SUFFIX: str = "abcdefghijkmnpqrstuvwxyz23456789"
+
+priv fn valid_artifact_entity_id(id: str, prefix: str) -> bool {
+    if id.len() != prefix.len() + 12 || !id.starts_with(prefix) { return false }
+    let letters: [u8] = ARTIFACT_ID_SUFFIX
+    for i in prefix.len()..id.len() {
+        if std.bytes.find_byte(letters, 0, letters.len, id.byte(i)) == letters.len { return false }
+    }
+    true
+}
+
+priv fn valid_artifact_id(id: str) -> bool { valid_artifact_entity_id(id, "art_") }
+priv fn valid_page_id(id: str) -> bool { valid_artifact_entity_id(id, "page_") }
+
+priv fn new_artifact_entity_id(prefix: str) -> str needs { std.sys.Random } fails { ArchiveError } {
+    let id = prefix.clone()
+    for _ in 0..12 {
+        let i = std.rand.below(32) catch { _ => fail ArchiveError.DigestFailed }
+        id.push(ARTIFACT_ID_SUFFIX[i..i + 1])
+    }
+    move id
+}
+
+priv fn artifact_url(origin: str, id: str) -> str { "$origin/artifacts/$id" }
+priv fn page_url(origin: str, artifact: str, page: str) -> str { "${artifact_url(origin, artifact)}/pages/$page" }
+
+priv fn valid_title(value: str) -> str fails { ArchiveError } {
+    let title = trim_whitespace(value)
+    if title.is_empty() || title.len() > 256 { fail ArchiveError.Malformed }
+    for c in title.chars() { if c < 32 || (c >= 127 && c <= 159) { fail ArchiveError.Malformed } }
+    title.clone()
+}
+
+// Identity creation and explicit purges must not race a move into expired_artifacts.
+priv fn lock_artifact_lifecycle(connection: u64) needs { Native } fails { ArchiveError, std.Malformed } {
+    execute_on(connection, "SELECT pg_advisory_xact_lock_shared(187394170,10)")?
+}
+
+// Before child mutations lock the artifact, then (if charging bytes) its source.
+// Read page state or insert a page in a new statement after the lock.
+priv fn lock_artifact(connection: u64, id: str) -> str needs { Native } fails { ArchiveError, std.Malformed } {
+    if !valid_artifact_id(id) { fail ArchiveError.Missing }
+    let result = query_on(connection, "SELECT source_id::text FROM artifacts WHERE id=$1 FOR NO KEY UPDATE", [id.clone()])?
+    defer Native.clear(result)
+    if Native.rows(result) == 0 { fail ArchiveError.Missing }
+    required_text(result, 0, 0)?
+}
+
+priv fn check_artifact_quota(connection: u64, source: str, removed: u64, added: u64)
+    needs { Native } fails { ArchiveError, std.Malformed, std.Overflow } {
+    if added <= removed { return }
+    // Isolate quota serialization from source last-seen and delivery writes.
+    Native.clear(query_on(connection, "SELECT pg_advisory_xact_lock(187394171,hashtext($1))", [source.clone()])?)
+    let result = query_on(connection, """
+        SELECT (
+            coalesce((SELECT sum(p.size) FROM artifacts a JOIN artifact_pages p ON p.artifact_id=a.id WHERE a.source_id=$1::uuid),0) +
+            coalesce((SELECT sum(f.size) FROM artifacts a JOIN artifact_attachments f ON f.artifact_id=a.id WHERE a.source_id=$1::uuid),0)
+        )::text
+        """, [source.clone()])?
+    defer Native.clear(result)
+    let used = std.num.parse_u64(required_text(result, 0, 0)?)?
+    if used + added > 1073741824 + removed {
+        fail ArchiveError.Http { status: 413, code: "artifact_quota_exceeded" }
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ArtifactTitle { title: str }
+
+priv fn create_artifact(source: str, session: Option<str>, body: str) -> str
+    needs { Native, Database, std.sys.Random } fails { ArchiveError, std.Malformed } {
+    if session is .Some(id) && !valid_id(id) { fail ArchiveError.Malformed }
+    let input = std.json.decode<ArtifactTitle>(body) catch { _ => fail ArchiveError.Malformed }
+    let title = valid_title(input.title)?
+    let connection = Database.acquire()?
+    defer Database.release(connection)
+    execute_on(connection, "BEGIN")?
+    lock_artifact_lifecycle(connection)?
+    for _ in 0..3 {
+        let id = new_artifact_entity_id("art_")?
+        let result = query_on(connection, """
+            INSERT INTO artifacts (id,source_id,session_id,title)
+            SELECT $1,$2::uuid,nullif($3,''),$4 WHERE NOT EXISTS (SELECT 1 FROM expired_artifacts WHERE id=$1)
+            ON CONFLICT (id) DO NOTHING RETURNING id
+            """, [id.clone(), source.clone(), session.clone() ?? "", title.clone()])?
+        defer Native.clear(result)
+        if Native.rows(result) == 0 { continue }
+        execute_on(connection, "COMMIT")?
+        return "{\"artifact_id\":\"$id\"}"
+    }
+    fail ArchiveError.Http { status: 503, code: "try_again" }
+}
+
+priv fn rename_artifact(id: str, body: str, origin: str) -> str
+    needs { Native, Database } fails { ArchiveError, std.Malformed } {
+    if !valid_artifact_id(id) { fail ArchiveError.Missing }
+    let input = std.json.decode<ArtifactTitle>(body) catch { _ => fail ArchiveError.Malformed }
+    let title = valid_title(input.title)?
+    let result = query("""
+        UPDATE artifacts SET title=$2,updated_at=greatest(updated_at,clock_timestamp()) WHERE id=$1 RETURNING id
+        """, [id.clone(), title.clone()])?
+    defer Native.clear(result)
+    if Native.rows(result) == 0 { fail ArchiveError.Missing }
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("artifact_id", id)
+    out.field_str("title", title)
+    out.field_str("url", artifact_url(origin, id))
+    out.end_object()
+    std.json.Writer.finish(move out)
+}
