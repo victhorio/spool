@@ -296,7 +296,7 @@ priv fn export_route(route: u32) -> bool { route == EXPORT || route == READER_EX
 
 priv layer ArchiveRequests(epoch: u32, compress: bool): http.WorkerHandler
     needs { Native, Database, Downloads, ReaderAccess, PublicShares, ArtifactPreviews, ReaderAssets, std.sys.Random,
-        ArtifactReferences, ArtifactRenderer, DeliveryWaits, std.sys.Clock, std.sys.Stdio } {
+        ArtifactWorker, DeliveryWaits, std.sys.Clock, std.sys.Stdio } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         if meta.route_id == HEALTH {
             let probe: Option<u64> = try query("SELECT 1", [])
@@ -347,7 +347,7 @@ priv layer ArchiveRequests(epoch: u32, compress: bool): http.WorkerHandler
 
 priv fn archive_request(req: http.Request, meta: http.RequestMeta, epoch: u32, compress: bool) -> http.Outcome
     needs { Native, Database, Downloads, ReaderAccess, PublicShares, ArtifactPreviews, ReaderAssets, std.sys.Random,
-        ArtifactReferences, ArtifactRenderer, DeliveryWaits, std.sys.Clock }
+        ArtifactWorker, DeliveryWaits, std.sys.Clock }
     fails { ArchiveError, std.Malformed, std.Overflow, std.json.Bad, std.sys.IoError } {
     if share_route(meta.route_id) {
         if !(PublicShares.scope(req) is .Share) { fail ArchiveError.Missing }
@@ -658,9 +658,9 @@ priv fn serve(url: str, port: u16, migrate_at_start: bool) -> u8
     defer signals.close() ?? ()
     let projector = projector_command()
 
-    provide { ConnectedDatabase(url, idle, false), CloudflareAccess(access, keys), RenderArtifacts(artifact_parser), Shares(shares, preview_host),
+    provide { ConnectedDatabase(url, idle, false), CloudflareAccess(access, keys), RunArtifactWorker(artifact_parser), Shares(shares, preview_host),
         Previews(preview), StaticReader(assets), DownloadSlots(active, jobs),
-        ArtifactWorker(artifact_parser), WaitForDeliveries(waits),
+        WaitForDeliveries(waits),
         ArchiveExchange, ArchiveRequests(epoch, compression == "1"), http.Ticker.None, http.SseHub.None, http.PipeLane.None,
         ArchiveWorkerLanes(short, expensive, public_requests, preview_requests) } {
         if !migrate_at_start {

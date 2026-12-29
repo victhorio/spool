@@ -1,13 +1,27 @@
 namespace spool_archive
 
-priv shareable service ArtifactRenderer {
+priv shareable service ArtifactWorker {
+    fn names(media: str, text: str) -> str fails { ArchiveError, std.Malformed, std.sys.IoError }
     fn html(text: str, urls: str, reader: str, frame: bool) -> str fails { ArchiveError }
     fn markdown(text: str, urls: str) -> str fails { ArchiveError }
 }
 
-priv layer RenderArtifacts(command: Option<std.sys.Command>): ArtifactRenderer needs { std.sys.Process } {
+priv layer RunArtifactWorker(command: Option<std.sys.Command>): ArtifactWorker needs { std.sys.Process } {
+    fn names(media: str, text: str) -> str fails { ArchiveError, std.Malformed, std.sys.IoError } {
+        if !(media == "text/html" || media == "text/markdown") { return "[]" }
+        let .Some(worker) = command else { fail ArchiveError.Http { status: 503, code: "unavailable" } }
+        let request = "{\"operation\":\"references\",\"media\":\"$media\"}"
+        let names = run_artifact_worker(worker, request, text, ARTIFACT_LIMIT)?
+        try {
+            let cursor = std.json.Cursor.new(names)
+            while cursor.next_elem()? is .Some(value) { let _ = value.as_str()? }
+        } catch { _ => fail ArchiveError.InvalidEvidence }
+        move names
+    }
+
     fn html(text: str, urls: str, reader: str, frame: bool) -> str fails { ArchiveError } {
-        if urls == "[]" && reader.is_empty() && !frame { return text.clone() }
+        let reader_link = !reader.is_empty() && (text.contains("<a") || text.contains("<A"))
+        if urls == "[]" && !reader_link && !frame { return text.clone() }
         let origin = std.json.encode(reader)
         let header = "{\"operation\":\"render_html\",\"attachments\":$urls,\"reader\":$origin,\"frame\":$frame}"
         render_artifact(command, header, text)?
@@ -23,29 +37,6 @@ priv fn render_artifact(command: Option<std.sys.Command>, header: str, text: str
     needs { std.sys.Process } fails { ArchiveError } {
     let .Some(worker) = command else { fail ArchiveError.Busy }
     run_artifact_worker(worker, header, text, 2 * ARTIFACT_LIMIT) catch { _ => fail ArchiveError.Busy }
-}
-
-// The caller selects p and supplies a URL prefix within that same statement.
-priv fn bound_attachment_urls(prefix: str) -> str {
-    """
-    coalesce((SELECT json_agg(json_build_array(bound.name,$prefix || bound.attachment_id))
-        FROM artifact_page_attachments bound
-        WHERE bound.page_id=p.id AND bound.artifact_id=p.artifact_id),'[]'::json)::text
-    """
-}
-
-priv fn bound_attachment_content(page_scope: str, params: [str]) -> (http.ResponseHead, DownloadBody)
-    needs { Native, Database } fails { ArchiveError, std.Malformed } {
-    let result = query("""
-        SELECT bound.name,bound.media_type,file.content
-        FROM ($page_scope) p
-        JOIN artifact_page_attachments bound ON bound.page_id=p.id AND bound.artifact_id=p.artifact_id
-        JOIN artifact_attachments file ON file.id=bound.attachment_id
-        WHERE bound.attachment_id=$1
-        """, params)?
-    defer Native.clear(result)
-    if Native.rows(result) == 0 { fail ArchiveError.Missing }
-    attachment_content(result, 0)?
 }
 
 priv fn artifact_worker() -> Option<std.sys.Command> needs { std.sys.Env, std.sys.Fs } {

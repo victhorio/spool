@@ -1,5 +1,10 @@
 namespace spool_archive
 
+priv const PREVIEW_PAGE_SCOPE: str = """
+    FROM artifact_previews g JOIN artifact_pages p ON p.id=g.page_id AND p.revision=g.revision
+    WHERE g.token_hash=sha256(convert_to($1,'UTF8')) AND g.expires_at>now()
+    """
+
 priv struct PreviewConfig {
     origin: str,
     host: str,
@@ -17,7 +22,7 @@ priv shareable service ArtifactPreviews {
         fails { ArchiveError, std.Malformed }
 }
 
-priv layer Previews(config: Option<PreviewConfig>): ArtifactPreviews needs { Native, Database, ArtifactRenderer } {
+priv layer Previews(config: Option<PreviewConfig>): ArtifactPreviews needs { Native, Database, ArtifactWorker } {
     fn origin() -> Option<str> {
         if config is .Some(settings) { .Some(settings.origin.clone()) } else { .None }
     }
@@ -35,9 +40,12 @@ priv layer Previews(config: Option<PreviewConfig>): ArtifactPreviews needs { Nat
             inserted AS (
                 INSERT INTO artifact_previews(token_hash,page_id,revision,expires_at)
                 SELECT sha256(convert_to(token,'UTF8')),id,revision,now()+interval '15 minutes'
-                FROM artifact_pages CROSS JOIN grant_data
-                WHERE artifact_id=$1 AND id=$2 AND revision=$3::bigint
-                  AND media_type IN ('text/html','image/svg+xml')
+                FROM (
+                    SELECT id,revision FROM artifact_pages
+                    WHERE artifact_id=$1 AND id=$2 AND revision=$3::bigint
+                      AND media_type IN ('text/html','image/svg+xml')
+                    FOR KEY SHARE
+                ) p CROSS JOIN grant_data
                 RETURNING token_hash
             )
             SELECT token FROM grant_data JOIN inserted ON token_hash=sha256(convert_to(token,'UTF8'))
@@ -57,26 +65,21 @@ priv layer Previews(config: Option<PreviewConfig>): ArtifactPreviews needs { Nat
         if route == PREVIEW_ATTACHMENT {
             let id = route_param(req, 1) catch { _ => fail ArchiveError.Missing }
             if !valid_attachment_id(id) { fail ArchiveError.Missing }
-            return bound_attachment_content("""
-                SELECT p.id,p.artifact_id FROM artifact_previews g
-                JOIN artifact_pages p ON p.id=g.page_id AND p.revision=g.revision
-                WHERE g.token_hash=sha256(convert_to($2,'UTF8')) AND g.expires_at>now()
-                """, [move id, move token])?
+            return bound_attachment_content("SELECT p.id,p.artifact_id $PREVIEW_PAGE_SCOPE", [move token, move id])?
         }
         let assets = bound_attachment_urls("$2::text")
-        let document = query("""
-            SELECT p.media_type,p.text_content,p.binary_content,$assets
-            FROM artifact_previews g
-            JOIN artifact_pages p ON p.id=g.page_id AND p.revision=g.revision
-            WHERE g.token_hash=sha256(convert_to($1,'UTF8')) AND g.expires_at>now()
-            """, [token.clone(), "${settings.origin}/p/$token/attachments/"])?
-        defer Native.clear(document)
-        if Native.rows(document) == 0 { fail ArchiveError.Missing }
-        let media = required_text(document, 0, 0)?
-        if media != "text/html" { return artifact_content(media, document, 0)? }
-        let output = ArtifactRenderer.html(required_text(document, 0, 1)?, required_text(document, 0, 3)?,
-            settings.reader, route == PREVIEW_FRAME)?
-        (artifact_head(media)?, .Json([move output]))
+        let (text, urls) = {
+            let document = query("""
+                SELECT p.media_type,p.text_content,p.binary_content,$assets $PREVIEW_PAGE_SCOPE
+                """, [token.clone(), "${settings.origin}/p/$token/attachments/"])?
+            defer Native.clear(document)
+            if Native.rows(document) == 0 { fail ArchiveError.Missing }
+            let media = required_text(document, 0, 0)?
+            if media != "text/html" { return artifact_content(media, document, 0)? }
+            (required_text(document, 0, 1)?, required_text(document, 0, 3)?)
+        }
+        let output = ArtifactWorker.html(text, urls, settings.reader, route == PREVIEW_FRAME)?
+        (artifact_head("text/html")?, .Json([move output]))
     }
 }
 

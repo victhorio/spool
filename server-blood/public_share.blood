@@ -16,7 +16,7 @@ priv shareable service PublicShares {
     fn manage(artifact: str, page: str, method: http.Method, token: Option<str>) -> str fails { ArchiveError, std.Malformed }
 }
 
-priv layer Shares(config: Option<ShareConfig>, preview_host: str): PublicShares needs { Native, Database, ArtifactRenderer } {
+priv layer Shares(config: Option<ShareConfig>, preview_host: str): PublicShares needs { Native, Database, ArtifactWorker } {
     fn enabled() -> bool { config.is_some() }
 
     fn scope(req: http.Request) -> HostScope {
@@ -136,33 +136,35 @@ priv fn share_settings(has_worker: bool) -> Option<ShareConfig> needs { std.sys.
 }
 
 priv fn shared_page(token: str, config: ShareConfig) -> (http.ResponseHead, DownloadBody)
-    needs { Native, Database, ArtifactRenderer } fails { ArchiveError, std.Malformed } {
+    needs { Native, Database, ArtifactWorker } fails { ArchiveError, std.Malformed } {
     let assets = bound_attachment_urls("($2::text || p.revision::text || '/')")
-    let result = query("""
-        SELECT p.media_type,p.text_content,p.binary_content,p.title,$assets
-        FROM artifact_pages p WHERE p.share_token=$1::uuid
-        """, [token.clone(), "${config.origin}/a/$token/attachments/"])?
-    defer Native.clear(result)
-    if Native.rows(result) == 0 { fail ArchiveError.Missing }
-    let media = required_text(result, 0, 0)?
+    let (media, title, text, urls) = {
+        let result = query("""
+            SELECT p.media_type,p.text_content,p.binary_content,p.title,$assets
+            FROM artifact_pages p WHERE p.share_token=$1::uuid
+            """, [token.clone(), "${config.origin}/a/$token/attachments/"])?
+        defer Native.clear(result)
+        if Native.rows(result) == 0 { fail ArchiveError.Missing }
+        let media = required_text(result, 0, 0)?
+        if media != "text/html" && media != "text/markdown" { return artifact_content(media, result, 0)? }
+        (move media, required_text(result, 0, 3)?, required_text(result, 0, 1)?, required_text(result, 0, 4)?)
+    }
+    let head = artifact_head("text/html")?
     if media == "text/html" {
-        let output = ArtifactRenderer.html(required_text(result, 0, 1)?, required_text(result, 0, 4)?, config.reader, false)?
-        return (artifact_head(media)?, .Json([move output]))
+        let output = ArtifactWorker.html(text, urls, config.reader, false)?
+        return (move head, .Json([move output]))
     }
-    if media == "text/markdown" {
-        let output = ArtifactRenderer.markdown(required_text(result, 0, 1)?, required_text(result, 0, 4)?)?
-        let title = required_text(result, 0, 3)?.replace("&", "&amp;").replace("<", "&lt;")
-        let intro = """
-            <!doctype html><html lang="en"><meta charset="utf-8">
-            <meta name="viewport" content="width=device-width,initial-scale=1"><title>$title</title>
-            <style>main{max-width:48rem;margin:auto;padding:1rem;font:1rem/1.6 system-ui}
-            img{max-width:100%;height:auto}pre{overflow:auto}</style><main>
-            """
-        let head = artifact_head("text/html")?.with_header("content-security-policy",
-            "sandbox allow-downloads; script-src 'none'; frame-ancestors 'none'") catch { _ => fail ArchiveError.InvalidEvidence }
-        return (move head, .Json([move intro, move output, "</main>"]))
-    }
-    artifact_content(media, result, 0)?
+    let output = ArtifactWorker.markdown(text, urls)?
+    let escaped = title.replace("&", "&amp;").replace("<", "&lt;")
+    let intro = """
+        <!doctype html><html lang="en"><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width,initial-scale=1"><title>$escaped</title>
+        <style>main{max-width:48rem;margin:auto;padding:1rem;font:1rem/1.6 system-ui}
+        img{max-width:100%;height:auto}pre{overflow:auto}</style><main>
+        """
+    let sandboxed = head.with_header("content-security-policy",
+        "sandbox allow-downloads; script-src 'none'; frame-ancestors 'none'") catch { _ => fail ArchiveError.InvalidEvidence }
+    (move sandboxed, .Json([move intro, move output, "</main>"]))
 }
 
 priv fn shared_attachment(req: http.Request, token: str) -> (http.ResponseHead, DownloadBody)
@@ -172,6 +174,6 @@ priv fn shared_attachment(req: http.Request, token: str) -> (http.ResponseHead, 
     let id = route_param(req, 2) catch { _ => fail ArchiveError.Missing }
     if !valid_attachment_id(id) { fail ArchiveError.Missing }
     bound_attachment_content("""
-        SELECT id,artifact_id FROM artifact_pages WHERE share_token=$2::uuid AND revision=$3::bigint
-        """, [move id, token.clone(), "$revision"])?
+        SELECT id,artifact_id FROM artifact_pages WHERE share_token=$1::uuid AND revision=$3::bigint
+        """, [token.clone(), move id, "$revision"])?
 }

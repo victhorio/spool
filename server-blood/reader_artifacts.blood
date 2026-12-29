@@ -44,18 +44,21 @@ priv fn reader_page_content(req: http.Request, meta: http.RequestMeta, artifact:
 }
 
 priv fn reader_page_render(artifact: str, page: str, revision: str) -> (http.ResponseHead, DownloadBody)
-    needs { Native, Database, ArtifactRenderer } fails { ArchiveError, std.Malformed } {
+    needs { Native, Database, ArtifactWorker } fails { ArchiveError, std.Malformed } {
     require_page_path(artifact, page)?
     let expected = page_revision(revision)?
     let assets = bound_attachment_urls("$4::text")
-    let result = query("""
-        SELECT p.text_content,$assets FROM artifact_pages p
-        WHERE p.artifact_id=$1 AND p.id=$2 AND p.revision=$3::bigint
-            AND p.media_type='text/markdown' AND p.size<=2097152
-        """, [artifact.clone(), page.clone(), "$expected", "/artifacts/$artifact/attachments/"])?
-    defer Native.clear(result)
-    if Native.rows(result) == 0 { fail ArchiveError.Missing }
-    let rendered = ArtifactRenderer.markdown(required_text(result, 0, 0)?, required_text(result, 0, 1)?)?
+    let (text, urls) = {
+        let result = query("""
+            SELECT p.text_content,$assets FROM artifact_pages p
+            WHERE p.artifact_id=$1 AND p.id=$2 AND p.revision=$3::bigint
+                AND p.media_type='text/markdown' AND p.size<=2097152
+            """, [artifact.clone(), page.clone(), "$expected", "/artifacts/$artifact/attachments/"])?
+        defer Native.clear(result)
+        if Native.rows(result) == 0 { fail ArchiveError.Missing }
+        (required_text(result, 0, 0)?, required_text(result, 0, 1)?)
+    }
+    let rendered = ArtifactWorker.markdown(text, urls)?
     (artifact_head("text/plain")?, .Json([move rendered]))
 }
 
