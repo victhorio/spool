@@ -44,12 +44,19 @@ before activating a new epoch. Use the new migrator for recovery.
 
 ### Roll out the Antigravity integration
 
-Deploy the server and reader first. Then upgrade the daemon and plugin.
-OpenCode starts are available by default, and machines with existing
-Antigravity sync also accept Antigravity starts under the same alias.
-Check starts and replies for both runtimes on one machine before upgrading
-the others. Follow-ups already queued during the upgrade keep their original
-expiry.
+1. Pause new Antigravity starts and messages before pushing the server.
+   Let managed turns finish and wait for pending Antigravity deliveries to
+   settle. Leave sync and ordinary OpenCode delivery running.
+2. Push the server and reader. Confirm the deployed commit SHA in Railway,
+   check `/healthz`, and verify the old replica shows `EXITED` or `REMOVED`.
+   Keep Antigravity traffic paused until all checks pass.
+3. Upgrade the daemon and plugin together on one machine. Verify ordinary
+   OpenCode delivery, then start one managed Antigravity session and verify a
+   follow-up and reply. Upgrade the remaining clients before resuming normal
+   Antigravity traffic.
+
+After the new server accepts Antigravity queue traffic, fix forward. Keep the
+applied migrations and queued deliveries.
 
 ### Switch database writers
 
