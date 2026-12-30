@@ -194,8 +194,8 @@ export function usePagedList<Page extends { next_cursor: string | null }, Item>(
 
 type Sidebar = ReturnType<typeof useSidebar>
 
-export function Topbar({ section, sidebar, title, children }: {
-  section: Section; sidebar: Sidebar; title?: string; children?: ReactNode
+export function Topbar({ section, sidebar, title, identity, children }: {
+  section: Section; sidebar: Sidebar; title?: string; identity?: ReactNode; children?: ReactNode
 }) {
   const name = section === "sessions" ? "Sessions" : "Artifacts"
   return (
@@ -206,17 +206,17 @@ export function Topbar({ section, sidebar, title, children }: {
           <Icon name="panel" size={19} />
         </button>
       )}
-      <div className="topbar-path">
+      {identity ?? <div className="topbar-path">
         <span className="crumb"><Icon name={section} /> {name}</span>
         {title && <><span className="slash">/</span>
           <h1 className="topbar-title" data-tip={title}>{title}</h1></>}
-      </div>
+      </div>}
       {children}
     </header>
   )
 }
 
-export function Layout({ section, sidebar, library, search, sort, filter, list, empty, children }: {
+export function Layout({ section, sidebar, library, search, sort, filter, list, empty, unselected, children }: {
   section: Section
   sidebar: Sidebar
   library?: { view: LibraryView; change: (view: LibraryView) => void }
@@ -225,6 +225,7 @@ export function Layout({ section, sidebar, library, search, sort, filter, list, 
   filter?: ListChoice
   list: ReturnType<typeof usePagedList> & { children: ReactNode }
   empty: ReactNode
+  unselected?: ReactNode
   children?: ReactNode
 }) {
   const rows = useRef<HTMLElement>(null)
@@ -290,6 +291,7 @@ export function Layout({ section, sidebar, library, search, sort, filter, list, 
     },
   })
   const heading = library ? views[library.view] : "Sessions"
+  const placeholder = sidebar.open || list.items.length > 0 ? unselected : undefined
   const scope = filter?.value && choiceLabel(filter)
   const listStatus = <>
     {list.loading && !list.items.length && <p className="sidebar-note" role="status">Loading {section}…</p>}
@@ -301,7 +303,7 @@ export function Layout({ section, sidebar, library, search, sort, filter, list, 
     )}
   </>
   return (
-    <div ref={root} className="app" data-staging={!visible || undefined} inert={!active || !visible}>
+    <div ref={root} className="app" data-section={section} data-staging={!visible || undefined} inert={!active || !visible}>
       {sidebar.mobile && sidebar.open && (
         <button className="sidebar-backdrop" aria-label={`Close ${section}`} tabIndex={-1}
           onClick={sidebar.close} />
@@ -365,13 +367,11 @@ export function Layout({ section, sidebar, library, search, sort, filter, list, 
         {children || <>
           <Topbar sidebar={sidebar} section={section} title={library && heading} />
           {!sidebar.open && listStatus}
-          {!list.loading && !list.error && <div className="empty-pane">
+          {!list.loading && !list.error && (placeholder ?? <div className="empty-pane">
             {list.items.length > 0
-              ? <button className="text-button" onClick={sidebar.focusSearch}>Choose {library ? "an artifact" : "a session"}</button>
-              : library && library.view !== "recent" && !search.value
-                ? <button className="text-button" onClick={() => library.change("recent")}>Browse recent artifacts</button>
-                : !sidebar.open && empty}
-          </div>}
+              ? <button className="text-button" onClick={sidebar.focusSearch}>Choose a session</button>
+              : !sidebar.open && empty}
+          </div>)}
         </>}
       </main>
       {palette.dialog}

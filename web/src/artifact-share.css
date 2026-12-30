@@ -100,7 +100,7 @@
   height: 1.5em;
   color: var(--muted);
 }
-.share-access-icon.public { color: var(--accent); }
+.share-access-icon.public { color: var(--ink); }
 .share-link {
   display: flex;
   align-items: center;
@@ -133,8 +133,8 @@
   align-self: stretch;
   border-inline-start: 1px solid var(--line);
   border-radius: 0 5px 5px 0;
-  color: var(--accent);
-  background: var(--accent-soft);
+  color: var(--ink);
+  background: var(--reader-selection);
   font-weight: 500;
 }
 .share-copy-action svg,
@@ -162,7 +162,7 @@
 }
 .share-primary {
   border-color: transparent;
-  background: var(--accent);
+  background: var(--ink);
   color: var(--paper);
 }
 .share-primary.destructive {
@@ -189,6 +189,7 @@
   align-items: center;
   gap: 4px;
   text-decoration: none;
+  color: var(--ink);
 }
 .share-open:hover {
   text-decoration: underline;

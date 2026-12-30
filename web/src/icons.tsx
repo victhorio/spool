@@ -28,13 +28,16 @@ const paths = {
   image: "M8 3H18Q21 3 21 6V18Q21 21 18 21H6Q3 21 3 18V9M3 17 9 11 15 17M13 15 16 12 21 17",
   info: "M12 22A10 10 0 1 1 12 2A10 10 0 1 1 12 22ZM10.5 11.5H12V17H13.5",
   download: "M12 3V15L7 10M12 15 17 10M3 16V18Q3 21 6 21H18Q21 21 21 18V16",
+  chevron: "m6 9 6 6 6-6",
+  paperclip: "m9 14.8 6.3-6.3a2 2 0 0 1 2.8 2.8l-7.1 7.1a3.8 3.8 0 0 1-5.4-5.4l8.1-8.1a5.4 5.4 0 0 1 7.6 7.6l-7.2 7.2",
+  more: "M5 12h.01M12 12h.01M19 12h.01",
   latest: "M12 3v13m-5-5 5 5 5-5M5 21h14",
 }
 
 export type IconName = keyof typeof paths
 
 const weights: Partial<Record<IconName, number>> = {
-  markdown: 1.8, text: 1.9, open: 1.9, download: 1.9, search: 1.95,
+  markdown: 1.8, text: 1.9, open: 1.9, download: 1.9, search: 1.95, more: 3.2,
 }
 
 export function Icon({ name, size = 17 }: { name: IconName; size?: number }) {

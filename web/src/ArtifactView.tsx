@@ -1,18 +1,15 @@
-import { useCallback, useContext, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react"
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react"
 import { ArchiveError, read, readText, request, sessionHref } from "./api"
-import { artifactHref, attachmentHref, type Artifact, type ArtifactPage, type ArtifactSelection } from "./artifact"
-import { ArtifactShare } from "./ArtifactShare"
-import { Icon } from "./icons"
+import { artifactHref, type Artifact, type ArtifactPage, type ArtifactSelection } from "./artifact"
+import { ArtifactHeader } from "./ArtifactHeader"
 import { SanitizedMarkup } from "./messages"
 import type { LibraryView } from "./navigation"
-import { ReaderSection, useSectionReady } from "./sections"
-import { plainClick, Topbar, type useSidebar } from "./shell"
-import { HeaderInfo } from "./tooltips"
+import { useSectionReady } from "./sections"
+import { Topbar, type useSidebar } from "./shell"
 
 export type ArtifactDetail = { artifact: Artifact; sharing: boolean }
 
 const dateTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" })
-const pageKinds: Record<string, string> = { "text/html": "HTML", "text/markdown": "Markdown", "text/plain": "Plain text" }
 const renderLimit = 2 * 1024 * 1024
 
 export function ArtifactView({ selection, view, sidebar, load, onType, favorite, favoriteError, onShare }: {
@@ -26,7 +23,6 @@ export function ArtifactView({ selection, view, sidebar, load, onType, favorite,
   onShare: () => void
 }) {
   const { id, page: pageID } = selection
-  const { navigate } = useContext(ReaderSection)
   const lifetime = useRef<AbortController>(null)
   const visited = useRef(false)
   const typeResolved = useRef(false)
@@ -134,69 +130,9 @@ export function ArtifactView({ selection, view, sidebar, load, onType, favorite,
   const expired = list.expired_at
   return (
     <article className="artifact" aria-label="Artifact">
-      <Topbar section="artifacts" sidebar={sidebar} title={list.title}>
-        {!expired && <>
-          <HeaderInfo label="Artifact details">
-            <strong>{list.title}</strong>
-            <span>{selected ? `${pageKinds[selected.type] ?? "Image"} · ` : ""}{list.source_label}</span>
-            <time dateTime={list.updated_at}>Updated {dateTime.format(Date.parse(list.updated_at))}</time>
-          </HeaderInfo>
-          <div className="artifact-actions">
-            {session && (
-              <a className="icon-button" href={session} aria-label="Open session" data-tip="Open session"
-                onClick={event => {
-                  if (!plainClick(event)) return
-                  event.preventDefault()
-                  navigate(event.currentTarget.href)
-                }}>
-                <Icon name="sessions" />
-              </a>
-            )}
-            {favorite(list)}
-            {selected && (
-              <>
-                <a className="icon-button" href={`${artifactHref(id, selected.page_id)}/content`}
-                  target="_blank" rel="noreferrer" aria-label="Open in new tab" data-tip="Open in new tab">
-                  <Icon name="open" size={18} />
-                </a>
-                {detail?.sharing && <ArtifactShare key={selected.page_id} artifact={id} page={selected} onChange={onShare} />}
-              </>
-            )}
-          </div>
-          {favoriteError && <p className="artifact-action-error" role="alert">Couldn’t save favorite. Try again.</p>}
-        </>}
-      </Topbar>
-      {pages.length > 1 ? (
-        <nav className="artifact-pages" aria-label="Artifact pages">
-          {pages.map(page => (
-            <a key={page.page_id} href={artifactHref(id, page.page_id)}
-              aria-current={page.page_id === selected?.page_id ? "page" : undefined}
-              onClick={event => {
-                if (!plainClick(event)) return
-                event.preventDefault()
-                navigate(event.currentTarget.href, { state: { view } })
-              }}>{page.title}</a>
-          ))}
-        </nav>
-      ) : selected && selected.title !== list.title && <h2 className="artifact-page-title">{selected.title}</h2>}
-      {(list.attachments.length > 0 || list.next_cursor) && (
-        <div className="artifact-index-actions">
-          {list.attachments.length > 0 && (
-            <details>
-              <summary>Attachments</summary>
-              <ul>
-                {list.attachments.map(file => (
-                  <li key={file.attachment_id}><a href={attachmentHref(id, file.attachment_id)}>{file.name}</a></li>
-                ))}
-              </ul>
-            </details>
-          )}
-          {list.next_cursor && <button className="text-button" disabled={more === "loading"} onClick={() => void loadMore()}>
-            {more === "loading" ? "Loading…" : "Load more pages and attachments"}
-          </button>}
-          {more === "failed" && <p role="alert">Couldn’t load more. Try again.</p>}
-        </div>
-      )}
+      <ArtifactHeader artifact={list} pages={pages} selected={selected} currentPage={pageID ?? list.pages[0]?.page_id} view={view} sidebar={sidebar}
+        continuation={list.next_cursor ? { state: more, load: () => void loadMore() } : undefined}
+        favorite={!expired && favorite(list)} favoriteError={favoriteError} sharing={detail?.sharing ?? false} onShare={onShare} />
       {expired ? (
         <PageScroll>
           <div className="artifact-expired">

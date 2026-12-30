@@ -5,6 +5,7 @@ import {
   type Artifact, type ArtifactResult, type ArtifactResults,
 } from "./artifact"
 import { ArtifactView, type ArtifactDetail } from "./ArtifactView"
+import unselected from "./artifact-unselected.svg"
 import { fileIcon, Icon } from "./icons"
 import { libraryURL, type LibraryView } from "./navigation"
 import { ReaderSection, type ReaderRoute } from "./sections"
@@ -216,6 +217,10 @@ export function Artifacts({ library }: { library: ReturnType<typeof useArtifactL
           )}
         </>
       }
+      unselected={<figure className="artifact-unselected">
+        <img src={unselected} alt="" />
+        <figcaption>No artifact selected</figcaption>
+      </figure>}
     >
       {selection && (
         <ArtifactView
