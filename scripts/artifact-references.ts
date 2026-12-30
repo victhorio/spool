@@ -1,9 +1,9 @@
 import { escapeAttribute } from "entities"
-import { html as htmlNames, parse, type DefaultTreeAdapterTypes as Tree } from "parse5"
+import { parseArtifactTree } from "./artifact-html-tree"
 
 const whitespace = /[\t\n\f\r ]/
 const trim = /^[\t\n\f\r ]+|[\t\n\f\r ]+$/g
-const renderLimit = 64 * 1024 * 1024
+export const artifactRenderLimit = 64 * 1024 * 1024
 // eslint-disable-next-line no-control-regex -- Attachment names cannot contain controls.
 const unsafeName = /[/\\:\x00-\x1f\x7f-\x9f]/
 
@@ -69,31 +69,30 @@ function* sources(value: string, srcset: boolean): Generator<Source> {
 
 type Location = { startOffset: number; endOffset: number }
 type Attribute = { name: string; value: string; location?: Location }
+const referenceAttributes = new Map([
+  ["a", ["href"]],
+  ["img", ["src", "srcset"]],
+  ["source", ["srcset"]],
+])
 
 function visitHtml(source: string, locations: boolean, visit: (attribute: Attribute) => void) {
-  const document = parse(source, { sourceCodeLocationInfo: locations })
+  const tree = parseArtifactTree(source, locations, referenceAttributes)
   let hasBase = false
-  let doctypeEnd = 0
-  const nodes: Tree.ChildNode[] = [...document.childNodes].reverse()
-  while (nodes.length) {
-    const node = nodes.pop()!
-    if (!("tagName" in node)) {
-      if (node.nodeName === "#documentType") doctypeEnd = node.sourceCodeLocation?.endOffset ?? 0
-      continue
+  for (const node of tree.elements()) {
+    const tagName = tree.htmlTag(node)
+    if (!tagName) continue
+    if (tagName === "base" && tree.attrList(node).some(attribute => attribute.name === "href")) hasBase = true
+    const allowed = referenceAttributes.get(tagName)
+    if (!allowed) continue
+    if (tagName === "source") {
+      const parent = tree.parentOf(node)
+      if (parent === null || tree.htmlTag(parent) !== "picture") continue
     }
-    for (let i = node.childNodes.length - 1; i >= 0; i--) nodes.push(node.childNodes[i]!)
-    if (node.namespaceURI !== htmlNames.NS.HTML) continue
-    const { tagName, attrs } = node
-    if (tagName === "base" && attrs.some(attribute => attribute.name === "href")) hasBase = true
-    const parent = node.parentNode
-    const picture = parent && "tagName" in parent && parent.tagName === "picture" && parent.namespaceURI === htmlNames.NS.HTML
-    const allowed = tagName === "img" ? ["src", "srcset"] : tagName === "a" ? ["href"]
-      : tagName === "source" && picture ? ["srcset"] : []
-    for (const { name, value } of attrs) {
-      if (allowed.includes(name)) visit({ name, value, location: node.sourceCodeLocation?.attrs?.[name] })
+    for (const { name, value } of tree.attrList(node)) {
+      if (allowed.includes(name)) visit({ name, value, location: locations ? tree.attributeRange(node, name) : undefined })
     }
   }
-  return { hasBase, doctypeEnd }
+  return { hasBase, doctypeEnd: tree.doctypeEnd }
 }
 
 function markdownHtml(text: string): string {
@@ -113,10 +112,17 @@ export function referenceNames(text: string, media: string): string[] {
   return hasBase ? [] : [...names]
 }
 
+type Edit = Location & { text: string }
+export type ArtifactOutput = string | Iterable<string>
+
+function editSize(html: string, edit: Edit) {
+  return Buffer.byteLength(edit.text) - Buffer.byteLength(html.slice(edit.startOffset, edit.endOffset))
+}
+
 // A null replacement erases an unsafe Markdown destination; undefined keeps a URL as written.
 function rewriteHtml(html: string, destination: (url: string, attribute: string) => string | null | undefined,
-  ready = ""): string {
-  const edits: (Location & { text: string })[] = []
+  ready = ""): ArtifactOutput {
+  const edits: Edit[] = []
   let size = Buffer.byteLength(html)
   const { hasBase, doctypeEnd } = visitHtml(html, true, ({ name, value, location }) => {
     if (!location) return
@@ -132,22 +138,45 @@ function rewriteHtml(html: string, destination: (url: string, attribute: string)
     }
     if (!erase && !endOfEdit) return
     const attribute = erase ? "" : `${name}="${escapeAttribute(replacement + value.slice(endOfEdit))}"`
-    size += Buffer.byteLength(attribute) - Buffer.byteLength(html.slice(location.startOffset, location.endOffset))
-    if (size > renderLimit) throw Error("Artifact exceeds the render limit")
-    edits.push({ ...location, text: attribute })
+    const edit = { ...location, text: attribute }
+    size += editSize(html, edit)
+    if (size > artifactRenderLimit) throw Error("Artifact exceeds the render limit")
+    edits.push(edit)
   })
-  if (hasBase) edits.length = 0
-  if (ready) edits.push({ startOffset: doctypeEnd, endOffset: doctypeEnd, text: ready })
+  if (hasBase) {
+    edits.length = 0
+    size = Buffer.byteLength(html)
+  }
+  if (ready) {
+    edits.push({ startOffset: doctypeEnd, endOffset: doctypeEnd, text: ready })
+    size += Buffer.byteLength(ready)
+  }
   if (!edits.length) return html
-  const output: string[] = []
+  edits.sort((left, right) => left.startOffset - right.startOffset)
+  let count = 0
   let offset = 0
-  for (const { startOffset, endOffset, text } of edits.sort((left, right) => left.startOffset - right.startOffset)) {
-    if (startOffset < offset) continue
-    output.push(html.slice(offset, startOffset), text)
+  for (const edit of edits) {
+    // HTML error recovery can reconstruct a node from the same source tag.
+    if (edit.startOffset < offset) {
+      size -= editSize(html, edit)
+      continue
+    }
+    edits[count++] = edit
+    offset = edit.endOffset
+  }
+  if (size > artifactRenderLimit) throw Error("Artifact exceeds the render limit")
+  edits.length = count
+  return editedHtml(html, edits)
+}
+
+function* editedHtml(html: string, edits: Edit[]) {
+  let offset = 0
+  for (const { startOffset, endOffset, text } of edits) {
+    yield html.slice(offset, startOffset)
+    yield text
     offset = endOffset
   }
-  output.push(html.slice(offset))
-  return output.join("")
+  yield html.slice(offset)
 }
 
 function scopedUrl(url: string, urls: ReadonlyMap<string, string>) {
@@ -156,7 +185,7 @@ function scopedUrl(url: string, urls: ReadonlyMap<string, string>) {
   return attachment ? attachment + reference.suffix : undefined
 }
 
-export function renderHtml(html: string, urls: ReadonlyMap<string, string>, reader: string, frame: boolean): string {
+export function renderHtml(html: string, urls: ReadonlyMap<string, string>, reader: string, frame: boolean): ArtifactOutput {
   if (!frame && !urls.size && !reader) return html
   const target = JSON.stringify(reader).replaceAll("<", "\\u003c")
   const ready = frame ? `<script>addEventListener("load", () => parent.postMessage({type:"spool-artifact-ready",path:location.pathname}, ${target}));</script>` : ""
@@ -164,7 +193,7 @@ export function renderHtml(html: string, urls: ReadonlyMap<string, string>, read
     (reader && name === "href" && /^\/(?:artifacts(?:\/|$)|sessions\/)/.test(url) ? reader + url : undefined), ready)
 }
 
-export function renderMarkdown(text: string, urls: ReadonlyMap<string, string>): string {
+export function renderMarkdown(text: string, urls: ReadonlyMap<string, string>): ArtifactOutput {
   const html = markdownHtml(text)
   if (!html.includes(" href=") && !html.includes(" src=")) return html
   return rewriteHtml(html, (value, name) => {

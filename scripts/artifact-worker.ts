@@ -1,4 +1,4 @@
-import { renderHtml, renderMarkdown, referenceNames } from "./artifact-references"
+import { artifactRenderLimit, renderHtml, renderMarkdown, referenceNames, type ArtifactOutput } from "./artifact-references"
 
 type AttachmentLinks = [name: string, url: string][]
 type Request =
@@ -12,7 +12,7 @@ try {
   const separator = input.indexOf("\n")
   const header = JSON.parse(input.slice(0, separator)) as Request
   const text = input.slice(separator + 1)
-  let output: string
+  let output: ArtifactOutput
   switch (header.operation) {
     case "references":
       output = JSON.stringify(referenceNames(text, header.media))
@@ -26,8 +26,17 @@ try {
     default:
       throw Error("Unknown artifact worker operation")
   }
-  if (Buffer.byteLength(output) > 64 * 1024 * 1024) throw Error("Artifact exceeds the render limit")
-  await Bun.write(Bun.stdout, output)
+  if (typeof output === "string") {
+    if (Buffer.byteLength(output) > artifactRenderLimit) throw Error("Artifact exceeds the render limit")
+    await Bun.write(Bun.stdout, output)
+  } else {
+    const writer = Bun.stdout.writer({ highWaterMark: 64 * 1024 })
+    for (const part of output) {
+      const written = writer.write(part)
+      if (typeof written !== "number") await written
+    }
+    await writer.end()
+  }
 } catch {
   // Input is private artifact content.
   process.exitCode = 1

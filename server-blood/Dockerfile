@@ -6,7 +6,7 @@ COPY web/package.json ./web/package.json
 RUN bun install --frozen-lockfile
 COPY plugin/src/transcript-stream.ts ./plugin/src/
 COPY transcript ./transcript
-COPY scripts/spool-worker.ts scripts/timeline-worker.ts scripts/artifact-worker.ts scripts/artifact-references.ts ./scripts/
+COPY scripts/spool-worker.ts scripts/timeline-worker.ts scripts/artifact-worker.ts scripts/artifact-references.ts scripts/artifact-html-tree.ts ./scripts/
 COPY web ./web
 RUN bun run web:build \
     && mkdir /build/workers \
