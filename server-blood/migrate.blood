@@ -72,7 +72,7 @@ priv fn migrate_archive(url: str, offline_artifact_pages: bool) -> bool
 }
 
 priv fn migrate(url: str, directory: str, epoch: u32, offline_artifact_pages: bool)
-    needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    needs { Native, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
     fails { ArchiveError, std.Malformed, std.Overflow, std.sys.IoError } {
     let migrations = load_migrations(directory)?
     let connection = connect(url, false)?
@@ -95,6 +95,7 @@ priv fn migrate(url: str, directory: str, epoch: u32, offline_artifact_pages: bo
         )
         """)?
     let versions = applied_versions(connection, migrations)?
+    let cutover_sha256 = if offline_artifact_pages { std.sys.Env.var("SPOOL_ARTIFACT_CUTOVER_SHA256") ?? "" } else { "" }
     if offline_artifact_pages && (!versions.contains(24)
         || !(migrations.any { migration => migration.version == 25 })
         || !(migrations.any { migration => migration.version == 26 })
@@ -103,10 +104,18 @@ priv fn migrate(url: str, directory: str, epoch: u32, offline_artifact_pages: bo
         })) {
         fail ArchiveError.OfflineArtifactMigrationInput
     }
+    if offline_artifact_pages && (versions.contains(25) || versions.contains(26)) {
+        let stage = query_on(connection, "SELECT 1 WHERE to_regnamespace('spool_artifact_cutover') IS NOT NULL", [])?
+        defer Native.clear(stage)
+        if cutover_sha256 != "" || Native.rows(stage) != 0 || !versions.contains(25) || !versions.contains(26) {
+            fail ArchiveError.OfflineArtifactMigrationInput
+        }
+    }
     Native.clear(query_on(connection, """
         SELECT set_config('spool.revision_epoch',$1,true),
-               set_config('spool.offline_artifact_pages',$2,true)
-        """, ["$epoch", "$offline_artifact_pages"])?)
+               set_config('spool.offline_artifact_pages',$2,true),
+               set_config('spool.artifact_cutover_sha256',$3,true)
+        """, ["$epoch", "$offline_artifact_pages", move cutover_sha256])?)
     if offline_artifact_pages {
         // Building discovery indexes can take longer than an API query.
         execute_on(connection, "SET LOCAL statement_timeout = 0")?
