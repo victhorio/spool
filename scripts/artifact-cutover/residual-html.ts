@@ -53,12 +53,19 @@ function scriptUrls(source: string, sourceType: "script" | "module" = "script") 
   return { destinations, propertyObjects }
 }
 
-function reviewedUrl(source: string, review: ReviewedScript, hasMention: (part: string) => boolean): Category {
+function reviewedUrl(
+  source: string,
+  review: ReviewedScript,
+  hasMention: (part: string) => boolean,
+  foundStandalone: (id: string) => void,
+): Category {
   const count = source.match(new RegExp(rawArtifactPath, "g"))?.length
   if (source.includes(review.spliceMarker) || (count !== 1 && count !== 2)) return "script"
   // The operator reviewed this exact program. Verify its literal AST shape,
   // without interpreting the program or inferring its runtime branches.
   let bound: JsNode | undefined
+  let standalone: string | undefined
+  let remainder = source
   try {
     const { destinations, propertyObjects } = scriptUrls(source)
     const object = propertyObjects.get(destinations[0]!)
@@ -76,10 +83,18 @@ function reviewedUrl(source: string, review: ReviewedScript, hasMention: (part: 
       if (review.staticImages.has(id)) {
         if (bound) return "script"
         bound = literal
-      } else if (!review.standaloneImages.has(id)) return "script"
+      } else {
+        if (!review.standaloneImages.has(id)) return "script"
+        standalone = id
+      }
+    }
+    for (const literal of destinations.sort((a, b) => b.start - a.start)) {
+      remainder = remainder.slice(0, literal.start) + " " + remainder.slice(literal.end)
     }
   } catch { return "script" }
-  return bound && !hasMention(source.slice(0, bound.start) + source.slice(bound.end)) ? "reviewed_script_raw_url" : "script"
+  if (!bound || hasMention(remainder)) return "script"
+  if (standalone) foundStandalone(standalone)
+  return "reviewed_script_raw_url"
 }
 
 function scriptElement(node: DefaultTreeAdapterTypes.ParentNode | null): node is DefaultTreeAdapterTypes.Element {
@@ -120,6 +135,7 @@ export function inspectResidualHtml(
   const recognized: Range[] = []
   let blocked = false
   let usedReview = false
+  let standalone: string | undefined
   function account(range: Range | null | undefined, category: Category, extraUrl = false) {
     if (!range || (!extraUrl && !hasMention(source.slice(range.startOffset, range.endOffset)))) return
     recognized.push(range)
@@ -154,7 +170,7 @@ export function inspectResidualHtml(
       if (review && scriptElement(node.parentNode)) {
         if (context === "script" && !usedReview && classicInline(node.parentNode) &&
             node.value === normalized && hasMention(sourceText)) {
-          const category = reviewedUrl(sourceText, review, hasMention)
+          const category = reviewedUrl(sourceText, review, hasMention, id => { standalone = id })
           usedReview = category === "reviewed_script_raw_url"
           account(range, category)
           continue
@@ -183,5 +199,5 @@ export function inspectResidualHtml(
     count("unparsed")
     blocked = true
   }
-  return !blocked
+  return { safe: !blocked, standalone }
 }

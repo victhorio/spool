@@ -229,9 +229,12 @@ function rewriteDocument(
   requireProof(touched.size === names.size && [...names.keys()].every(id => touched.has(id)), "missing_destination")
   const spliceMarker = proof("converted")
   const residual = sourceWithEdits(doc.text, edits, () => spliceMarker)
-  const hasMention = (part: string) => collectImageMentions(decodedText(part), touched).size !== 0
-  if (hasMention(residual)) {
-    if (doc.old_media_type === "text/markdown") countResidual("markdown")
+  const mentions = (targets: ReadonlySet<string>) => (part: string) => collectImageMentions(decodedText(part), targets).size !== 0
+  if (mentions(touched)(residual)) {
+    if (doc.old_media_type === "text/markdown") {
+      countResidual("markdown")
+      throw new Blocked("unclassified_destination")
+    }
     const standaloneImages = new Set<string>()
     if (reviewedScript && legacy) {
       for (const edge of edges.values()) {
@@ -240,9 +243,20 @@ function rewriteDocument(
             image.old_share_token === null && suffixes.has(image.old_media_type)) standaloneImages.add(edge.image_id)
       }
     }
-    requireProof(doc.old_media_type === "text/html" &&
-      inspectResidualHtml(residual, [origins.reader, origins.shareReader], hasMention, countResidual,
-        reviewedScript ? { reader: origins.reader, staticImages: touched, standaloneImages, spliceMarker } : undefined), "unclassified_destination")
+    const review = reviewedScript ? { reader: origins.reader, staticImages: touched, standaloneImages, spliceMarker } : undefined
+    const categories: string[] = []
+    const readers = [origins.reader, origins.shareReader]
+    const count = (category: string) => categories.push(category)
+    let inspection = inspectResidualHtml(residual, readers, mentions(touched), count, review)
+    if (inspection.safe && inspection.standalone) {
+      // Only the second URL proved inside the reviewed script extends the
+      // context check. Other unrelated standalone links are outside this edit.
+      const targets = new Set([...touched, inspection.standalone])
+      categories.length = 0
+      inspection = inspectResidualHtml(residual, readers, mentions(targets), count, review)
+    }
+    for (const category of categories) countResidual(category)
+    requireProof(inspection.safe, "unclassified_destination")
   }
   const text = sourceWithEdits(doc.text, edits, id => names.get(id)!)
   requireProof(Buffer.byteLength(text) <= limit, "page_size_limit")
