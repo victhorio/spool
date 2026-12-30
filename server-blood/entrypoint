@@ -34,7 +34,7 @@ if [[ ! -s /tmp/spool-nginx.pid ]] || ! kill -0 "$ingress" 2>/dev/null; then
     shutdown
     exit 1
 fi
-spool-archive serve "$SPOOL_INTERNAL_PORT" --migrate &
+PGOPTIONS='-c default_transaction_read_only=on' spool-archive serve "$SPOOL_INTERNAL_PORT" &
 archive=$!
 status=0
 wait -n "$archive" "$ingress" || status=$?
