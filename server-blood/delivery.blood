@@ -193,7 +193,7 @@ priv fn delivery_sender_status(connection: u64, request: DeliveryRequest) -> str
     let row = query_on(connection, """
         SELECT delivery_session_status(src.id,$2,
           coalesce(s.format,CASE WHEN p.instance IS NULL THEN 'opencode.v2' ELSE 'antigravity.v1' END),
-          src.revoked_at IS NOT NULL OR p.protocol IS DISTINCT FROM 2)
+          src.revoked_at IS NOT NULL OR p.protocol IS DISTINCT FROM 2,false)
         FROM sources src LEFT JOIN machine_presence p ON p.source_id=src.id
         LEFT JOIN sessions s ON (s.source_id,s.session_id)=(src.id,$2)
         WHERE src.id=$1::uuid

@@ -57,10 +57,24 @@ arrive before its first capture. An Antigravity start reserves its reply
 address before submitting the first prompt. Owner messages have no agent
 reply address.
 
-Independently opened Antigravity sessions are searchable and read-only.
-Messages to them return `session_unmanaged`. A managed session becomes read-only
-when its connection closes and returns `session_offline`. Spool doesn't resume
-these sessions or save messages for a later launch.
+## Antigravity session lifetime
+
+Keep using the same session address after a daemon restart. The next message
+wakes the native conversation on its original machine. Spool only resumes
+sessions it started. Independently opened Antigravity sessions are searchable
+and read-only. Messages to them return `session_unmanaged`.
+
+The daemon keeps the process for ten minutes after the last turn finishes
+and all prompt receipts settle. A silent turn stays active. Closing the
+process can stop background tasks and subagents that outlive the turn.
+Restarting the daemon does not restart interrupted work.
+
+On wake, the daemon looks up the conversation's working directory with ACP
+`session/list` and calls `session/resume` with the same UUID and current
+messaging tools. If the conversation or directory is missing, the directory
+resolves elsewhere, or the CLI cannot resume it, delivery fails with
+`session_resume_failed`. Spool never substitutes a new conversation. After
+restoring the workspace, send a new request to the same address.
 
 Managed sessions receive messaging tools from the session-scoped
 `spool_delivery` MCP server. It can coexist with a global `spool` MCP
@@ -68,10 +82,11 @@ server that provides artifact tools.
 
 ## Online status and outcomes
 
-A machine is online for one minute after its last delivery poll. An
-Antigravity session also needs live presence for its own UUID. Spool checks the
-target at submission. The destination checks that its Antigravity connection
-still owns the session before delivering the prompt.
+A machine is online for one minute after its last delivery poll. `idle`
+includes sleeping sessions whose daemon supports resume. Spool checks native
+availability when a message arrives. An offline machine returns
+`session_offline` for managed sessions. Only a live, registered session can
+send as that agent.
 
 Agent delivery tools return a `request` ID. A start waits briefly for
 acceptance; use `spool_delivery_status` if the result is still `queued` or

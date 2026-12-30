@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, realpath, rename, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { buildAgyMcp } from "../scripts/build-agy-mcp"
@@ -384,8 +384,18 @@ try {
   const receiptFile = (request: string) => Bun.file(path.join(settings, `antigravity-delivery-${agy.source_id}`, `${request}.json`))
   const before = (await receiptFile(held.request!).json()).time.written_at
   clock.advance(31)
-  const after = await settled(await send(first, "[SPOOL-AFTER-IDLE]"), "idle session replies after the old cutoff")
+  await waitFor("only the busy session stays attached", async () =>
+    await stack.sql(`SELECT managed=ARRAY['${heldID}'] AND running=managed
+      FROM machine_presence WHERE source_id='${agy.source_id}'`) === "t" || undefined, 15_000, stack.signal)
+  await rm(receiptFile(firstRequest).name!)
+  await stack.sql(`DELETE FROM deliveries WHERE id='${firstRequest}'`)
+  const after = await settled(await send(first, "[SPOOL-AFTER-IDLE]"), "wake a session without its start receipt")
   assert.equal(after.state, "accepted", JSON.stringify(after))
+  await waitForProvider("AFTER-IDLE")
+  assert.ok(activeGemini.observations.some(item => item.marker === "AFTER-IDLE" && item.tools.length &&
+    item.inputs.includes("[SPOOL-FIRST-A]") && item.inputs.includes(agyNote)), "Native context must survive eviction")
+  assert.equal((await nativeInputs(history)).at(-1), agentPrompt(after.request!, "[SPOOL-AFTER-IDLE]"))
+  console.log("PASS: idle processes retire while a silent turn stays live; wake restores native context without a receipt")
   assert.ok((await receiptFile(after.request!).json()).time.written_at - before >= 1_860_000_000_000,
     "The daemon's elapsed-time clock must advance by 31 minutes")
   const afterHold = "[SPOOL-AFTER-HOLD]"
@@ -431,10 +441,27 @@ try {
   }, clock.env)
   const recovered = await accepted(interrupted)
   assert.equal((await execute("spool_start_session", crashArgs)).session, recovered)
-  assert.equal((await send(recovered, "This must be rejected after the crash.")).error?.code, "session_offline")
   assert.deepEqual(await nativeInputs(nativeLog(registeredID)), [agentPrompt(crashRequest, crashArgs.text)])
   assert.equal(activeGemini.observations.filter(item => item.marker === "CRASH-ACK" && item.tools.length > 0).length, 1)
   console.log("PASS: SIGKILL before acknowledgement preserves the original receipt without repeating or resuming its turn")
+  const resumed = await settled(await send(recovered, "[SPOOL-FIRST-RESUMED]"), "wake after daemon restart")
+  assert.equal(resumed.state, "accepted", JSON.stringify(resumed))
+  await waitForReplies([[recovered, "RESUMED"]])
+  assert.ok(activeGemini.observations.some(item => item.marker === "FIRST-RESUMED" &&
+    item.tools.length === 4 && item.inputs.includes("[SPOOL-CRASH-ACK]")))
+  assert.deepEqual(await nativeInputs(nativeLog(registeredID)),
+    [agentPrompt(crashRequest, crashArgs.text), agentPrompt(resumed.request!, "[SPOOL-FIRST-RESUMED]")])
+  await rm(path.join(checkout, allowedMarker), { recursive: true })
+  await rename(checkout, `${checkout}.moved`)
+  const missing = await settled(await send(blocked, "[SPOOL-MISSING]"), "reject a missing workspace")
+  assert.equal(missing.state, "failed")
+  assert.equal(missing.code, "session_resume_failed")
+  await rename(`${checkout}.moved`, checkout)
+  assert.equal((await settled(await send(blocked, "[SPOOL-NATIVE-ALLOW]"), "resume in worktree")).state, "accepted")
+  await waitFor("resumed tool runs in the original worktree", async () =>
+    (await stat(path.join(checkout, allowedMarker)).catch(() => undefined))?.isDirectory() || undefined, 20_000, stack.signal)
+  assert.ok(!activeGemini.observations.some(item => item.inputs.includes("[SPOOL-MISSING]")))
+  console.log("PASS: restart restores context and scoped replies; a missing worktree fails safely and can be retried")
   const upgraded = await startAccepted("[SPOOL-FIRST-UPGRADED]", checkout)
   await waitForReplies([[upgraded, "UPGRADED"]])
   console.log("PASS: older daemon configuration keeps the same source and supports scoped replies in a new worktree")

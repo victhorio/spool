@@ -33,13 +33,14 @@ priv fn register_delivery(source: str, input: DeliveryRegistration) -> str
     lock_presence_source(connection, source)?
     let delivery = query_on(connection, """
         SELECT d.session_id,coalesce(s.alias,s.id::text),($3=ANY(p.managed))::text,
-          coalesce(m.instance=p.instance AND (d.outcome IS NULL OR $3=ANY(p.managed)),false)::text
+          coalesce(m.instance=p.instance AND (d.outcome IS NULL OR $3=ANY(p.managed)),false)::text,d.kind
         FROM deliveries d JOIN machine_presence p USING (source_id) JOIN sources s ON s.id=d.source_id
         LEFT JOIN managed_sessions m ON m.start_id=d.id
-        WHERE d.source_id=$1::uuid AND d.id=$2::uuid AND d.kind='start'
-          AND p.instance=$4::uuid AND p.starts_enabled AND p.polled_at>now()-interval '60 seconds'
-           AND d.offered_instance=p.instance AND d.offer_until>now()
-          AND (d.outcome IS NULL OR d.outcome='accepted')
+        WHERE d.source_id=$1::uuid AND d.id=$2::uuid
+          AND p.instance=$4::uuid AND p.polled_at>now()-interval '60 seconds'
+          AND d.offered_instance=p.instance AND d.offer_until>now()
+          AND ((d.kind='start' AND p.starts_enabled AND (d.outcome IS NULL OR d.outcome='accepted'))
+            OR (d.kind='message' AND p.can_resume AND d.session_id=$3 AND d.outcome IS NULL))
           AND NOT EXISTS (SELECT FROM sessions WHERE (source_id,session_id)=($1::uuid,$3) AND deleted_at IS NOT NULL)
         FOR UPDATE OF d
         """, params)?
@@ -48,7 +49,15 @@ priv fn register_delivery(source: str, input: DeliveryRegistration) -> str
     let assigned = required_text(delivery, 0, 0)?
     let qualifier = required_text(delivery, 0, 1)?
     let reachable = required_text(delivery, 0, 2)? == "true"
-    if assigned.is_empty() {
+    if required_text(delivery, 0, 4)? == "message" {
+        // Only the current recipient of a follow-up can reattach its target.
+        let attached = query_on(connection, """
+            UPDATE managed_sessions SET instance=$3::uuid
+            WHERE source_id=$1::uuid AND session_id=$2 AND admitted RETURNING start_id
+            """, [source.clone(), session.clone(), instance.clone()])?
+        defer Native.clear(attached)
+        if Native.rows(attached) == 0 { fail ArchiveError.Http { status: 409, code: "session_offline" } }
+    } else if assigned.is_empty() {
         let claimed = query_on(connection, """
             INSERT INTO managed_sessions (source_id,session_id,start_id,instance)
             SELECT $1::uuid,$3,$2::uuid,$4::uuid
