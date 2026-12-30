@@ -8,6 +8,7 @@ priv shareable extern service Native {
     fn insert_attachments(connection: u64, sql: std.ffi.CStr, artifact: std.ffi.CStr, metadata: std.ffi.CStr, bytes: [u8]) -> u64 = "spool_archive_insert_attachments"
     fn script(connection: u64, sql: std.ffi.CStr) -> i32 = "spool_archive_script"
     fn clear(result: u64) = "spool_archive_clear"
+    fn result_size(result: u64) -> u64 = "spool_archive_result_size"
     fn rows(result: u64) -> i32 = "spool_archive_rows"
     fn cell_size(result: u64, row: i32, column: i32) -> i32 = "spool_archive_cell_size"
     fn cell_copy(result: u64, row: i32, column: i32, mut output: [u8]) = "spool_archive_cell_copy"

@@ -1,5 +1,7 @@
 namespace spool_archive
 
+priv const DATABASE_POOL_TRANSFER_LIMIT: u64 = 8 * 1024 * 1024
+
 priv shareable service Database {
     fn acquire() -> u64 fails { ArchiveError, std.Malformed }
     fn release(connection: u64)
@@ -23,10 +25,21 @@ priv layer ConnectedDatabase(url: str, idle: std.sync.Channel<u64>, read_only: b
 
 }
 
+priv fn release_after_transfer(connection: u64, size: u64) needs { Database, Native } {
+    // libpq keeps its high-water protocol buffers until the connection closes.
+    if size >= DATABASE_POOL_TRANSFER_LIMIT { Native.disconnect(connection) }
+    else { Database.release(connection) }
+}
+
 priv fn query(sql: str, parameters: [str]) -> u64 needs { Database, Native } fails { ArchiveError, std.Malformed } {
     let connection = Database.acquire()?
-    defer Database.release(connection)
-    query_on(connection, sql, parameters)?
+    errdefer Database.release(connection)
+    let result = query_on(connection, sql, parameters)?
+    // A single row is one protocol message. The total size of many rows can
+    // overstate the buffer needed to receive the largest message.
+    let size = if Native.rows(result) == 1 { Native.result_size(result) } else { 0 }
+    release_after_transfer(connection, size)
+    result
 }
 
 priv fn query_on(connection: u64, sql: str, parameters: [str]) -> u64

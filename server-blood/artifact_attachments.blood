@@ -75,7 +75,8 @@ priv fn upload_attachments(req: http.Request, artifact: str) -> str
     items.end_array()
     let metadata = std.json.Writer.finish(move items)
     let connection = Database.acquire()?
-    defer Database.release(connection)
+    let transfer_size: u64 = 0
+    defer release_after_transfer(connection, transfer_size)
     execute_on(connection, "BEGIN")?
     let owner = lock_artifact(connection, artifact)?
     let conflict = query_on(connection, """
@@ -86,6 +87,7 @@ priv fn upload_attachments(req: http.Request, artifact: str) -> str
     defer Native.clear(conflict)
     if Native.rows(conflict) > 0 { fail ArchiveError.AttachmentNameConflict(required_text(conflict, 0, 0)?) }
     check_artifact_quota(connection, owner, 0, body.len)?
+    transfer_size = metadata.len() + body.len
     let result = insert_attachment_batch(connection, artifact, metadata, body)?
     defer Native.clear(result)
     if Native.rows(result).to_u64() != entries.len() { fail ArchiveError.Http { status: 503, code: "try_again" } }

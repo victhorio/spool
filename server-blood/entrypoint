@@ -34,7 +34,8 @@ if [[ ! -s /tmp/spool-nginx.pid ]] || ! kill -0 "$ingress" 2>/dev/null; then
     shutdown
     exit 1
 fi
-spool-archive serve "$SPOOL_INTERNAL_PORT" --migrate &
+# Keep glibc from raising the mmap threshold and retaining freed artifact buffers in heap arenas.
+MALLOC_MMAP_THRESHOLD_=1048576 spool-archive serve "$SPOOL_INTERNAL_PORT" --migrate &
 archive=$!
 status=0
 wait -n "$archive" "$ingress" || status=$?

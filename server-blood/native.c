@@ -96,6 +96,10 @@ void spool_archive_clear(uint64_t result) {
     PQclear((PGresult *)(uintptr_t)result);
 }
 
+uint64_t spool_archive_result_size(uint64_t result) {
+    return PQresultMemorySize((PGresult *)(uintptr_t)result);
+}
+
 int32_t spool_archive_rows(uint64_t result) {
     return PQntuples((PGresult *)(uintptr_t)result);
 }

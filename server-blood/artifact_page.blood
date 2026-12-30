@@ -93,13 +93,15 @@ priv fn add_page(artifact: str, raw_title: str, upload: PageUpload, origin: str)
     let title = valid_title(raw_title)?
     let names = ArtifactWorker.names(upload.media, upload.payload)?
     let connection = Database.acquire()?
-    defer Database.release(connection)
+    let transfer_size: u64 = 0
+    defer release_after_transfer(connection, transfer_size)
     execute_on(connection, "BEGIN")?
     let source = lock_artifact(connection, artifact)?
     check_page_title(connection, artifact, "", title)?
     check_artifact_quota(connection, source, 0, upload.size)?
     for _ in 0..3 {
         let id = new_artifact_entity_id("page_")?
+        transfer_size = upload.payload.len()
         let result = query_on(connection, """
             INSERT INTO artifact_pages (id,artifact_id,title,media_type,size,text_content,binary_content)
             VALUES ($1,$2,$3,$4,$5::int,
@@ -110,7 +112,7 @@ priv fn add_page(artifact: str, raw_title: str, upload: PageUpload, origin: str)
                 "${upload.size}", "${upload.is_text}", upload.payload.clone()])?
         defer Native.clear(result)
         if Native.rows(result) == 0 { continue }
-        if names != "[]" { write_page_references(connection, artifact, id, names)? }
+        if names != "[]" { write_page_references(connection, artifact, id, names, mut transfer_size)? }
         Native.clear(query_on(connection, """
             UPDATE artifacts SET updated_at=greatest(updated_at,statement_timestamp()),
                 published_at=coalesce(published_at,statement_timestamp()) WHERE id=$1
@@ -175,7 +177,8 @@ priv fn update_page(id: str, raw_revision: str, move change: PageChange, origin:
     }
     let names = if upload is .Some(content) { ArtifactWorker.names(content.media, content.payload)? } else { "[]" }
     let connection = Database.acquire()?
-    defer Database.release(connection)
+    let transfer_size: u64 = 0
+    defer release_after_transfer(connection, transfer_size)
     execute_on(connection, "BEGIN")?
     let artifact = page_artifact_id(connection, id)?
     let source = lock_artifact(connection, artifact)?
@@ -202,7 +205,10 @@ priv fn update_page(id: str, raw_revision: str, move change: PageChange, origin:
     let revision = if move upload is .Some(content) {
         let size = std.num.parse_u64(required_text(current, 0, 2)?)?
         check_artifact_quota(connection, source, size, content.size)?
-        save_page_content(connection, artifact, id, title, content, names)?
+        transfer_size = content.payload.len()
+        let revision = save_page_content(connection, id, title, content)?
+        write_page_references(connection, artifact, id, names, mut transfer_size)?
+        move revision
     } else {
         let updated = query_on(connection, """
             UPDATE artifact_pages SET revision=revision+1,title=$2 WHERE id=$1 RETURNING revision::text
@@ -217,7 +223,7 @@ priv fn update_page(id: str, raw_revision: str, move change: PageChange, origin:
     page_receipt(origin, artifact, id, title, revision)
 }
 
-priv fn save_page_content(connection: u64, artifact: str, id: str, title: str, upload: PageUpload, names: str)
+priv fn save_page_content(connection: u64, id: str, title: str, upload: PageUpload)
     -> str needs { Native } fails { ArchiveError, std.Malformed } {
     let result = query_on(connection, """
         UPDATE artifact_pages SET media_type=$2,size=$3::int, title=$6, revision=revision+1,
@@ -226,7 +232,6 @@ priv fn save_page_content(connection: u64, artifact: str, id: str, title: str, u
         WHERE id=$1 RETURNING revision::text
         """, [id.clone(), upload.media.clone(), "${upload.size}", "${upload.is_text}", upload.payload.clone(), title.clone()])?
     defer Native.clear(result)
-    write_page_references(connection, artifact, id, names)?
     required_text(result, 0, 0)?
 }
 

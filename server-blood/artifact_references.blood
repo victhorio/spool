@@ -1,9 +1,10 @@
 namespace spool_archive
 
-priv fn write_page_references(connection: u64, artifact: str, page: str, names: str)
+priv fn write_page_references(connection: u64, artifact: str, page: str, names: str, mut transfer_size: u64)
     needs { Native } fails { ArchiveError, std.Malformed } {
     Native.clear(query_on(connection, "DELETE FROM artifact_page_attachment_refs WHERE page_id=$1", [page.clone()])?)
     if names == "[]" { return }
+    transfer_size = std.num.max(transfer_size, names.len())
     Native.clear(query_on(connection, """
         INSERT INTO artifact_page_attachment_refs (artifact_id,page_id,attachment_id)
         SELECT $1,$2,file.id FROM artifact_attachments file WHERE file.artifact_id=$1 AND file.name IN (
