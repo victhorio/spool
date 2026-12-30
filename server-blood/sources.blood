@@ -89,7 +89,6 @@ priv fn cancel_deliveries(connection: u64, source: str, session: Option<str>)
           ORDER BY id FOR UPDATE
         )
         UPDATE deliveries d SET text=NULL,directory=NULL,model=NULL,
-          offer_until=coalesce(d.offer_until,now()),$DELIVERY_END_WAIT,
           failure=CASE WHEN $2='' THEN 'source_revoked' ELSE 'session_purged' END,
           outcome=CASE WHEN d.offered_protocol IS NULL THEN 'cancelled' ELSE 'uncertain' END
         FROM affected WHERE d.id=affected.id

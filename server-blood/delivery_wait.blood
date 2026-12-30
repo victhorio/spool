@@ -1,7 +1,7 @@
 namespace spool_archive
 
 priv enum DeliveryWait {
-    Poll { source: str, instance: str },
+    Poll { source: str, instance: str, in_flight: str },
     Start { source: str, id: str },
 }
 
@@ -163,8 +163,8 @@ priv fn delivery_worker(queue: std.sync.Shared<std.sync.Mutex<DeliveryQueue>>, w
 priv fn recheck_delivery(job: DeliveryWait, expired: bool) -> PollResult
     needs { Native, Database } fails { ArchiveError, std.Malformed, std.Overflow } {
     match job {
-        .Poll { source, instance } => {
-            let result = collect_delivery(source, instance)?
+        .Poll { source, instance, in_flight } => {
+            let result = collect_delivery(source, instance, in_flight)?
             if expired && result.json.is_none() { result.json = .Some("{\"commands\":[]}") }
             move result
         },
@@ -214,11 +214,12 @@ priv fn delivery_request(req: http.Request, meta: http.RequestMeta, source: str)
     delivery_heartbeat(source, poll)?
     let before = DeliveryWaits.generation()
     let instance = poll.instance.clone() ?? ""
-    let commands = collect_delivery(source, instance)?
+    let in_flight = std.json.encode(poll.in_flight)
+    let commands = collect_delivery(source, instance, in_flight)?
     if commands.json is .Some(value) { return .Reply(json_response(200, value.clone())) }
     let wait = (poll.wait_ms ?? 25000) * 1000000
     if wait == 0 { return .Reply(json_response(200, "{\"commands\":[]}")) }
     let now = std.sys.Clock.now()
-    return delivery_wait(meta, .Poll { source: source.clone(), instance: move instance },
+    return delivery_wait(meta, .Poll { source: source.clone(), instance: move instance, in_flight: move in_flight },
         now + wait, now + std.num.min(wait, commands.retry_ns), before)?
 }

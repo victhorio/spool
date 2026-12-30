@@ -2,15 +2,13 @@ namespace spool
 
 // The archive's delivery request frame. Preserve the complete presence snapshot.
 priv const AGY_POLL_BODY: u64 = 6 * (65536 + 4096 + 2048)
-// The offer expires before the archive stops accepting its acknowledgement.
-priv const AGY_ACK_GRACE_NS: u64 = 60000000000
-
 @derive(std.Json)
 priv struct AgyPoll {
     runtime: str = "antigravity",
     instance: str,
     managed: Vec<str>,
     running: Vec<str>,
+    in_flight: Vec<str> = [],
     starts_enabled: bool,
     model_selection: bool = false,
     wait_ms: u64,
@@ -31,98 +29,68 @@ priv struct AgyRuntime {
 }
 
 @derive(Copy)
-priv enum AgyPhase { Initialize, Create, Register, Idle, Prompt }
+priv enum AgyPhase { Initialize, Create, Register, Ready }
 
 @derive(Copy)
 priv enum AgySubmission { Unsent, Sent, Broken }
-
-priv struct AgyWork {
-    id: str,
-    text: str,
-    deadline: u64,
-    receipt: AgyReceipt,
-    evidence: Option<AgyEvidence> = .None,
-    admitted: bool = false,
-}
 
 priv struct AgySession {
     handle: u64,
     phase: AgyPhase = .Initialize,
     request_id: u64 = 1,
-    prompt_done: bool = false,
+    prompts: AgyPrompts = AgyPrompts {},
     can_close: bool = false,
     workspace: str,
     id: str = "",
-    work: Option<AgyWork>,
+    start: Option<DeliveryTask>,
 }
 
 priv fn agy_failure(code: str) -> Result { Result { state: "failed", code: .Some(code.clone()) } }
 
 priv fn agy_uncertain() -> Result { Result { state: "uncertain", code: .Some("antigravity_outcome_unknown") } }
 
-priv fn finish_agy(runtime: AgyRuntime, mut work: AgyWork, outcome: Result, mut pending: Map<str, Result>)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    if work.receipt.outcome.is_some() { return }
-    let receipt = work.receipt.clone()
-    receipt.outcome = .Some(outcome.clone())
-    if save_agy_receipt(runtime.receipts, runtime.instance, work.id, receipt) {
-        work.receipt = move receipt
-        pending.insert(work.id.clone(), outcome.clone())
-    }
+priv fn session_receipt(session: AgySession) -> AgyReceipt {
+    AgyReceipt { workspace: session.workspace.clone(), session: session.id.clone() }
 }
 
-priv fn agy_admission(runtime: AgyRuntime, mut work: AgyWork, mut pending: Map<str, Result>)
+priv fn settle_agy(runtime: AgyRuntime, mut session: AgySession, code: str, mut pending: Map<str, Result>)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    if work.receipt.outcome.is_some() { return }
-    if !work.admitted {
-        let .Some(evidence) = std.mem.take(mut work.evidence) else { return }
-        let observed: Option<bool> = try {
-            .Some(agy_admitted(mut evidence, work.text)?)
-        } catch {
-            std.sys.IoError { .. } => .Some(false),
-            Unavailable {} => .None,
-        }
-        work.admitted = observed == .Some(true)
-        if observed == .Some(false) { work.evidence = .Some(move evidence) }
+    if session.start is .Some(task) {
+        let receipt = session_receipt(session)
+        finish_agy(runtime, task.command.id, mut receipt, agy_failure(code), mut pending)
     }
-    if work.admitted { finish_agy(runtime, mut work, accepted(), mut pending) }
+    session.prompts.active.clear()
+    confirm_agy(runtime, mut session.prompts, mut pending)
 }
 
-priv fn settle_agy(runtime: AgyRuntime, session: AgySession, code: str, mut pending: Map<str, Result>)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    if session.work is .Some(saved) {
-        let work = saved.clone()
-        agy_admission(runtime, mut work, mut pending)
-        let outcome = if work.admitted { accepted() }
-            else if work.receipt.submitted { agy_uncertain() } else { agy_failure(code) }
-        finish_agy(runtime, mut work, outcome, mut pending)
-    }
-}
-
-priv fn submit_agy(runtime: AgyRuntime, config: Config, mut session: AgySession, mut work: AgyWork,
+priv fn submit_agy(runtime: AgyRuntime, config: Config, mut session: AgySession, task: DeliveryTask,
     mut pending: Map<str, Result>) -> AgySubmission needs { Acp, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    work.evidence = try agy_evidence(config, session.id)
-    work.receipt.submitted = true
-    if !save_agy_receipt(runtime.receipts, runtime.instance, work.id, work.receipt) {
-        work.receipt.submitted = false
-        finish_agy(runtime, mut work, agy_failure("antigravity_rejected"), mut pending)
-        return .Unsent
-    }
-    if Acp.stopping() != 0 || std.sys.Clock.now() >= work.deadline {
-        work.receipt.submitted = false
-        finish_agy(runtime, mut work, agy_failure("antigravity_rejected"), mut pending)
+    let command = task.command
+    let receipt = session_receipt(session)
+    let text = sender_prompt(command.from, command.text, command.id)
+    if session.prompts.evidence.is_none() { session.prompts.evidence = try agy_evidence(config, session.id) }
+    receipt.submitted = true
+    if !save_agy_receipt(runtime.receipts, runtime.instance, command.id, receipt) ||
+        Acp.stopping() != 0 || std.sys.Clock.now() >= task.deadline {
+        receipt.submitted = false
+        finish_agy(runtime, command.id, mut receipt, agy_failure("antigravity_rejected"), mut pending)
         return .Unsent
     }
     session.request_id += 1
-    let sent = acp_prompt(session.handle, session.request_id, session.id, work.text)
+    let sent = acp_prompt(session.handle, session.request_id, session.id, text)
     if sent == 0 {
-        work.receipt.submitted = false
+        receipt.submitted = false
         let live = Acp.alive(session.handle) == 1
-        finish_agy(runtime, mut work, agy_failure(if live { "antigravity_rejected" } else { "session_offline" }), mut pending)
+        finish_agy(runtime, command.id, mut receipt, agy_failure(if live { "antigravity_rejected" } else { "session_offline" }), mut pending)
         return if live { .Unsent } else { .Broken }
     }
-    session.phase = .Prompt
-    session.prompt_done = false
+    // A shared end_turn does not prove that a steering input was read.
+    let admission: AgyAdmission = if session.prompts.active.is_empty() { .AwaitingPrompt } else { .AwaitingInput }
+    session.prompts.unconfirmed.push(AgyPrompt {
+        id: command.id.clone(), text: move text, deadline: task.deadline, receipt: move receipt,
+        request_id: session.request_id, admission,
+    })
+    let _ = session.prompts.active.insert(session.request_id)
     if sent == 1 { .Sent } else { .Broken }
 }
 
@@ -130,9 +98,7 @@ priv fn step_agy(runtime: AgyRuntime, config: Config, mut session: AgySession,
     mut pending: Map<str, Result>) -> bool
     needs { Acp, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
     fails { std.Malformed, std.json.Bad } {
-    if session.phase is .Initialize || session.phase is .Create || session.phase is .Register {
-        if session.work is .Some(work) && std.sys.Clock.now() >= work.deadline { return false }
-    }
+    if session.start is .Some(task) && std.sys.Clock.now() >= task.deadline { return false }
     for _ in 0..64 {
         let len = Acp.next(session.handle)
         if len < 0 { return false }
@@ -145,7 +111,8 @@ priv fn step_agy(runtime: AgyRuntime, config: Config, mut session: AgySession,
             if !acp_reverse(session.handle, data, method, Acp.stopping() != 0)? { return false }
             continue
         }
-        if data.opt_u64("id")? != .Some(session.request_id) { continue }
+        let .Some(id) = data.opt_u64("id")? else { continue }
+        if id != session.request_id && !session.prompts.active.contains(id) { continue }
         match session.phase {
             .Initialize => {
                 let result = data.field("result")?
@@ -163,49 +130,23 @@ priv fn step_agy(runtime: AgyRuntime, config: Config, mut session: AgySession,
                 let id = data.field("result")?.field("sessionId")?.as_str()?
                 if !uuid(id) { return false }
                 session.id = id
+                let .Some(task) = session.start else { return false }
+                if !save_agy_receipt(runtime.receipts, runtime.instance, task.command.id, session_receipt(session)) { return false }
                 session.phase = .Register
             },
-            .Prompt => {
-                let terminal: Option<Option<bool>> = try acp_prompt_result(data)
-                let .Some(admitted) = terminal ?? .None else { continue }
-                session.prompt_done = true
-                if admitted && session.work is .Some(work) {
-                    let observed = work.clone()
-                    observed.admitted = true
-                    session.work = .Some(move observed)
-                }
-            },
             .Register => (),
-            .Idle => (),
+            .Ready => complete_agy_prompt(mut session.prompts, id, data),
         }
     }
-    if Acp.stopping() != 0 { return true }
-    if session.phase is .Prompt {
-        let .Some(work) = std.mem.take(mut session.work) else { return false }
-        agy_admission(runtime, mut work, mut pending)
-        let expired = std.sys.Clock.now() >= work.deadline
-        if !work.admitted && (expired || session.prompt_done) {
-            finish_agy(runtime, mut work, agy_uncertain(), mut pending)
-        }
-        if session.prompt_done && (work.receipt.outcome.is_some() || std.sys.Clock.now() >= work.deadline + AGY_ACK_GRACE_NS) {
-            session.phase = .Idle
-            return true
-        }
-        session.work = .Some(move work)
-    }
+    confirm_agy(runtime, mut session.prompts, mut pending)
     true
 }
 
 priv fn register_agy(runtime: AgyRuntime, config: Config, mut session: AgySession, mut pending: Map<str, Result>) -> bool
     needs { Acp, Native, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    let .Some(work) = session.work.clone() else { return false }
-    if work.receipt.session.is_empty() {
-        work.receipt.session = session.id.clone()
-        if !save_agy_receipt(runtime.receipts, runtime.instance, work.id, work.receipt) { return false }
-        session.work = .Some(work.clone())
-    }
+    let .Some(task) = session.start else { return false }
     let body = std.json.encode(AgyRegistration {
-        id: work.id.clone(), session: session.id.clone(), instance: runtime.instance.clone(),
+        id: task.command.id.clone(), session: session.id.clone(), instance: runtime.instance.clone(),
     })
     let reply: Option<Reply> = try request(runtime.http, runtime.source.archive, "POST", "/v1/delivery/register", body, 1000, 16384)
     let .Some(registered) = reply else { return true }
@@ -220,29 +161,28 @@ priv fn register_agy(runtime: AgyRuntime, config: Config, mut session: AgySessio
             !result.field("session_ref")?.as_str()?.is_empty()
     }
     if confirmed != .Some(true) { return true }
-    let sent = submit_agy(runtime, config, mut session, mut work, mut pending)
-    session.work = .Some(move work)
-    sent is .Sent
+    let .Some(start) = std.mem.take(mut session.start) else { return false }
+    session.phase = .Ready
+    submit_agy(runtime, config, mut session, start, mut pending) is .Sent
 }
 
-priv fn offer_agy(runtime: AgyRuntime, config: Config, command: Delivery, deadline: u64,
+priv fn offer_agy(runtime: AgyRuntime, config: Config, task: DeliveryTask,
     mut sessions: Vec<AgySession>, mut pending: Map<str, Result>)
     needs { Acp, Native, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
-    if !uuid(command.id) || deadline <= std.sys.Clock.now() { return }
+    let command = task.command
+    if !uuid(command.id) || task.deadline <= std.sys.Clock.now() { return }
     for session in sessions {
-        if session.work is .Some(work) && work.id == command.id { return }
+        if session.start is .Some(start) && start.command.id == command.id { return }
+        if (session.prompts.unconfirmed.any { prompt => prompt.id == command.id }) { return }
     }
     let stored = agy_receipt(runtime.receipts, command.id)?
     if stored is .Some(prior) && prior.outcome is .Some(result) {
         pending.insert(command.id.clone(), result.clone())
         return
     }
-    let work = AgyWork {
-        id: command.id.clone(), text: sender_prompt(command.from, command.text, command.id), deadline,
-        receipt: stored ?? AgyReceipt { workspace: "" },
-    }
-    if work.receipt.submitted {
-        finish_agy(runtime, mut work, agy_uncertain(), mut pending)
+    let receipt = stored ?? AgyReceipt { workspace: "" }
+    if receipt.submitted {
+        finish_agy(runtime, command.id, mut receipt, agy_uncertain(), mut pending)
         return
     }
     if Acp.stopping() != 0 { return }
@@ -250,44 +190,41 @@ priv fn offer_agy(runtime: AgyRuntime, config: Config, command: Delivery, deadli
         for i in 0..sessions.len() {
             let session = sessions[i]
             if session.id != command.session { continue }
-            if session.phase is .Idle {
-                work.receipt.session = session.id.clone()
-                work.receipt.workspace = session.workspace.clone()
-                let sent = submit_agy(runtime, config, mut sessions[i], mut work, mut pending)
-                if !(sent is .Unsent) { sessions[i].work = .Some(move work) }
+            if session.phase is .Ready {
+                let sent = submit_agy(runtime, config, mut sessions[i], task, mut pending)
                 if sent is .Broken {
                     let .Some(retired) = (try sessions.swap_remove(i)).ok() else { return }
                     Acp.close(retired.handle)
-                    settle_agy(runtime, retired, "session_offline", mut pending)
+                    settle_agy(runtime, mut retired, "session_offline", mut pending)
                 }
             }
             return
         }
-        finish_agy(runtime, mut work, agy_failure("session_offline"), mut pending)
+        finish_agy(runtime, command.id, mut receipt, agy_failure("session_offline"), mut pending)
         return
     }
     if command.kind != "start" { return }
-    if !work.receipt.session.is_empty() || !command.session.is_empty() {
-        finish_agy(runtime, mut work, agy_failure("session_offline"), mut pending)
+    if !receipt.session.is_empty() || !command.session.is_empty() {
+        finish_agy(runtime, command.id, mut receipt, agy_failure("session_offline"), mut pending)
         return
     }
     if command.model.is_some() {
-        finish_agy(runtime, mut work, agy_failure("antigravity_rejected"), mut pending)
+        finish_agy(runtime, command.id, mut receipt, agy_failure("antigravity_rejected"), mut pending)
         return
     }
     let .Some(directory) = resolve_directory(config, command.directory) else {
-        finish_agy(runtime, mut work, agy_failure("directory_unavailable"), mut pending)
+        finish_agy(runtime, command.id, mut receipt, agy_failure("directory_unavailable"), mut pending)
         return
     }
-    work.receipt.workspace = directory.clone()
-    if !save_agy_receipt(runtime.receipts, runtime.instance, work.id, work.receipt) { return }
+    receipt.workspace = directory.clone()
+    if !save_agy_receipt(runtime.receipts, runtime.instance, command.id, receipt) { return }
     let handle = acp_open(directory)?
     if handle == 0 || !acp_initialize(handle) {
         if handle != 0 { Acp.close(handle) }
-        finish_agy(runtime, mut work, agy_failure("antigravity_rejected"), mut pending)
+        finish_agy(runtime, command.id, mut receipt, agy_failure("antigravity_rejected"), mut pending)
         return
     }
-    sessions.push(AgySession { handle, workspace: directory, work: .Some(work) })
+    sessions.push(AgySession { handle, workspace: directory, start: .Some(task.clone()) })
 }
 
 priv fn agy_poll_body(move poll: AgyPoll, pending: Map<str, Result>, limit: u64) -> (str, Vec<str>) {
@@ -318,11 +255,13 @@ priv fn poll_agy(runtime: AgyRuntime, enabled: bool, sessions: Vec<AgySession>, 
      wait_ms: u64) -> AgyPollReply needs { Native } fails { Unavailable, std.Malformed } {
     let managed: Vec<str> = []
     let running: Vec<str> = []
+    let in_flight: Vec<str> = []
     for session in sessions {
-        if session.phase is .Idle || session.phase is .Prompt { managed.push(session.id.clone()) }
-        if session.phase is .Prompt { running.push(session.id.clone()) }
+        for prompt in session.prompts.unconfirmed { in_flight.push(prompt.id.clone()) }
+        if session.phase is .Ready { managed.push(session.id.clone()) }
+        if !session.prompts.active.is_empty() { running.push(session.id.clone()) }
     }
-    let poll = AgyPoll { instance: runtime.instance.clone(), managed, running, starts_enabled: enabled, wait_ms }
+    let poll = AgyPoll { instance: runtime.instance.clone(), managed, running, in_flight, starts_enabled: enabled, wait_ms }
     let (body, acknowledged) = agy_poll_body(move poll, pending, AGY_POLL_BODY)
     let response = request(runtime.http, runtime.source.archive, "POST", "/v1/delivery/poll",
         body, wait_ms + 1000, 3 * 1024 * 1024)?
@@ -344,7 +283,7 @@ priv fn agy_poll_lost_owner(reply: Reply) -> bool {
 priv fn withdraw_agy(runtime: AgyRuntime, mut sessions: Vec<AgySession>, code: str, mut pending: Map<str, Result>)
     needs { Acp, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     for session in sessions {
-        if session.phase is .Prompt && !session.prompt_done && !acp_cancel(session.handle, session.id) { continue }
+        if !session.prompts.active.is_empty() && !acp_cancel(session.handle, session.id) { continue }
         if session.can_close && !session.id.is_empty() { acp_close_session(session.handle, session.id, session.request_id + 1) }
     }
     let until = std.sys.Clock.now() + 250000000
@@ -370,7 +309,7 @@ priv fn withdraw_agy(runtime: AgyRuntime, mut sessions: Vec<AgySession>, code: s
     }
     for session in sessions { Acp.close(session.handle) }
     while (try sessions.pop()).ok() is .Some(session) {
-        settle_agy(runtime, session, code, mut pending)
+        settle_agy(runtime, mut session, code, mut pending)
     }
 }
 
@@ -419,7 +358,7 @@ priv fn agy_poll_loop(config: Config, source: Source)
                 if !register_agy(runtime, config, mut sessions[index], mut pending) {
                     if (try sessions.swap_remove(index)).ok() is .Some(retired) {
                         Acp.close(retired.handle)
-                        settle_agy(runtime, retired, "antigravity_rejected", mut pending)
+                        settle_agy(runtime, mut retired, "antigravity_rejected", mut pending)
                     }
                     next_registration = index
                 }
@@ -428,20 +367,15 @@ priv fn agy_poll_loop(config: Config, source: Source)
         }
         let began = std.sys.Clock.now()
         prune_agy_receipts(runtime.receipts, runtime.instance, mut sweep, began)
-        let active = sessions.any { session => !(session.phase is .Idle) }
+        let active = sessions.any { session => session.start.is_some() || !session.prompts.active.is_empty() || !session.prompts.unconfirmed.is_empty() }
         let wait = if !pending.is_empty() { 0 } else if active { 500 } else if sessions.is_empty() { 8000 } else { 2000 }
         let poll: Option<AgyPollReply> = try poll_agy(runtime, true, sessions, pending, wait)
         if poll is .Some(exchange) && success(exchange.response.status) {
             if !pending.is_empty() && exchange.acknowledged.is_empty() { std.sys.Clock.sleep(std.time.millis(250)) }
             for id in exchange.acknowledged { let _ = pending.remove(id) }
-            let commands: Option<Vec<Delivery>> = try {
-                std.json.Cursor.new(exchange.response.body).field("commands")?.decode<Vec<Delivery>>()?
-            }
-            if commands is .Some(batch) {
-                for command in batch {
-                    if command.expires_in_ms <= 0 { continue }
-                    let deadline = began + command.expires_in_ms.to_u64() * 1000000
-                    let _offered: Option<()> = try offer_agy(runtime, config, command, deadline, mut sessions, mut pending)
+            if (try delivery_tasks(exchange.response, began)).ok() is .Some(tasks) {
+                for task in tasks {
+                    let _offered: Option<()> = try offer_agy(runtime, config, task, mut sessions, mut pending)
                 }
             }
         } else if poll is .Some(exchange) && agy_poll_lost_owner(exchange.response) {

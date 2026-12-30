@@ -43,9 +43,11 @@ disposable home and a loopback Gemini fixture. It uses the compiled MCP
 executable, two source aliases, and an isolated archive. It pauses capture to
 check both directions of delivery, exact sender attribution, and original text.
 It then checks CLI owner messages, read-only independent conversations, five
-live sessions, permissions in a Git worktree, and delivery after a 31-minute
-daemon clock advance. It also checks legacy settings and receipt replay after a
-crash and journal removal. It requires `agy` on `PATH`, with the ACP features
+live sessions, permissions in a Git worktree, and a 31-minute daemon clock
+advance. It drops the first of two follow-up offers while a provider request
+is open and checks that the next model step sees both inputs in order.
+It also checks legacy settings and receipt replay after a crash and journal
+removal. It requires `agy` on `PATH`, with the ACP features
 from 1.6.5, on Apple Silicon macOS. It does not
 need Antigravity credentials. Set `SPOOL_TEST_POSTGRES_BIN`
 to a PostgreSQL 17 `bin` directory to use a disposable native PostgreSQL
@@ -105,9 +107,10 @@ BLOOD_CC="$PWD/macos-clang" blood build -o ../.local/spool-archive
 
 On Linux, omit the wrapper. The prebuilt amd64 Blood compiler needs an
 x86-64-v3 build host. `spool-archive serve PORT` runs the service directly on
-loopback for local tests. Run `spool-archive migrate` first against a fresh
-database from the repository root, or set `SPOOL_MIGRATIONS_DIR` to the
-absolute path to `server-blood/migrations/`. To exercise ingress and the
+loopback for local tests. Run `spool-archive migrate` first. Both commands
+read `server-blood/migrations/` from the repository root unless you set
+`SPOOL_MIGRATIONS_DIR`. Direct `serve` needs `SELECT` on `_sqlx_migrations`
+to verify the applied versions and checksums. To exercise ingress and the
 packaged workers, validate the image:
 
 ```sh

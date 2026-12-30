@@ -42,11 +42,12 @@ submission; provider errors can still occur during execution.
 
 Agents use `spool_send_message`. The owner can send from the reader or
 [the CLI](cli.md#send-a-message).
-OpenCode admits the message as a prompt or as steering for a running turn.
-Spool queues Antigravity follow-ups in order while the same managed session
-stays connected. It stops waiting if the session closes or its presence lease
-expires. After the first offer, the follow-up has up to 40 minutes; retries do
-not extend that window. Other requests have ten minutes.
+Messages start a turn in an idle session or steer a running turn in OpenCode
+and managed Antigravity sessions. Antigravity can finish its current step
+before it reads the message. Spool offers messages in order for each session.
+Once the daemon reports that it has a message, Spool can send the next one
+while the first receipt is pending. Requests have ten minutes for delivery.
+
 Agent tasks and follow-ups start with a line such as
 `<spool>From agent 0/39501 on home-m4, not the user.</spool>`.
 Antigravity's opening tag also includes the delivery request ID. The original

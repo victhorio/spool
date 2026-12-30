@@ -13,10 +13,48 @@ priv fn revision_epoch() -> u32 needs { std.sys.Env } fails { ArchiveError } {
     epoch.to_u32()
 }
 
+priv fn migration_directory() -> str needs { std.sys.Env } {
+    std.sys.Env.var("SPOOL_MIGRATIONS_DIR") ?? "server-blood/migrations"
+}
+
+priv fn applied_versions(connection: u64, migrations: Vec<Migration>) -> Map<i64, str>
+    needs { Native } fails { ArchiveError, std.Malformed, std.Overflow } {
+    let applied = query_on(connection, """
+        SELECT version::text,encode(checksum,'hex'),success::text FROM _sqlx_migrations ORDER BY version
+        """, [])?
+    defer Native.clear(applied)
+    let versions = Map.new<i64, str>()
+    for i in 0..Native.rows(applied).to_u64() {
+        let row = i.to_i32()
+        let version = std.num.parse_i64(required_text(applied, row, 0)?)?
+        if required_text(applied, row, 2)? != "true" { fail ArchiveError.MigrationHistory }
+        versions.insert(version, required_text(applied, row, 1)?)
+    }
+    let matched = 0u64
+    for migration in migrations {
+        if versions.lookup(migration.version) is .Some(digest) {
+            if digest != migration.digest { fail ArchiveError.MigrationHistory }
+            matched += 1
+        }
+    }
+    if matched != versions.len() { fail ArchiveError.MigrationHistory }
+    move versions
+}
+
+priv fn archive_ready(epoch: u32) -> bool needs { Native, Database, std.sys.Env, std.sys.Fs }
+    fails { ArchiveError, std.Malformed, std.Overflow, std.sys.IoError } {
+    let migrations = load_migrations(migration_directory())?
+    let connection = Database.acquire()?
+    defer Database.release(connection)
+    if applied_versions(connection, migrations)?.len() != migrations.len() { return false }
+    let ready = query_on(connection, "SELECT 1 FROM archive_revision_state WHERE epoch=$1::bigint", ["$epoch"])?
+    defer Native.clear(ready)
+    Native.rows(ready) == 1
+}
+
 priv fn migrate_archive(url: str) -> bool needs { Native, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let directory = std.sys.Env.var("SPOOL_MIGRATIONS_DIR") ?? "server-blood/migrations"
     try {
-        migrate(url, directory, revision_epoch()?)?
+        migrate(url, migration_directory(), revision_epoch()?)?
         true
     } catch {
         ArchiveError.MigrationHistory => { std.sys.Stdio.eprintln("spool-archive: migration files disagree with database history"); false },
@@ -48,25 +86,7 @@ priv fn migrate(url: str, directory: str, epoch: u32)
           success boolean NOT NULL, checksum bytea NOT NULL, execution_time bigint NOT NULL
         )
         """)?
-    let applied = query_on(connection, """
-        SELECT version::text,encode(checksum,'hex'),success::text FROM _sqlx_migrations ORDER BY version
-        """, [])?
-    defer Native.clear(applied)
-    let versions = Map.new<i64, str>()
-    for i in 0..Native.rows(applied).to_u64() {
-        let row = i.to_i32()
-        let version = std.num.parse_i64(required_text(applied, row, 0)?)?
-        if required_text(applied, row, 2)? != "true" { fail ArchiveError.MigrationHistory }
-        versions.insert(version, required_text(applied, row, 1)?)
-    }
-    let missing = 0u64
-    for migration in migrations {
-        if versions.lookup(migration.version) is .Some(digest) {
-            if digest != migration.digest { fail ArchiveError.MigrationHistory }
-            missing += 1
-        }
-    }
-    if missing != versions.len() { fail ArchiveError.MigrationHistory }
+    let versions = applied_versions(connection, migrations)?
     // A migration can publish identities in the deployment's epoch. Commit
     // its backfill, the history and the epoch together, or none of them.
     execute_on(connection, "BEGIN ISOLATION LEVEL READ COMMITTED")?

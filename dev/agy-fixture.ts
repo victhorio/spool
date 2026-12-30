@@ -32,7 +32,7 @@ interface GeminiPart {
 }
 
 export function scriptedGemini(opencode: { machine: string; directory: string }) {
-  const observations: { marker: string; tools: string[]; response?: unknown }[] = []
+  const observations: { marker: string; tools: string[]; response?: unknown; inputs: string[] }[] = []
   const hold = Promise.withResolvers<AbortSignal>()
   const heldConnectionClosed = Promise.withResolvers<void>()
   const releaseHold = Promise.withResolvers<void>()
@@ -57,7 +57,8 @@ export function scriptedGemini(opencode: { machine: string; directory: string })
       const response = parts.slice(prompt + 1).findLast(part => part.functionResponse)?.functionResponse
       let output: object = { text: tools.length ? `Scripted Antigravity response: ${marker}` : "Synthetic Antigravity" }
       const scoped = tools.map(tool => tool.name).filter(name => spoolTools.some(tool => name === `mcp_${deliveryServer}_${tool}`))
-      if (marker) observations.push({ marker, tools: scoped, response: response?.response })
+      const inputs = parts.flatMap(part => part.text?.match(mark) ?? [])
+      if (marker) observations.push({ marker, tools: scoped, response: response?.response, inputs })
       if (marker && tools.length) {
         if ((marker === "NATIVE-ASK" || marker === "NATIVE-ALLOW") && !response) {
           const tool = tools.find(tool => tool.name.endsWith("run_command"))
@@ -101,6 +102,8 @@ export function scriptedGemini(opencode: { machine: string; directory: string })
           request.signal.addEventListener("abort", () => heldConnectionClosed.resolve(), { once: true })
           hold.resolve(request.signal)
           await Promise.race([releaseHold.promise, heldConnectionClosed.promise])
+          // Force a continuation so a next-turn-only delivery would repeat HOLD.
+          output = { functionCall: { name: `mcp_${deliveryServer}_list_machines`, args: {} } }
         }
       }
       const result = {

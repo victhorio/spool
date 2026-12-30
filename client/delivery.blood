@@ -21,6 +21,20 @@ priv struct Delivery {
     model_wait_ms: Option<u64>,
 }
 
+priv struct DeliveryTask { command: Delivery, deadline: u64 }
+
+priv fn delivery_tasks(reply: Reply, began: u64) -> Vec<DeliveryTask> fails { std.json.Bad } {
+    let commands = std.json.Cursor.new(reply.body).field("commands")?
+    let tasks: Vec<DeliveryTask> = []
+    while (commands.next_elem()?) is .Some(item) {
+        let command = item.decode<Delivery>()?
+        if command.expires_in_ms <= 0 { continue }
+        let deadline = began + command.expires_in_ms.to_u64() * 1000000
+        tasks.push(DeliveryTask { command: move command, deadline })
+    }
+    move tasks
+}
+
 @derive(std.Json)
 priv struct Result {
     state: str,
@@ -222,13 +236,12 @@ priv fn poll_delivery(local: u64, remote: u64, config: Config, server: OpenCode,
     let response = request(remote, config.source.archive, "POST", "/v1/delivery/poll", body, 33000, 1024 * 1024)?
     if !success(response.status) { fail Unavailable {} }
     let received = std.sys.Clock.now()
-    let commands = std.json.Cursor.new(response.body).field("commands")?
+    let tasks = delivery_tasks(response, began)?
     pending.clear()
-    while (commands.next_elem()?) is .Some(item) {
-        let command = item.decode<Delivery>()?
-        if command.expires_in_ms <= 0 { continue }
+    for task in tasks {
+        let command = task.command
         let now = std.sys.Clock.now()
-        let deadline = std.num.min(began + command.expires_in_ms.to_u64() * 1000000, now + 8000000000)
+        let deadline = std.num.min(task.deadline, now + 8000000000)
         if deadline <= now { continue }
         let model_deadline = received + (command.model_wait_ms ?? 0) * 1000000
         // Temporary failures leave the command unacknowledged. The mailbox will

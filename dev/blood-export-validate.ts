@@ -174,7 +174,7 @@ try {
   await stack.ready()
   await stack.sql(`CREATE ROLE export_reader LOGIN PASSWORD 'local-export-only';
     GRANT SELECT ON sessions, messages TO export_reader;
-     GRANT SELECT ON artifact_share_key, archive_revision_state TO export_reader;
+     GRANT SELECT ON artifact_share_key, archive_revision_state, _sqlx_migrations TO export_reader;
      GRANT SELECT, INSERT ON session_refs TO export_reader;
     GRANT SELECT, INSERT ON delivery_instances, managed_sessions TO export_reader;
     GRANT USAGE ON SEQUENCE session_ref_number TO export_reader;
@@ -225,6 +225,18 @@ try {
       SELECT gen_random_uuid(),id,'start',id,'sender','start','accepted' FROM sources;`)
   assert.equal((await applyMigrations("0")).code, 1)
   assert.equal(await migrationSql("SELECT to_regclass('session_refs') IS NULL, max(version) FROM _sqlx_migrations"), "t|17")
+  async function rejectDirectServe(epoch: string) {
+    const direct = Bun.spawn(bloodCommand(["serve", "0"], { DATABASE_URL: migrationDb.href, SPOOL_REVISION_EPOCH: epoch }), {
+      stdout: "pipe", stderr: "pipe", signal: AbortSignal.timeout(10_000),
+    })
+    await expectRejected(direct, /run migrate with the deployment's SPOOL_REVISION_EPOCH/)
+  }
+  for (const file of await readdir(migrations)) {
+    if (file.endsWith(".sql") && file >= "0018" && file < "0022") await copyFile(path.join(migrations, file), path.join(legacy, file))
+  }
+  const older = await applyMigrations("3", { SPOOL_MIGRATIONS_DIR: legacy })
+  assert.equal(older.code, 0, older.stderr)
+  await rejectDirectServe("3")
   const migrated = await applyMigrations("3")
   assert.equal(migrated.code, 0, migrated.stderr)
   const registry = "SELECT session_id,ref FROM session_refs ORDER BY session_id"
@@ -240,13 +252,8 @@ try {
   const staleEpoch = await applyMigrations("2")
   assert.equal(staleEpoch.code, 1)
   assert.match(staleEpoch.stderr, /older than this archive/)
-  for (const epoch of ["2", "4"]) {
-    const direct = Bun.spawn(bloodCommand(["serve", "0"], { DATABASE_URL: migrationDb.href, SPOOL_REVISION_EPOCH: epoch }), {
-      stdout: "pipe", stderr: "pipe", signal: AbortSignal.timeout(10_000),
-    })
-    await expectRejected(direct, /run migrate with the deployment's SPOOL_REVISION_EPOCH/)
-  }
-  console.log("PASS packaged migrations can be reapplied; direct serve requires the active epoch")
+  for (const epoch of ["2", "4"]) await rejectDirectServe(epoch)
+  console.log("PASS packaged migrations can be reapplied; direct serve requires current migrations and the active epoch")
   await validateSessionRefs(address)
   console.log("PASS concurrent first claims, long captures and uploads, and rollback across an epoch change")
 

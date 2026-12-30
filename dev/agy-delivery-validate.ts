@@ -41,6 +41,7 @@ let gemini: ReturnType<typeof scriptedGemini> | undefined
 let capturePaused = true
 let lostRegistration: { request: Registration; polled: boolean; confirmed: boolean } | undefined
 let lostAcceptance: { request: string; seen: () => void } | undefined
+let dropOffer: string | undefined
 let passed = false
 const proxy = Bun.serve({
   hostname: "127.0.0.1", port: 0,
@@ -84,6 +85,15 @@ const proxy = Bun.serve({
       return new Response(null, { status: 503 })
     }
     if (retry && response.ok) retry.confirmed = true
+    if (url.pathname === "/v1/delivery/poll" && response.ok) {
+      // A long poll can return headers before the test schedules the fault.
+      const { commands } = await response.clone().json() as { commands: { id: string }[] }
+      if (dropOffer && commands.some(command => command.id === dropOffer)) {
+        dropOffer = undefined
+        await response.body?.cancel()
+        return new Response(null, { status: 503 })
+      }
+    }
     return response
   },
 })
@@ -371,9 +381,6 @@ try {
   await waitFor("first Antigravity session idle and second running", async () =>
     await stack.sql(`SELECT '${nativeID}'=ANY(managed) AND '${nativeID}'<>ALL(running) AND '${heldID}'=ANY(running)
       FROM machine_presence WHERE source_id='${agy.source_id}'`) === "t" || undefined, 15_000, stack.signal)
-  const afterHold = "[SPOOL-AFTER-HOLD]"
-  const queued = await send(second, afterHold)
-  assert.equal(queued.state, "queued", JSON.stringify(queued))
   const receiptFile = (request: string) => Bun.file(path.join(settings, `antigravity-delivery-${agy.source_id}`, `${request}.json`))
   const before = (await receiptFile(held.request!).json()).time.written_at
   clock.advance(31)
@@ -381,14 +388,28 @@ try {
   assert.equal(after.state, "accepted", JSON.stringify(after))
   assert.ok((await receiptFile(after.request!).json()).time.written_at - before >= 1_860_000_000_000,
     "The daemon's elapsed-time clock must advance by 31 minutes")
-  assert.equal((await execute("spool_delivery_status", { request: queued.request! })).state, "queued")
-  assert.ok(!activeGemini.observations.some(item => item.marker === "AFTER-HOLD"))
+  const afterHold = "[SPOOL-AFTER-HOLD]"
+  dropOffer = Bun.randomUUIDv7()
+  const queued = await send(second, afterHold, dropOffer)
+  const next = await send(second, "[SPOOL-SECOND-STEER]")
+  await waitFor("both follow-ups submitted while the provider is blocked", async () => {
+    const file = receiptFile(next.request!)
+    return await file.exists() && (await file.json()).submitted || undefined
+  }, 15_000, stack.signal)
+  assert.equal(dropOffer, undefined, "The daemon must recover from losing the first follow-up")
   assert.equal(heldRequest.aborted, false, "The daemon must leave the original provider request open")
   activeGemini.releaseHold()
   const followup = await settled(queued, "busy session follow-up after the old cutoff")
   assert.equal(followup.state, "accepted", JSON.stringify(followup))
-  await waitForProvider("AFTER-IDLE", "AFTER-HOLD")
-  console.log("PASS: active and idle sessions survive a 31-minute daemon clock advance and deliver follow-ups")
+  assert.equal((await settled(next, "second steering input")).state, "accepted")
+  await waitForProvider("AFTER-IDLE", "SECOND-STEER")
+  const steps = activeGemini.observations.filter(item => item.tools.length && item.inputs.includes("[SPOOL-HOLD]"))
+  assert.deepEqual(steps[1]?.inputs.slice(-2), [afterHold, "[SPOOL-SECOND-STEER]"],
+    "The first continuation must see both steering inputs in order")
+  assert.deepEqual((await nativeInputs(nativeLog(heldID))).slice(-2), [
+    agentPrompt(queued.request!, afterHold), agentPrompt(next.request!, "[SPOOL-SECOND-STEER]"),
+  ])
+  console.log("PASS: both steering inputs reach the next model step in order despite a lost poll response")
 
   const crashRequest = Bun.randomUUIDv7()
   const observed = Promise.withResolvers<void>()
@@ -419,15 +440,15 @@ try {
   console.log("PASS: older daemon configuration keeps the same source and supports scoped replies in a new worktree")
 
   const followupID = followup.request!
-  const offerSeconds = await stack.sql(`SELECT extract(epoch FROM offer_until-receipt_since)::int FROM deliveries WHERE id='${followupID}'`)
-  assert.equal(offerSeconds, "2400")
+  const offerSeconds = await stack.sql(`SELECT extract(epoch FROM offer_until-created_at)::int FROM deliveries WHERE id='${followupID}'`)
+  assert.equal(offerSeconds, "600")
   // Simulate time after the local sweep but before the server forgets the result.
   await rm(path.join(settings, `antigravity-delivery-${agy.source_id}`, `${followupID}.json`))
-  await stack.sql(`UPDATE deliveries SET receipt_since=now()-interval '46 minutes', offer_until=now()-interval '6 minutes'
+  await stack.sql(`UPDATE deliveries SET created_at=now()-interval '46 minutes', offer_until=now()-interval '36 minutes'
     WHERE id='${followupID}'`)
   assert.deepEqual(await send(second, afterHold, followupID), { request: followupID, state: "accepted" })
   assert.deepEqual((await nativeInputs(nativeLog(heldID))).filter(text => text.includes(afterHold)), [agentPrompt(followupID, afterHold)])
-  await stack.sql(`UPDATE deliveries SET receipt_since=now()-interval '66 minutes' WHERE id='${followupID}'`)
+  await stack.sql(`UPDATE deliveries SET created_at=now()-interval '66 minutes' WHERE id='${followupID}'`)
   assert.equal((await execute("spool_delivery_status", { request: followupID })).error?.code, "not_found")
   console.log("PASS: the server replays the result after local journal removal without reopening the expired offer")
   passed = true

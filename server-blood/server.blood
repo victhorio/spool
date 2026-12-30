@@ -635,14 +635,7 @@ priv fn serve(url: str, port: u16, migrate_at_start: bool) -> u8
         if !migrate_at_start {
             // Delivery and artifact writes can reserve references before the
             // first snapshot. Never serve a restore under its previous epoch.
-            let ready = query("""
-                SELECT 1 FROM archive_revision_state
-                WHERE epoch=$1::bigint AND EXISTS (
-                   SELECT FROM pg_attribute WHERE attrelid=to_regclass('deliveries') AND attname='waiting_lease' AND NOT attisdropped
-                )
-                """, ["$epoch"])?
-            defer Native.clear(ready)
-            if Native.rows(ready) != 1 {
+            if (try archive_ready(epoch)).ok() != .Some(true) {
                 std.sys.Stdio.eprintln("spool-archive: run migrate with the deployment's SPOOL_REVISION_EPOCH before serving")
                 return 1
             }

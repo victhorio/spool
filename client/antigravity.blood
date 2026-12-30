@@ -3,6 +3,14 @@ namespace spool
 @derive(Copy)
 priv struct InvalidLog {}
 
+priv const AGY_REQUEST_OPEN: str = "<USER_REQUEST>"
+priv const AGY_REQUEST_CLOSE: str = "</USER_REQUEST>"
+priv const AGY_METADATA: str = "<ADDITIONAL_METADATA>"
+
+priv fn agy_log_path(home: str, session: str) -> str {
+    "$home/.gemini/antigravity-cli/brain/$session/.system_generated/logs/transcript_full.jsonl"
+}
+
 @derive(std.Json)
 priv struct ToolCall {
     name: str,
@@ -112,16 +120,31 @@ priv fn ends_turn(step: Step) -> bool {
 priv fn user_text(content: str) -> str fails { InvalidLog } {
     let requests: Vec<str> = []
     let start: u64 = 0
-    while (try content.find_from("<USER_REQUEST>", start)).ok() is .Some(tag) {
-        let from = tag + 14
-        let close = content.find_from("</USER_REQUEST>", from) catch { std.NotFound {} => fail InvalidLog {} }
+    while (try content.find_from(AGY_REQUEST_OPEN, start)).ok() is .Some(tag) {
+        let from = tag + AGY_REQUEST_OPEN.len()
+        let close = content.find_from(AGY_REQUEST_CLOSE, from) catch { std.NotFound {} => fail InvalidLog {} }
         requests.push(content[from..close].trim().clone())
-        start = close + 15
+        start = close + AGY_REQUEST_CLOSE.len()
     }
     if !requests.is_empty() { return std.text.join(requests, "\n") }
-    let end = std.num.min(content.find("<ADDITIONAL_METADATA>") ?? content.len(),
+    let end = std.num.min(content.find(AGY_METADATA) ?? content.len(),
         content.find("<USER_SETTINGS_CHANGE>") ?? content.len())
     content[0..end].trim().clone()
+}
+
+// Capture can join requests and trim text. A receipt needs one exact input,
+// including its delivery marker, whitespace and any literal tags in the text.
+priv fn agy_input_matches(content: str, text: str) -> bool {
+    let prefix = "$AGY_REQUEST_OPEN\n"
+    if !content.starts_with(prefix) || !content[prefix.len()..content.len()].starts_with(text) { return false }
+    let suffix = content[prefix.len() + text.len()..content.len()]
+    suffix == "\n$AGY_REQUEST_CLOSE" || suffix.starts_with("\n$AGY_REQUEST_CLOSE\n$AGY_METADATA")
+}
+
+test "Antigravity admission checks complete native user input" {
+    let content = "<USER_REQUEST>\nline 1\nline 2\n</USER_REQUEST>\n<ADDITIONAL_METADATA>test</ADDITIONAL_METADATA>"
+    assert agy_input_matches(content, "line 1\nline 2")
+    assert !agy_input_matches(content, "line 1")
 }
 
 priv fn segment_tool(name: str, args: str, step: Option<Step>) -> Segment {
@@ -313,7 +336,7 @@ priv fn agy_loop(config: Config, source: Source, repair: std.sync.Channel<bool>)
             let directories = workspaces(root)
             for file in files {
                 if file.kind != .Dir || !uuid(file.name) || sync.purged.contains(file.name) { continue }
-                let path = "$brain/${file.name}/.system_generated/logs/transcript_full.jsonl"
+                let path = agy_log_path(config.home, file.name)
                 let directory = directories.lookup(file.name) ?? ""
                 let captured: Option<()> = try capture_log(mut sync, path, file.name, directory, force)
                 if captured.is_none() && force { std.sys.Stdio.eprintln("Spool: Antigravity could not capture ${file.name}") }

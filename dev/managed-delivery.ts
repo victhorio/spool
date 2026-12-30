@@ -102,37 +102,34 @@ export async function validateManagedDelivery(
     assert.equal(received.session, localOpen)
     assert.equal(received.from.ref, registered.session_ref)
     const second = await send(opencode, localOpen, received.from.ref, "Second OpenCode reply")
-    assert.deepEqual((await poll({ managed: [managed], running: [managed], outcomes: [ack(agyStart.id)] })).commands, [])
+    const [firstOffer, ...more] = (await poll({ managed: [managed], running: [managed], outcomes: [ack(agyStart.id)] })).commands
     assert.deepEqual(await agyStart.receipt, { request: agyStart.id, state: "accepted", ...registered })
-    // Advance the queue past both the old offer deadline and the receipt retention period.
-    await sql(`UPDATE deliveries SET created_at=created_at-interval '2 hours',offer_until=offer_until-interval '2 hours'
-      WHERE id IN ('${first.request}','${second.request}')`)
-    assert.deepEqual((await poll({ managed: [managed], running: [managed] })).commands, [])
-    assert.equal((await call(opencode, `${prefix}/${first.request}`)).state, "queued")
-    assert.deepEqual(await call(opencode, `${prefix}/message`, firstBody), first)
-    const [firstOffer, ...more] = (await poll({ managed: [managed] })).commands
     assert.deepEqual(more, [])
     assert.equal(firstOffer.id, first.request)
     assert.equal(firstOffer.replayed, false)
-    assert.ok(firstOffer.expires_in_ms > 39 * 60_000 && firstOffer.expires_in_ms <= 40 * 60_000)
-    assert.deepEqual((await poll({ managed: [managed] })).commands, [])
-    assert.equal((await call(opencode, `${prefix}/${second.request}`)).state, "queued")
+    assert.ok(firstOffer.expires_in_ms > 9 * 60_000 && firstOffer.expires_in_ms <= 10 * 60_000)
+    const activePoll = { managed: [managed], running: [managed] }
+    // Lose the first poll response. The correction must not overtake the retry.
+    assert.deepEqual((await poll(activePoll)).commands, [])
     await sql(`UPDATE deliveries SET offered_at=now()-interval '6 seconds',offer_until=now()+interval '10 minutes'
       WHERE id='${first.request}'`)
-    const [retryOffer, ...extra] = (await poll({ managed: [managed] })).commands
+    const [retryOffer, ...extra] = (await poll(activePoll)).commands
     assert.deepEqual(extra, [])
     assert.equal(retryOffer.id, first.request)
     assert.equal(retryOffer.replayed, true)
     assert.ok(retryOffer.expires_in_ms > 9 * 60_000 && retryOffer.expires_in_ms <= 10 * 60_000)
-    assert.deepEqual((await poll({ managed: [managed], outcomes: [ack(first.request)] })).commands
-      .map((item: { id: string }) => item.id), [second.request])
+    // Once the daemon has the original, steering can proceed before the receipt.
+    const steering = await poll({ ...activePoll, in_flight: [first.request] })
+    assert.deepEqual(steering.commands.map((item: { id: string }) => item.id), [second.request])
+    assert.equal((await call(opencode, `${prefix}/${first.request}`)).state, "queued")
+    assert.deepEqual((await poll({ ...activePoll, outcomes: [ack(first.request)] })).commands, [])
     assert.equal((await call(opencode, `${prefix}/${first.request}`)).state, "accepted")
     assert.equal((await call(opencode, `${prefix}/message`, firstBody)).state, "accepted")
     await sql(`UPDATE deliveries SET offer_until=now()-interval '30 seconds' WHERE id='${second.request}'`)
     assert.equal((await call(opencode, `${prefix}/${second.request}`)).state, "queued")
     await poll({ managed: [managed], outcomes: [ack(second.request)] })
     assert.equal((await call(opencode, `${prefix}/${second.request}`)).state, "accepted")
-    await sql(`UPDATE deliveries SET receipt_since=now()-interval '66 minutes' WHERE id='${first.request}'`)
+    await sql(`UPDATE deliveries SET created_at=now()-interval '66 minutes' WHERE id='${first.request}'`)
     await call(opencode, `${prefix}/${first.request}`, undefined, 404)
 
     const ownerRoute = `${prefix}/owner`
@@ -234,27 +231,20 @@ export async function validateManagedDelivery(
     assert.equal((await poll({ managed: [...liveSessions, additional] }, 400)).error.code, "malformed_request")
     assert.equal((await poll({ managed: [...liveSessions, independent] }, 409)).error.code, "presence_conflict")
     assert.equal(await readStatus(additionalAddress.session_ref), "running")
-    const replyToBusy = await send(opencode, localOpen, additionalAddress.session_ref, "Only offer when idle")
-    assert.deepEqual((await poll({ managed: liveSessions, running: liveSessions })).commands, [])
-    assert.equal((await call(opencode, `${prefix}/${replyToBusy.request}`)).state, "queued")
-    const nowIdle = await poll({ managed: liveSessions, running: existingSessions })
-    assert.deepEqual(nowIdle.commands.map((item: { id: string }) => item.id), [replyToBusy.request])
-    await poll({ managed: liveSessions, outcomes: [ack(replyToBusy.request)] })
+    const replyToBusy = await send(opencode, localOpen, additionalAddress.session_ref, "Steer the running session")
+    const active = await poll({ managed: liveSessions, running: liveSessions })
+    assert.deepEqual(active.commands.map((item: { id: string }) => item.id), [replyToBusy.request])
+    await poll({ managed: liveSessions, running: liveSessions, outcomes: [ack(replyToBusy.request)] })
     assert.equal((await call(opencode, `${prefix}/${replyToBusy.request}`)).state, "accepted")
     for (const body of [{ ...openPoll, running: liveSessions }, { ...openPoll, outcomes }]) {
       assert.equal((await call(opencode, `${prefix}/poll`, body, 400)).error.code, "malformed_request")
     }
 
     await poll({ managed: liveSessions, running: [additional] })
-    const lost = await send(opencode, localOpen, additionalAddress.session_ref, "Do not carry this past a dead lease")
-    await sql(`UPDATE deliveries SET created_at=created_at-interval '2 hours' WHERE id='${lost.request}';
-      UPDATE machine_presence SET polled_at=now()-interval '61 seconds' WHERE source_id='${antigravity.source_id}'`)
-    const offline = { request: lost.request, state: "failed", code: "session_offline" }
+    const lost = await send(opencode, localOpen, additionalAddress.session_ref, "Expire an undelivered message")
+    await sql(`UPDATE deliveries SET offer_until=now()-interval '1 second' WHERE id='${lost.request}'`)
     assert.deepEqual((await poll({ managed: liveSessions })).commands, [])
-    assert.deepEqual(await call(opencode, `${prefix}/${lost.request}`), offline)
-    const afterGap = await send(opencode, localOpen, additionalAddress.session_ref, "New delivery after recovery")
-    assert.equal((await nextAgyCommand(liveSessions)).id, afterGap.request)
-    await poll({ managed: liveSessions, outcomes: [ack(afterGap.request)] })
+    assert.equal((await call(opencode, `${prefix}/${lost.request}`)).state, "expired")
 
     const replacement = crypto.randomUUID()
     assert.equal((await poll({ instance: replacement, managed: [managed] }, 409)).error.code, "presence_conflict")
