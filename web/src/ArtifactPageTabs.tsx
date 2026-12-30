@@ -114,11 +114,17 @@ export function ArtifactPageTabs({ artifact, pages, currentPage, indexedCount, c
   }, [focusing, hovering, layout, motionFront, pages.length])
 
   useLayoutEffect(() => {
+    if (!layout?.scroll || focusIndex < 0) return
+    const slot = rail.current!
+    revealLink(slot, slot.querySelector("a:focus-visible"))
+  }, [focusIndex, layout])
+
+  useLayoutEffect(() => {
     if (!layout?.scroll) return
     const slot = rail.current!
-    revealLink(slot, slot.querySelector<HTMLAnchorElement>("a:focus-visible") ?? slot.querySelector("a[aria-current]"))
+    if (!slot.querySelector("a:focus-visible")) revealLink(slot, slot.querySelector("a[aria-current]"))
     measureEdges()
-  }, [currentPage, focusIndex, layout, measureEdges])
+  }, [currentPage, layout, measureEdges])
 
   function preview(event: PointerEvent<HTMLDivElement>) {
     if (event.pointerType !== "mouse") return
