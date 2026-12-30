@@ -42,12 +42,15 @@ priv fn query(sql: str, parameters: [str]) -> u64 needs { Database, Native } fai
     result
 }
 
-priv fn query_on(connection: u64, sql: str, parameters: [str]) -> u64
+// When present, bytes bind as the final parameter in binary bytea format.
+priv fn query_on(connection: u64, sql: str, parameters: [str], bytes: Option<[u8]> = .None) -> u64
     needs { Native } fails { ArchiveError, std.Malformed } {
     let result = provide { std.mem.Arena } {
         let values = Vec.with_capacity<u64>(parameters.len)
         for value in parameters { values.push(std.ffi.CStr.from_str(value)?.as_ptr()) }
-        Native.query(connection, std.ffi.CStr.from_str(sql)?, values)
+        let statement = std.ffi.CStr.from_str(sql)?
+        if bytes is .Some(body) { Native.query_with_bytes(connection, statement, values, body) }
+        else { Native.query(connection, statement, values) }
     }
     if result == 0 { fail ArchiveError.Database }
     if result == 1 { fail ArchiveError.Http { status: 409, code: "source_alias_conflict" } }

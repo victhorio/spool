@@ -2,11 +2,11 @@ namespace spool_archive
 
 priv const PAGE_EDIT_WORK_LIMIT: u64 = 256 * 1024 * 1024
 
+priv enum PagePayload { Text(str), Raster([u8]) }
+
 priv struct PageUpload {
     media: str,
-    size: u64,
-    payload: str,
-    is_text: bool,
+    payload: PagePayload,
 }
 
 @derive(std.Json)
@@ -32,7 +32,7 @@ priv enum PageChange {
     Replace { title: Option<str>, upload: PageUpload },
 }
 
-priv fn parse_page_upload(req: http.Request) -> PageUpload fails { ArchiveError } {
+priv fn parse_page_upload(req: http.Request) -> PageUpload from { req } fails { ArchiveError } {
     require_identity(req)?
     let .Some(header) = req.header("content-type") else { fail ArchiveError.UnsupportedContentType }
     let parts = header.split(";")
@@ -54,7 +54,7 @@ priv fn parse_page_upload(req: http.Request) -> PageUpload fails { ArchiveError 
     if text {
         let value = std.bytes.to_str(bytes) catch { _ => fail ArchiveError.Http { status: 422, code: "invalid_content" } }
         if value.contains("\0") { fail ArchiveError.Http { status: 422, code: "invalid_content" } }
-        return PageUpload { media: move media, size: bytes.len, payload: move value, is_text: true }
+        return PageUpload { media: move media, payload: .Text(move value) }
     }
     let recognized = match media {
         "image/png" => std.bytes.starts_with(bytes, b"\x89PNG\r\n\x1a\n"),
@@ -63,7 +63,20 @@ priv fn parse_page_upload(req: http.Request) -> PageUpload fails { ArchiveError 
         _ => bytes.len >= 12 && bytes[0..4] == b"RIFF" && bytes[8..12] == b"WEBP",
     }
     if !recognized { fail ArchiveError.Http { status: 422, code: "invalid_content" } }
-    PageUpload { media: move media, size: bytes.len, payload: std.enc.base64_str(bytes, .Standard), is_text: false }
+    PageUpload { media: move media, payload: .Raster(bytes) }
+}
+
+priv fn PageUpload.bytes(upload: PageUpload) -> [u8] from { upload } {
+    match upload.payload {
+        .Text(text) => text,
+        .Raster(bytes) => bytes,
+    }
+}
+
+priv fn PageUpload.references(upload: PageUpload) -> str
+    needs { ArtifactWorker } fails { ArchiveError, std.Malformed, std.sys.IoError } {
+    if upload.payload is .Text(text) { return ArtifactWorker.names(upload.media, text)? }
+    "[]"
 }
 
 priv fn check_page_title(connection: u64, artifact: str, page: str, title: str)
@@ -91,25 +104,27 @@ priv fn add_page(artifact: str, raw_title: str, upload: PageUpload, origin: str)
     fails { ArchiveError, std.Malformed, std.Overflow, std.sys.IoError } {
     if !valid_artifact_id(artifact) { fail ArchiveError.Missing }
     let title = valid_title(raw_title)?
-    let names = ArtifactWorker.names(upload.media, upload.payload)?
+    let names = upload.references()?
+    let bytes = upload.bytes()
+    let text = upload.payload is .Text
     let connection = Database.acquire()?
     let transfer_size: u64 = 0
     defer release_after_transfer(connection, transfer_size)
     execute_on(connection, "BEGIN")?
     let source = lock_artifact(connection, artifact)?
     check_page_title(connection, artifact, "", title)?
-    check_artifact_quota(connection, source, 0, upload.size)?
+    check_artifact_quota(connection, source, 0, bytes.len)?
     for _ in 0..3 {
         let id = new_artifact_entity_id("page_")?
-        transfer_size = upload.payload.len()
+        transfer_size = bytes.len
         let result = query_on(connection, """
             INSERT INTO artifact_pages (id,artifact_id,title,media_type,size,text_content,binary_content)
             VALUES ($1,$2,$3,$4,$5::int,
-                CASE WHEN $6::bool THEN $7 END,
-                CASE WHEN NOT $6::bool THEN decode($7,'base64') END)
+                CASE WHEN $6::bool THEN convert_from($7::bytea,'UTF8') END,
+                CASE WHEN NOT $6::bool THEN $7::bytea END)
             ON CONFLICT (id) DO NOTHING RETURNING id
             """, [id.clone(), artifact.clone(), title.clone(), upload.media.clone(),
-                "${upload.size}", "${upload.is_text}", upload.payload.clone()])?
+                "${bytes.len}", "$text"], .Some(bytes))?
         defer Native.clear(result)
         if Native.rows(result) == 0 { continue }
         if names != "[]" { write_page_references(connection, artifact, id, names, mut transfer_size)? }
@@ -136,6 +151,13 @@ priv fn page_revision(expected: str) -> i64 fails { ArchiveError } {
     let revision = std.num.parse_i64(expected) ?? 0
     if revision <= 0 { fail ArchiveError.Malformed }
     revision
+}
+
+priv fn require_page_revision(result: u64, expected: i64)
+    needs { Native } fails { ArchiveError, std.Malformed, std.Overflow } {
+    if Native.rows(result) == 0 { fail ArchiveError.Missing }
+    let revision = required_text(result, 0, 0)?
+    if std.num.parse_i64(revision)? != expected { fail ArchiveError.RevisionConflict(move revision) }
 }
 
 priv fn optional_page_title(title: Option<str>) -> Option<str> fails { ArchiveError } {
@@ -172,10 +194,18 @@ priv fn update_page(id: str, raw_revision: str, move change: PageChange, origin:
     let (new_title, upload): (Option<str>, Option<PageUpload>) = match move change {
         .Rename(title) => (.Some(move title), .None),
         .Edit { title, edits } => (move title, .Some(edit_page_content(id, expected, edits)?)),
-        .Replace { title, upload } => (move title, .Some(move upload)),
+        .Replace { title, upload } => {
+            if upload.media == "text/html" || upload.media == "text/markdown" {
+                // Reject work known to be stale before parsing. Recheck under the lock below.
+                let prior = query("SELECT revision::text FROM artifact_pages WHERE id=$1", [id.clone()])?
+                defer Native.clear(prior)
+                require_page_revision(prior, expected)?
+            }
+            (move title, .Some(move upload))
+        },
         .Delete => (.None, .None),
     }
-    let names = if upload is .Some(content) { ArtifactWorker.names(content.media, content.payload)? } else { "[]" }
+    let names = if upload is .Some(content) { content.references()? } else { "[]" }
     let connection = Database.acquire()?
     let transfer_size: u64 = 0
     defer release_after_transfer(connection, transfer_size)
@@ -186,9 +216,7 @@ priv fn update_page(id: str, raw_revision: str, move change: PageChange, origin:
         SELECT revision::text,title,size::text FROM artifact_pages WHERE id=$1
         """, [id.clone()])?
     defer Native.clear(current)
-    if Native.rows(current) == 0 { fail ArchiveError.Missing }
-    let prior = required_text(current, 0, 0)?
-    if expected != std.num.parse_i64(prior)? { fail ArchiveError.RevisionConflict(move prior) }
+    require_page_revision(current, expected)?
     if deleting {
         Native.clear(query_on(connection, "DELETE FROM artifact_pages WHERE id=$1", [id.clone()])?)
         Native.clear(query_on(connection, """
@@ -204,8 +232,9 @@ priv fn update_page(id: str, raw_revision: str, move change: PageChange, origin:
     if title != current_title { check_page_title(connection, artifact, id, title)? }
     let revision = if move upload is .Some(content) {
         let size = std.num.parse_u64(required_text(current, 0, 2)?)?
-        check_artifact_quota(connection, source, size, content.size)?
-        transfer_size = content.payload.len()
+        let length = content.bytes().len
+        check_artifact_quota(connection, source, size, length)?
+        transfer_size = length
         let revision = save_page_content(connection, id, title, content)?
         write_page_references(connection, artifact, id, names, mut transfer_size)?
         move revision
@@ -225,12 +254,14 @@ priv fn update_page(id: str, raw_revision: str, move change: PageChange, origin:
 
 priv fn save_page_content(connection: u64, id: str, title: str, upload: PageUpload)
     -> str needs { Native } fails { ArchiveError, std.Malformed } {
+    let bytes = upload.bytes()
+    let text = upload.payload is .Text
     let result = query_on(connection, """
-        UPDATE artifact_pages SET media_type=$2,size=$3::int, title=$6, revision=revision+1,
-            text_content=CASE WHEN $4::bool THEN $5 END,
-            binary_content=CASE WHEN NOT $4::bool THEN decode($5,'base64') END
+        UPDATE artifact_pages SET media_type=$2,size=$3::int, title=$4, revision=revision+1,
+            text_content=CASE WHEN $5::bool THEN convert_from($6::bytea,'UTF8') END,
+            binary_content=CASE WHEN NOT $5::bool THEN $6::bytea END
         WHERE id=$1 RETURNING revision::text
-        """, [id.clone(), upload.media.clone(), "${upload.size}", "${upload.is_text}", upload.payload.clone(), title.clone()])?
+        """, [id.clone(), upload.media.clone(), "${bytes.len}", title.clone(), "$text"], .Some(bytes))?
     defer Native.clear(result)
     required_text(result, 0, 0)?
 }
@@ -242,13 +273,11 @@ priv fn edit_page_content(id: str, expected: i64, edits: [PageEdit]) -> PageUplo
         FROM artifact_pages WHERE id=$1
         """, [id.clone(), "$expected"])?
     defer Native.clear(result)
-    if Native.rows(result) == 0 { fail ArchiveError.Missing }
-    let revision = required_text(result, 0, 0)?
-    if std.num.parse_i64(revision)? != expected { fail ArchiveError.RevisionConflict(move revision) }
+    require_page_revision(result, expected)?
     let .Some(original) = read_text(result, 0, 2)? else { fail ArchiveError.Http { status: 422, code: "not_text" } }
     let text = apply_artifact_edits(move original, edits)?
     if text.len() > ARTIFACT_LIMIT { fail ArchiveError.TooLarge }
-    PageUpload { media: required_text(result, 0, 1)?, size: text.len(), payload: move text, is_text: true }
+    PageUpload { media: required_text(result, 0, 1)?, payload: .Text(move text) }
 }
 
 priv fn apply_artifact_edits(move original: str, edits: [PageEdit]) -> str fails { ArchiveError } {

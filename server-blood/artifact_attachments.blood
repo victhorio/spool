@@ -88,7 +88,7 @@ priv fn upload_attachments(req: http.Request, artifact: str) -> str
     if Native.rows(conflict) > 0 { fail ArchiveError.AttachmentNameConflict(required_text(conflict, 0, 0)?) }
     check_artifact_quota(connection, owner, 0, body.len)?
     transfer_size = metadata.len() + body.len
-    let result = insert_attachment_batch(connection, artifact, metadata, body)?
+    let result = insert_attachment_batch(connection, artifact, move metadata, body)?
     defer Native.clear(result)
     if Native.rows(result).to_u64() != entries.len() { fail ArchiveError.Http { status: 503, code: "try_again" } }
     let output = std.json.Writer.new()
@@ -109,9 +109,9 @@ priv fn upload_attachments(req: http.Request, artifact: str) -> str
     std.json.Writer.finish(move output)
 }
 
-priv fn insert_attachment_batch(connection: u64, artifact: str, metadata: str, body: [u8]) -> u64
+priv fn insert_attachment_batch(connection: u64, artifact: str, move metadata: str, body: [u8]) -> u64
     needs { Native } fails { ArchiveError, std.Malformed } {
-    let sql = """
+    query_on(connection, """
         WITH files AS MATERIALIZED (
             SELECT * FROM ROWS FROM (json_to_recordset($2::json)
                 AS (id text,name text,media text,size int,offset_bytes int)) WITH ORDINALITY f
@@ -123,13 +123,7 @@ priv fn insert_attachment_batch(connection: u64, artifact: str, metadata: str, b
         SELECT inserted.id,f.name,f.media,f.size::text
         FROM files f JOIN inserted ON inserted.id=f.id AND inserted.name=f.name
         ORDER BY f.ordinality
-        """
-    let result = provide { std.mem.Arena } {
-        Native.insert_attachments(connection, std.ffi.CStr.from_str(sql)?, std.ffi.CStr.from_str(artifact)?,
-            std.ffi.CStr.from_str(metadata)?, body)
-    }
-    if result == 0 { fail ArchiveError.Database }
-    result
+        """, [artifact.clone(), move metadata], .Some(body))?
 }
 
 priv fn download_attachment(id: str) -> (http.ResponseHead, DownloadBody)

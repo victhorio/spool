@@ -167,11 +167,18 @@ try {
   assert.equal(raw.status, 200)
   assert.equal(raw.headers.get("content-type"), "application/octet-stream")
   assert.equal(await raw.text(), largeText)
-  const image = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10)
+  const image = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10, 0, 255, 128)
+  for (const [body, type] of [[image.subarray(1), "image/png"], [image, "text/plain"], ["no\0text", "text/plain"]] as const) {
+    const invalid = await responseJson(pageAdd(artifact, "Invalid"), 422, document("POST", body, type))
+    assert.equal(invalid.error.code, "invalid_content")
+  }
   const binary = await responseJson(pageAdd(artifact, "Raster"), 201, document("POST", image, "image/png"))
   const binaryRoute = pagePath(binary.page_id)
   assert.equal((await responseJson(binaryRoute, 200)).content, null)
-  assert.deepEqual(new Uint8Array(await (await request(`${binaryRoute}/content?revision=1`)).arrayBuffer()), image)
+  const raster = await request(`${binaryRoute}/content?revision=1`)
+  assert.equal(raster.status, 200)
+  assert.equal(raster.headers.get("spool-content-length"), String(image.length))
+  assert.deepEqual(new Uint8Array(await raster.arrayBuffer()), image)
 
   const bind = await create("Bindings")
   const bindRoute = `/v1/artifacts/${bind}`
@@ -204,7 +211,10 @@ try {
   assert.equal(remaining.revision, "3")
   assert.equal(remaining.next_cursor, null)
   assert.deepEqual([...bound.attachments, ...remaining.attachments].map(({ name }: { name: string }) => name).toSorted(), names.toSorted())
-  // A failed worker must leave the content revision, title and references intact.
+  // Known stale writes must return the revision even when the worker would fail.
+  const stale = await responseJson(`${boundRoute}?expected_revision=2`, 409, document("PUT", "broken-worker", "text/html"))
+  assert.equal(stale.error.current_revision, "3")
+  // A failed worker for a current revision must leave the page and bindings intact.
   await responseJson(`${boundRoute}?expected_revision=3&title=Broken`, 503, document("PUT", "broken-worker", "text/html"))
   assert.deepEqual(await responseJson(boundRoute, 200), bound)
   await responseJson(boundRoute, 200, json("PATCH", { expected_revision: "3", title: "Change revision" }))

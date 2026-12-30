@@ -22,7 +22,7 @@ function batch(...files: { name: string; type?: string; body: Uint8Array<ArrayBu
     body: new Blob([JSON.stringify(manifest) + "\n", ...files.map(file => file.body)]) }
 }
 
-function document(method: string, body: string, type: string): RequestInit {
+function document(method: string, body: BodyInit, type: string): RequestInit {
   return { method, headers: { "content-type": type }, body }
 }
 
@@ -177,6 +177,24 @@ try {
   assert.deepEqual((await expectJson(local(lateRoute), 200)).attachments.map((row: Attachment) => row.name), ["future.png"])
   await expectJson(local(`${lateRoute}/content?revision=1`), 409)
   console.log("PASS: compiled HTML/Markdown parser binds only artifact-local existing files; late upload and title changes leave a shared page's binding unchanged")
+
+  const image = Uint8Array.of(71, 73, 70, 56, 57, 97, 0, 255, 128)
+  const raster = await expectJson(local(`${lateRoute}?expected_revision=3`, document("PUT", image, "image/gif")), 200)
+  assert.equal(raster.revision, "4")
+  const rasterPage = await expectJson(local(lateRoute), 200)
+  assert.equal(rasterPage.content, null)
+  assert.deepEqual(rasterPage.attachments, [])
+  const download = await local(`${lateRoute}/content?revision=4`)
+  assert.equal(download.status, 200)
+  assert.equal(download.headers.get("content-length"), String(image.length))
+  assert.deepEqual(new Uint8Array(await download.arrayBuffer()), image)
+  await expectJson(local(`${lateRoute}?expected_revision=4`, document("PUT", unbound.content, "text/markdown")), 200)
+  const restored = await expectJson(local(lateRoute), 200)
+  assert.deepEqual(restored.attachments.map((row: Attachment) => row.name), ["future.png"])
+  const restoredContent = await local(`${lateRoute}/content?revision=5`)
+  assert.equal(restoredContent.status, 200)
+  assert.equal(await restoredContent.text(), unbound.content)
+  console.log("PASS: replacing text with raster clears bindings and preserves exact bytes; replacing it with text rebuilds bindings")
 
   for (const text of ["small UTF-8 🌱", "large ".repeat(190_000)]) {
     const id = await page(artifact, text.length < 100 ? "Small raw" : "Large raw", text, "text/plain")

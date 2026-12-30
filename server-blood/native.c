@@ -43,15 +43,30 @@ int32_t spool_archive_reset_transaction(uint64_t handle) {
     return ready;
 }
 
-uint64_t spool_archive_query(uint64_t connection, const char *sql,
-                             const uint64_t *addresses, size_t count) {
-    if (count > 65535) return 0;
-    const char **values = count == 0 ? NULL : malloc(count * sizeof(*values));
-    if (count != 0 && values == NULL) return 0;
+static uint64_t query(uint64_t connection, const char *sql, const uint64_t *addresses,
+                      size_t count, const char *bytes, size_t length) {
+    const size_t nparams = count + (bytes != NULL);
+    if (nparams > 65535 || length > INT_MAX) return 0;
+    const char **values = nparams == 0 ? NULL : malloc(nparams * sizeof(*values));
+    if (nparams != 0 && values == NULL) return 0;
     for (size_t i = 0; i < count; i++) values[i] = (const char *)(uintptr_t)addresses[i];
+    int *lengths = NULL;
+    int *formats = NULL;
+    if (bytes != NULL) {
+        lengths = calloc(2 * nparams, sizeof(*lengths));
+        if (lengths == NULL) {
+            free(values);
+            return 0;
+        }
+        formats = lengths + nparams;
+        values[count] = bytes;
+        lengths[count] = (int)length;
+        formats[count] = 1;
+    }
     // The query casts scalar fields to text; bytea stays binary.
-    PGresult *result = PQexecParams((PGconn *)(uintptr_t)connection, sql, (int)count, NULL,
-                                  values, NULL, NULL, 1);
+    PGresult *result = PQexecParams((PGconn *)(uintptr_t)connection, sql, (int)nparams, NULL,
+                                  values, lengths, formats, 1);
+    free(lengths);
     free(values);
     ExecStatusType status = PQresultStatus(result);
     if (status == PGRES_TUPLES_OK || status == PGRES_COMMAND_OK) return (uintptr_t)result;
@@ -67,20 +82,16 @@ uint64_t spool_archive_query(uint64_t connection, const char *sql,
     return 0;
 }
 
-uint64_t spool_archive_insert_attachments(uint64_t connection, const char *sql,
-                                          const char *artifact, const char *manifest,
-                                          const unsigned char *bytes, size_t length) {
-    if (length > INT_MAX) return 0;
-    const char *values[] = {artifact, manifest, length ? (const char *)bytes : ""};
-    const int lengths[] = {0, 0, (int)length};
-    const int formats[] = {0, 0, 1};
-    PGresult *result = PQexecParams((PGconn *)(uintptr_t)connection, sql, 3, NULL,
-                                  values, lengths, formats, 1);
-    if (PQresultStatus(result) == PGRES_TUPLES_OK) return (uintptr_t)result;
-    const char *state = PQresultErrorField(result, PG_DIAG_SQLSTATE);
-    if (state != NULL) fprintf(stderr, "{\"event\":\"database_error\",\"sqlstate\":\"%s\"}\n", state);
-    PQclear(result);
-    return 0;
+uint64_t spool_archive_query(uint64_t connection, const char *sql,
+                             const uint64_t *addresses, size_t count) {
+    return query(connection, sql, addresses, count, NULL, 0);
+}
+
+uint64_t spool_archive_query_with_bytes(uint64_t connection, const char *sql,
+                                        const uint64_t *addresses, size_t count,
+                                        const unsigned char *bytes, size_t length) {
+    // libpq treats NULL as SQL NULL, even for a zero-length parameter.
+    return query(connection, sql, addresses, count, length ? (const char *)bytes : "", length);
 }
 
 int32_t spool_archive_script(uint64_t connection, const char *sql) {
