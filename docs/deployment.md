@@ -79,12 +79,10 @@ New databases and archives without legacy artifacts can migrate at startup.
 For a fresh installation,
 [install and enroll the clients](client-setup.md#install-or-upgrade).
 Migration 25 refuses live or expired legacy artifacts on ordinary startup. The
-[offline cutover procedure](../dev/artifact-cutover.md) is for a private
-schema-24 restore. The importer requires an explicit absolute
-Unix socket path and PostgreSQL with `listen_addresses` empty. It cannot
-stage over Railway's TCP connection. Do not schedule or deploy until a
-supported path for the stopped deployment database is approved and rehearsed.
-A successful isolated clone rehearsal alone does not clear this gate.
+[artifact cutover procedure](../dev/artifact-cutover.md) generates and
+reproves the manifest only on a private schema-24 restore over a local
+Unix socket. For the in-place upgrade, stage the sealed manifest over
+the verified database connection after stopping all writers.
 
 #### Prepare and rehearse
 
@@ -94,7 +92,7 @@ A successful isolated clone rehearsal alone does not clear this gate.
   and `SPOOL_REVISION_EPOCH` privately. Pin the candidate image and matching
   client revision.
 - Pass the [synthetic migration checks](../dev/artifact-migration-validate.ts).
-  Take a full
+  Rehearse the `psql` staging path on synthetic data. Take a full
   [logical backup](https://docs.railway.com/guides/postgres-backups-restores)
   and rehearse its restore into a separate, empty PostgreSQL instance. Verify
   recovery with the old image and conversion with the candidate on separate
@@ -129,18 +127,18 @@ A successful isolated clone rehearsal alone does not clear this gate.
    Approve the manifest digest before staging it on the clone. Keep the
    source stopped through conversion and verification.
 
-#### Verify the conversion and admit traffic
+#### Verify the conversion on the private clone
 
 Approve the SHA-256 of the exact UTF-8 manifest body with no trailing
 newline. Before staging, the importer uses read-only queries to regenerate
 the manifest and originals and checks both against the approved files.
 Run the [native archive build](development.md#blood-server) from the pinned
-release checkout. From its repository root, migrate the same isolated
-clone as the archive table owner. Use that clone's connection settings,
-the existing writer epoch, and the same approved digest:
+prerelease checkout. From its repository root, migrate as the archive table
+owner. For rehearsal, set `CUTOVER_DATABASE_URL` to the private clone. Use
+the existing archive writer epoch and the same approved digest:
 
 ```sh
-DATABASE_URL="$OFFLINE_DATABASE_URL" \
+DATABASE_URL="$CUTOVER_DATABASE_URL" \
   SPOOL_REVISION_EPOCH="$ARCHIVE_EPOCH" \
   SPOOL_ARTIFACT_CUTOVER_SHA256="$APPROVED_DIGEST" \
   SPOOL_MIGRATIONS_DIR="$PWD/server-blood/migrations" \
@@ -182,12 +180,28 @@ Replay the original link paths and query strings on the isolated hosts.
   content, revoke the share and verify that the page and its new attachment
   URLs stop working.
 
-Keep the traffic hold in place. If a separate production procedure has been
-approved and rehearsed, verify the actual database endpoint and name,
-candidate revision, and unchanged writer epoch before using it with the
-approved manifest. Deploy only after the migration and its verification pass.
-Confirm the deployed revision, `/healthz`, and the access boundaries before
-admitting clients.
+#### Stage and migrate the stopped-writer database
+
+Keep all writers stopped and keep the traffic hold in place. Verify the
+database endpoint and name, schema 24, archive table owner, pinned
+prerelease revision, and unchanged writer epoch before making any writes.
+
+1. Follow [Stage the approved manifest](../dev/artifact-cutover.md#stage-the-approved-manifest):
+   use `emit-stage` offline with the approved digest, then feed the sealed
+   `stage.sql` to `psql` on standard input as the archive table owner, using
+   the verified connection. Staging runs in one transaction and keeps the
+   database audit settings. Keep the originals private; do not run the
+   converter or clone importer against the deployment database.
+2. Run the checked `migrate --offline-artifact-pages` command above with
+   the same archive table owner and database used for `psql`. Set
+   `CUTOVER_DATABASE_URL` for that connection. Use the same digest, revision,
+   and epoch as on the clone. Verify migrations 25 and 26 are applied and the
+   stage has been removed before starting the release image.
+
+#### Deploy and admit traffic
+
+Deploy only after migration and verification pass. Confirm the deployed
+revision, `/healthz`, and the access boundaries before admitting clients.
 
 Upgrade one machine at a time when ready for new writes. The
 [Spool installer](client-setup.md#install-or-upgrade) pins the matching
@@ -199,6 +213,15 @@ and read before restoring normal use and re-enabling autodeploy.
 
 #### Recover a failed cutover
 
+- Keep writers and traffic stopped. A staging rollback leaves no new
+  stage; a migration rollback leaves the committed stage intact. After an
+  error or a lost connection, check migration history and stage state.
+  At schema 24 with no stage, retry staging after resolving the failure.
+  With the matching stage, retry migration with the same digest. If
+  migrations 25 and 26 applied and the stage is gone, continue verification.
+  If the source snapshot changed, abandon the matching stage using the
+  cleanup below before taking a new backup and repeating private rehearsal
+  and approval. Keep the approved files and backup.
 - Before new writes, restart the previous image only if it still supports
   the live schema and epoch. Otherwise
   [restore the verified backup](#restore-a-database-backup) with a new epoch.
@@ -212,6 +235,19 @@ and read before restoring normal use and re-enabling autodeploy.
   If the previous LaunchAgent is unchanged, bring it back with
   `launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/app.spool.daemon.plist"`.
   Verify capture and delivery with the recovered archive.
+
+For an approved abandonment of a matching stage at schema 24, connect as
+the archive table owner and run both drops in one transaction. Check its
+digest privately with
+`SELECT encode(sha256(convert_to(body,'UTF8')),'hex') FROM spool_artifact_cutover.manifest`
+first. Require exactly one row and the approved digest. Do not use `CASCADE`.
+
+```sql
+BEGIN;
+DROP TABLE spool_artifact_cutover.manifest;
+DROP SCHEMA spool_artifact_cutover;
+COMMIT;
+```
 
 ### Switch database writers
 
