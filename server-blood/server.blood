@@ -682,7 +682,7 @@ priv fn serve(url: str, port: u16, migrate_at_start: bool) -> u8
         }
         let (server, wake) = http.BoundServer.bind(http.ServerConfig { port, config: http.Config { max_body: SNAPSHOT_LIMIT } })?
         defer wake.release()
-        if migrate_at_start && !migrate_archive(url) {
+        if migrate_at_start && !migrate_archive(url, false) {
             http.BoundServer.close(move server)
             return 1
         }

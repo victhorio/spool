@@ -205,8 +205,9 @@ try {
   migrationDb.username = "spool"
   migrationDb.password = "local-spool-only"
   migrationDb.pathname = "/blood_migration"
-  function applyMigrations(epoch: string, extra: Record<string, string> = {}) {
-    return output(runBlood(["migrate"], { DATABASE_URL: migrationDb.href, SPOOL_REVISION_EPOCH: epoch, ...extra }))
+  function applyMigrations(epoch: string, extra: Record<string, string> = {}, offlineArtifactPages = false) {
+    const args = offlineArtifactPages ? ["migrate", "--offline-artifact-pages"] : ["migrate"]
+    return output(runBlood(args, { DATABASE_URL: migrationDb.href, SPOOL_REVISION_EPOCH: epoch, ...extra }))
   }
   // A restored archive can predate the registry. Neither the initial backfill
   // nor the repair of a historical parent may allocate from the backup's epoch.
@@ -223,6 +224,9 @@ try {
   assert.equal(baseline.code, 0, baseline.stderr)
   const migrationSql = (sql: string) => stack.compose("exec", "--no-TTY", "db", "psql", "-U", "spool",
     "-d", "blood_migration", "-XAtq", "-v", "ON_ERROR_STOP=1", "-c", sql)
+  const insertMigrationTombstone = `INSERT INTO expired_artifacts
+    SELECT 'art_23456789abce','Expired','text/plain',1,0,id,'origin',
+      '2023-01-01T00:00:00Z','2023-01-02T00:00:00Z','2023-01-03T00:00:00Z' FROM sources;`
   await migrationSql(`
     INSERT INTO sources (id,label,token_hash) VALUES (gen_random_uuid(),'legacy',sha256('fixture'));
     SET spool.archive_writer='1';
@@ -230,8 +234,7 @@ try {
     INSERT INTO sessions (source_id,session_id,revision,format,info,info_sha256,upstream_version,collector_version,captured_at,parent_id)
       SELECT id,'child',next_archive_revision(0),'opencode.v2','{"parentID":"parent"}',
         sha256('{"parentID":"parent"}'),'fixture','fixture',now(),'' FROM sources;
-    INSERT INTO expired_artifacts
-      SELECT 'art_123456789012','Expired','text/plain',1,0,id,'origin',now(),now(),now() FROM sources;
+    ${insertMigrationTombstone}
     INSERT INTO deliveries (id,source_id,session_id,sender_source_id,sender_session_id,kind,outcome)
       SELECT gen_random_uuid(),id,'start',id,'sender','start','accepted' FROM sources;`)
   assert.equal((await applyMigrations("0")).code, 1)
@@ -278,18 +281,20 @@ try {
     assert.equal(await migrationSql("SELECT max(version) FROM _sqlx_migrations"), "24")
     assert.equal(await migrationSql("SELECT epoch FROM archive_revision_state"), "3")
   }
-  // Check each kind of legacy artifact on its own, then remove the synthetic rows.
+  // Verify the default refusal, then rehearse the packaged offline conversion.
   await rejectLegacyArtifacts()
-  assert.equal(await migrationSql("SELECT id FROM expired_artifacts"), "art_123456789012")
-  await migrationSql("DELETE FROM expired_artifacts WHERE id='art_123456789012'")
+  assert.equal(await migrationSql("SELECT id FROM expired_artifacts"), "art_23456789abce")
   await migrationSql(`
+    DELETE FROM expired_artifacts;
     INSERT INTO artifacts (id,source_id,title,media_type,revision,size,text_content)
-      SELECT 'art_123456789013',id,'Live','text/plain',1,4,'live' FROM sources;`)
+      SELECT 'art_23456789abcd',id,'Live','text/plain',1,4,'live' FROM sources;`)
   await rejectLegacyArtifacts()
-  assert.equal(await migrationSql("SELECT id,text_content FROM artifacts"), "art_123456789013|live")
-  await migrationSql("DELETE FROM artifacts WHERE id='art_123456789013'")
-  const v1 = await applyMigrations("3")
+  assert.equal(await migrationSql("SELECT id,text_content FROM artifacts"), "art_23456789abcd|live")
+  await migrationSql(insertMigrationTombstone)
+  const v1 = await applyMigrations("3", {}, true)
   assert.equal(v1.code, 0, v1.stderr)
+  assert.equal(await migrationSql("SELECT artifact_id,id,title,text_content FROM artifact_pages"), "art_23456789abcd|page_23456789abcd|Live|live")
+  assert.equal(await migrationSql("SELECT id,title,session_id FROM artifacts WHERE expired_at IS NOT NULL"), "art_23456789abce|Expired|origin")
   const repeated = await applyMigrations("3")
   assert.equal(repeated.code, 0, repeated.stderr)
   assert.equal(await migrationSql(latestMigrations), expectedHistory)
@@ -301,7 +306,7 @@ try {
   assert.equal(staleEpoch.code, 1)
   assert.match(staleEpoch.stderr, /older than this archive/)
   for (const epoch of ["2", "4"]) await rejectDirectServe(epoch)
-  console.log("PASS fresh and pre-pages migration history, legacy artifact refusal, managed resume, session references, and epoch fencing")
+  console.log("PASS fresh and pre-pages migration history, offline artifact conversion, managed resume, session references, and epoch fencing")
   await validateSessionRefs(address)
   console.log("PASS concurrent first claims, long captures and uploads, and rollback across an epoch change")
 

@@ -116,6 +116,8 @@ priv fn add_page(artifact: str, raw_title: str, upload: PageUpload, origin: str)
     check_artifact_quota(connection, source, 0, bytes.len)?
     for _ in 0..3 {
         let id = new_artifact_entity_id("page_")?
+        // Historical content URLs reserve this page ID even after deletion.
+        if id[5..] == artifact[4..] { continue }
         transfer_size = bytes.len
         let result = query_on(connection, """
             INSERT INTO artifact_pages (id,artifact_id,title,media_type,size,text_content,binary_content)

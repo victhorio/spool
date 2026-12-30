@@ -52,12 +52,17 @@ priv fn archive_ready(epoch: u32) -> bool needs { Native, Database, std.sys.Env,
     Native.rows(ready) == 1
 }
 
-priv fn migrate_archive(url: str) -> bool needs { Native, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn migrate_archive(url: str, offline_artifact_pages: bool) -> bool
+    needs { Native, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     try {
-        migrate(url, migration_directory(), revision_epoch()?)?
+        migrate(url, migration_directory(), revision_epoch()?, offline_artifact_pages)?
         true
     } catch {
         ArchiveError.MigrationHistory => { std.sys.Stdio.eprintln("spool-archive: migration files disagree with database history"); false },
+        ArchiveError.OfflineArtifactMigrationInput => {
+            std.sys.Stdio.eprintln("spool-archive: --offline-artifact-pages requires applied schema 24 and migration files 25 and 26; it cannot apply other migrations")
+            false
+        },
         ArchiveError.StaleEpoch => { std.sys.Stdio.eprintln("spool-archive: SPOOL_REVISION_EPOCH is older than this archive"); false },
         ArchiveError.Database => { std.sys.Stdio.eprintln("spool-archive: migration database operation failed"); false },
         std.sys.IoError { .. } => { std.sys.Stdio.eprintln("spool-archive: could not read migration directory"); false },
@@ -66,7 +71,7 @@ priv fn migrate_archive(url: str) -> bool needs { Native, std.sys.Env, std.sys.F
     }
 }
 
-priv fn migrate(url: str, directory: str, epoch: u32)
+priv fn migrate(url: str, directory: str, epoch: u32, offline_artifact_pages: bool)
     needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
     fails { ArchiveError, std.Malformed, std.Overflow, std.sys.IoError } {
     let migrations = load_migrations(directory)?
@@ -80,6 +85,9 @@ priv fn migrate(url: str, directory: str, epoch: u32)
     let database = required_text(current, 0, 0)?
     let lock = 0x3d32ad9e * std.hash.crc32(database).to_i64()
     Native.clear(query_on(connection, "SELECT pg_advisory_lock($1::bigint)", ["$lock"])?)
+    // A migration can publish identities in the deployment's epoch. Commit
+    // its backfill, the history and the epoch together, or none of them.
+    execute_on(connection, "BEGIN ISOLATION LEVEL READ COMMITTED")?
     execute_on(connection, """
         CREATE TABLE IF NOT EXISTS _sqlx_migrations (
           version bigint PRIMARY KEY, description text NOT NULL, installed_on timestamptz NOT NULL DEFAULT now(),
@@ -87,10 +95,22 @@ priv fn migrate(url: str, directory: str, epoch: u32)
         )
         """)?
     let versions = applied_versions(connection, migrations)?
-    // A migration can publish identities in the deployment's epoch. Commit
-    // its backfill, the history and the epoch together, or none of them.
-    execute_on(connection, "BEGIN ISOLATION LEVEL READ COMMITTED")?
-    Native.clear(query_on(connection, "SELECT set_config('spool.revision_epoch',$1,true)", ["$epoch"])?)
+    if offline_artifact_pages && (!versions.contains(24)
+        || !(migrations.any { migration => migration.version == 25 })
+        || !(migrations.any { migration => migration.version == 26 })
+        || (migrations.any { migration =>
+            migration.version != 25 && migration.version != 26 && !versions.contains(migration.version)
+        })) {
+        fail ArchiveError.OfflineArtifactMigrationInput
+    }
+    Native.clear(query_on(connection, """
+        SELECT set_config('spool.revision_epoch',$1,true),
+               set_config('spool.offline_artifact_pages',$2,true)
+        """, ["$epoch", "$offline_artifact_pages"])?)
+    if offline_artifact_pages {
+        // Building discovery indexes can take longer than an API query.
+        execute_on(connection, "SET LOCAL statement_timeout = 0")?
+    }
     for migration in migrations {
         if !versions.contains(migration.version) { apply_migration(connection, migration)? }
     }
@@ -101,7 +121,9 @@ priv fn migrate(url: str, directory: str, epoch: u32)
     if Native.rows(active) != 1 { fail ArchiveError.StaleEpoch }
     execute_on(connection, "COMMIT")?
     // Repair historical lineage under the active epoch, even with message projection disabled.
-    while prepare_session_metadata(connection, true)? {}
+    if !offline_artifact_pages {
+        while prepare_session_metadata(connection, true)? {}
+    }
     if epoch > 0 { std.sys.Stdio.eprintln("Spool archive revision epoch: $epoch") }
 }
 

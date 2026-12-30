@@ -75,11 +75,21 @@ Spool supports PostgreSQL 17 as its baseline. Artifact discovery requires a
 UTF-8 database with PostgreSQL's built-in
 [`pg_c_utf8` collation](https://www.postgresql.org/docs/17/collation.html).
 
-**Archives with legacy artifacts are not ready to upgrade.** Migration 25
-refuses an archive with any live or expired legacy artifacts. Do not bypass
-that check or delete artifacts to pass it. Before scheduling a cutover, agree
-on the conversion and link compatibility plan, rehearse it on a restored
-copy, and confirm the exact server image and matching client revision.
+Migration 25 refuses an archive with live or expired legacy artifacts by default.
+On an isolated schema-24 restore, rehearse `spool-archive migrate --offline-artifact-pages`
+with all writers stopped. This explicit opt-in still refuses live legacy image
+references and unresolved reference backfill when live images exist. Before
+scheduling a cutover, agree on the image conversion and link compatibility
+plan and confirm the exact server image and matching client revision. Run the
+migrator as the owner of the legacy artifact tables. The conversion stops if
+existing or default table grants give access to other database roles; review
+the required grants for the new schema before proceeding. Permanent share
+URLs keep their tokens. Short-lived preview links expire at cutover; reload
+the page in the signed-in reader to obtain a new preview.
+
+Expired artifacts keep their IDs, titles, source and session, and timestamps.
+The verified pre-upgrade backup is the only retained record of their former
+media types, revisions, and byte sizes. Conversion creates no pages for them.
 
 A fresh archive needs no conversion. For a fresh installation, run the
 release image against a new database, then

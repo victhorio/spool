@@ -55,6 +55,7 @@ priv enum ArchiveError {
     InvalidEvidence,
     DigestFailed,
     MigrationHistory,
+    OfflineArtifactMigrationInput,
     StaleEpoch,
 }
 

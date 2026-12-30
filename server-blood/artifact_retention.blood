@@ -29,7 +29,7 @@ priv const RETENTION_RULE: str = """
     FROM live_artifacts a
     LEFT JOIN artifact_owner owner ON owner.artifact_id=a.id
     CROSS JOIN LATERAL (SELECT greatest(
-        a.published_at+interval '48 hours',owner.last_opened_at+interval '1440 hours'
+        a.published_at+interval '48 hours',owner.last_opened_at+interval '1440 hours',owner.grace_until
     ) AS expires_at) expiry
     WHERE a.published_at<=now()-interval '48 hours'
       AND expiry.expires_at<=now() AND NOT coalesce(owner.favorite,false)

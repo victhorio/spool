@@ -27,8 +27,8 @@ pub fn main() -> u8 {
                 }
             }
         }
-        if args[0] == "migrate" && args.len() == 1 {
-            return if migrate_archive(url) { 0 } else { 1 }
+        if args[0] == "migrate" && (args.len() == 1 || (args.len() == 2 && args[1] == "--offline-artifact-pages")) {
+            return if migrate_archive(url, args.len() == 2) { 0 } else { 1 }
         }
         if args[0] == "source" || args[0] == "session" || args[0] == "artifact" {
             return operator_admin(url, args)
@@ -53,7 +53,8 @@ pub fn main() -> u8 {
 }
 
 priv fn usage() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("Usage: spool-archive export SOURCE_UUID SESSION_ID REVISION | serve PORT [--migrate] | migrate")
+    std.sys.Stdio.eprintln("Usage: spool-archive export SOURCE_UUID SESSION_ID REVISION | serve PORT [--migrate]")
+    std.sys.Stdio.eprintln("       spool-archive migrate [--offline-artifact-pages]")
     std.sys.Stdio.eprintln("       spool-archive source add --label LABEL | source rotate UUID | source revoke UUID")
     std.sys.Stdio.eprintln("       spool-archive session purge UUID SESSION_ID | session rebuild-timeline UUID SESSION_ID | session unpack --limit N")
     std.sys.Stdio.eprintln("       spool-archive artifact purge ID | artifact sweep --dry-run")
