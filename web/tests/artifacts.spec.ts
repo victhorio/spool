@@ -401,7 +401,7 @@ test("favorite and share writes refresh a library reopened while the writes are 
   await expect(list.getByRole("link", { name: title })).toHaveCount(0)
   const shared = page.waitForResponse(response => response.url().endsWith(sharePath) && response.request().method() === "PUT")
   shareWrite.resolve()
-  await expect(list.getByRole("link", { name: title })).toBeVisible()
+  await expect(listRows(page).filter({ hasText: title })).toBeVisible()
   const { share } = await (await shared).json()
   expect((await request.delete(sharePath, { data: { token: share.token } })).ok()).toBe(true)
   expect((await request.put(favoritePath, { data: { favorite: false } })).status()).toBe(204)
@@ -755,6 +755,21 @@ test("a Markdown share reads signed out, with an SVG and downloadable attachment
 
   const overviewShare = await (await request.put(`/api${overviewPath}/share`)).json()
   const checklistShare = await (await request.put(`/api${checklistPath}/share`)).json()
+  const touch = await browser.newContext({
+    viewport: { width: 320, height: 844 }, hasTouch: true,
+    extraHTTPHeaders: { "cf-access-jwt-assertion": process.env.SPOOL_WEB_ACCESS! },
+  })
+  try {
+    const mobile = await touch.newPage()
+    await mobile.goto(`${origin}${checklistPath}`)
+    await expect(mobile.getByRole("heading", { name: "Verification", exact: true })).toBeVisible()
+    await mobile.screenshot({ path: path.join(screenshots, "spool-artifact-walkthrough-touch.png") })
+    await mobile.getByRole("button", { name: "More actions" }).tap()
+    await expect(mobile.locator(".artifact-metadata-page")).toHaveText("Verification")
+    await mobile.screenshot({ path: path.join(screenshots, "spool-artifact-walkthrough-touch-details.png") })
+  } finally {
+    await touch.close()
+  }
   const guest = await browser.newContext({ extraHTTPHeaders: {} })
   try {
     const raw = await guest.newPage()
@@ -782,7 +797,7 @@ test("Markdown made only of link definitions can render an empty body", async ({
   expect(await rendered.text()).toBe("")
 })
 
-test("direct links load pages beyond the first index slice", async ({ page }) => {
+test("the Shared library opens a shared page beyond the first slice without changing the artifact root", async ({ page, request }) => {
   const id = await fixtures.create("Bounded page navigation")
   const first = await fixtures.page(id, "Front page", "text/plain", "The first page")
   for (let number = 2; number <= 16; number++) {
@@ -791,10 +806,38 @@ test("direct links load pages beyond the first index slice", async ({ page }) =>
   const next = await fixtures.page(id, "Next slice", "text/plain", "Pagination boundary")
   const last = await fixtures.page(id, "Direct link", "text/plain", "Direct to the last page")
   const direct = artifactHref(id, last.page_id)
-  await page.goto(direct)
+  const shareEndpoint = `/api${direct}/share`
+  const response = await request.put(shareEndpoint)
+  await expect(response).toBeOK()
+  const { share } = await response.json()
+  await page.goto(artifactHref(id))
+  await expect(page.getByText("The first page")).toBeVisible()
+  await page.getByRole("button", { name: "Shared", exact: true }).click()
+  const list = page.getByRole("navigation", { name: "Artifact list" })
+  const main = list.getByRole("link", { name: "Bounded page navigation" })
+  const shared = list.locator(`a[href="${direct}"]`)
+  await expect(main).toHaveAttribute("href", artifactHref(id))
+  await expect(shared).toHaveText(/Direct link.*Shared/)
+  await shared.click()
+  await expect(page).toHaveURL(direct)
   await expect(page.getByText("Direct to the last page")).toBeVisible()
+  await page.getByRole("textbox", { name: "Find an artifact" }).fill(last.title)
+  await expect(shared).toHaveCount(1)
+  await expect(shared).toHaveAttribute("aria-current", "page")
+  await expect(list.getByRole("list", { name: "Matches in Bounded page navigation" })).toContainText(last.title)
   const nav = page.getByRole("navigation", { name: "Artifact pages" })
-  await expect(nav.getByRole("link", { name: "Direct link" })).toHaveAttribute("aria-current", "page")
+  const current = nav.getByRole("link", { name: "Direct link" })
+  await expect(current).toHaveAttribute("aria-current", "page")
+  await expect(current.locator(".artifact-tab-index")).toHaveCount(0)
+  await current.focus()
+  await page.goBack()
+  await expect(page).toHaveURL(artifactHref(id))
+  await expect(page.getByText("The first page")).toBeVisible()
+  await expect(current).toBeFocused()
+  await expect(current).not.toHaveAttribute("aria-current", "page")
+  await current.press("Enter")
+  await expect(page.getByText("Direct to the last page")).toBeVisible()
+  await expect(current).toBeFocused()
   await expect(nav.getByRole("link", { name: "Next slice" })).toHaveCount(0)
   const more = nav.getByRole("button", { name: "Load more pages and files" })
   await more.focus()
@@ -802,7 +845,8 @@ test("direct links load pages beyond the first index slice", async ({ page }) =>
   const loaded = nav.getByRole("link", { name: "Next slice" })
   await expect(loaded).toHaveAttribute("href", artifactHref(id, next.page_id))
   await expect(loaded).toBeFocused()
-  await expect(nav.getByRole("link", { name: "Direct link" })).toHaveCount(1)
+  await expect(current).toHaveCount(1)
+  await expect(current.locator(".artifact-tab-index")).toHaveText("18")
   await page.route(`**${artifactHref(id, first.page_id)}/content?*`, route => route.fulfill({ status: 503 }), { times: 1 })
   await nav.getByRole("link", { name: first.title }).click()
   await expect(page).toHaveURL(artifactHref(id, first.page_id))
@@ -813,10 +857,11 @@ test("direct links load pages beyond the first index slice", async ({ page }) =>
   await page.goBack()
   await expect(page).toHaveURL(direct)
   await expect(page.getByText("Direct to the last page")).toBeVisible()
-  await expect(nav.getByRole("link", { name: "Direct link" })).toHaveAttribute("aria-current", "page")
+  await expect(current).toHaveAttribute("aria-current", "page")
+  expect((await request.delete(shareEndpoint, { data: { token: share.token } })).ok()).toBe(true)
 })
 
-test("the folder strip preserves direct sibling links and keyboard focus at narrow widths", async ({ page }) => {
+test("the folder strip preserves direct sibling links and keyboard focus at narrow widths", async ({ page, context }) => {
   const id = await fixtures.create("Quarterly readiness report and cross-region release sign-off")
   const first = await fixtures.page(id, "Overview and deployment readiness", "text/html", "<h1>Overview body</h1>")
   const second = await fixtures.page(id, "Verification from the production readiness committee", "text/plain", "Verification body")
@@ -832,6 +877,15 @@ test("the folder strip preserves direct sibling links and keyboard focus at narr
   const current = nav.getByRole("link", { name: first.title })
   const sibling = nav.getByRole("link", { name: second.title, exact: true })
   await current.focus()
+  const historySize = await page.evaluate(() => history.length)
+  await current.press("Enter")
+  expect(await page.evaluate(() => history.length)).toBe(historySize)
+  const newTab = context.waitForEvent("page")
+  await current.click({ modifiers: ["ControlOrMeta"] })
+  const tab = await newTab
+  await expect(tab).toHaveURL(direct)
+  await tab.close()
+  await current.focus()
   await page.setViewportSize({ width: 900, height: 900 })
   await expect(current).toBeFocused()
   await expect(current).toHaveAttribute("aria-current", "page")
@@ -841,6 +895,10 @@ test("the folder strip preserves direct sibling links and keyboard focus at narr
   await expect(page).toHaveURL(direct)
 
   await header.getByRole("link", { name: "Open in new tab" }).focus()
+  await page.setViewportSize({ width: 320, height: 750 })
+  await expect(header.getByRole("button", { name: "More actions" })).toBeFocused()
+  await page.setViewportSize({ width: 900, height: 900 })
+  await expect(header.getByRole("link", { name: "Open in new tab" })).toBeFocused()
   await page.setViewportSize({ width: 320, height: 750 })
   await expect(header.getByRole("button", { name: "More actions" })).toBeFocused()
   await expect(sibling).toHaveAttribute("href", artifactHref(id, second.page_id))
@@ -856,8 +914,13 @@ test("the folder strip preserves direct sibling links and keyboard focus at narr
   await expect(page.frameLocator("iframe").getByRole("heading", { name: "Overview body" })).toBeVisible()
   await expect(current).toHaveAttribute("aria-current", "page")
   await header.getByRole("button", { name: "More actions" }).click()
-  await expect(header.getByRole("link", { name: "Open in new tab" })).toHaveAttribute("href", `${direct}/content`)
-  await page.keyboard.press("Escape")
+  await expect(header.locator(".artifact-metadata-page")).toHaveText(first.title)
+  await expect(header.locator(".artifact-metadata").getByText("Quarterly readiness report and cross-region release sign-off")).toBeVisible()
+  const openContent = header.getByRole("link", { name: "Open in new tab" })
+  await expect(openContent).toHaveAttribute("href", `${direct}/content`)
+  await openContent.focus()
+  await page.setViewportSize({ width: 900, height: 900 })
+  await expect(openContent).toBeFocused()
   await current.focus()
   await page.setViewportSize({ width: 1920, height: 1050 })
   await expect(nav.getByRole("link", { name: third.title })).toBeVisible()
@@ -867,7 +930,7 @@ test("the folder strip preserves direct sibling links and keyboard focus at narr
 test("a crowded folder reveals the link under the pointer and keeps it there as it opens", async ({ page }) => {
   const id = await fixtures.create("Migration field notes and regional reconciliation")
   const titles = [
-    "Runbook", "Assign the run owner and backup", "Freeze changes to routing rules", "Snapshot the source index",
+    "Runbook", "Assign the run owner and backup", "SQL", "Snapshot the source index",
     "Measure the starting row counts", "Record the old queue checkpoint", "Sample records for a dry run",
     "Validate the first sample batch", "Check the duplicate handling rules", "Confirm the shadow index is reachable",
     "Pause the scheduled importer", "Start the first production-sized batch", "Watch timeouts and retries",
@@ -876,7 +939,7 @@ test("a crowded folder reveals the link under the pointer and keeps it there as 
   const entries: Awaited<ReturnType<typeof fixtures.page>>[] = []
   for (const title of titles) entries.push(await fixtures.page(id, title, "text/plain", `${title} body`))
   const root = artifactHref(id)
-  await page.setViewportSize({ width: 723, height: 850 })
+  await page.setViewportSize({ width: 940, height: 580 })
   await page.goto(root)
   await expect(page.getByText("Runbook body")).toBeVisible()
   await page.getByRole("button", { name: "Hide artifacts" }).click()
@@ -910,9 +973,31 @@ test("a crowded folder reveals the link under the pointer and keeps it there as 
 
   await pointTo(1)
   await pointTo(3)
+  await page.screenshot({ path: path.join(screenshots, "spool-artifact-crowded-16.png") })
+  const short = nav.getByRole("link", { name: "SQL", exact: true }).locator(".artifact-tab-title")
+  expect(await short.evaluate(label => label.scrollWidth <= label.clientWidth && getComputedStyle(label).opacity === "1")).toBe(true)
+  const rail = (await nav.locator(".artifact-tab-rail").boundingBox())!
+  // Sweep the real mouse in both directions while successive tabs are still moving.
+  for (const direction of [1, -1]) {
+    for (let step = 0; step <= 22; step++) {
+      const offset = direction > 0 ? step : 22 - step
+      await page.mouse.move(rail.x + 20 + offset * 12, rail.y + 30)
+      const stable = await nav.evaluate((element, { x, y }) => {
+        const preview = element.querySelector('[data-wave="0"] a')
+        return !preview || preview === document.elementFromPoint(x, y)
+      }, { x: rail.x + 20 + offset * 12, y: rail.y + 30 })
+      expect(stable).toBe(true)
+    }
+  }
   await pointTo(1, true)
   await expect(page).toHaveURL(artifactHref(id, entries[1]!.page_id))
   await expect(page.getByText(`${entries[1]!.title} body`)).toBeVisible()
+  const arrow = nav.getByRole("button", { name: "Scroll to later pages" })
+  await arrow.focus()
+  await expect(arrow).toBeFocused()
+  await page.setViewportSize({ width: 1920, height: 750 })
+  await expect(arrow).toHaveCount(0)
+  await expect(nav.getByRole("link", { name: entries[1]!.title })).toBeFocused()
 })
 
 test("attachments allow hover travel over HTML, dismissal, and real downloads with repeated display names", async ({ page, browser }) => {
@@ -962,14 +1047,22 @@ test("attachments allow hover travel over HTML, dismissal, and real downloads wi
   await previewHeading.click()
   await expect(files).toBeHidden()
 
-  await trigger.hover()
+  await trigger.click()
   await expect(files).toBeVisible()
   await expect(files.getByRole("link")).toHaveCount(16)
-  const more = page.locator(".artifact-files").getByRole("button", { name: "Load more pages and files" })
+  const filesPanel = page.locator(".artifact-files")
+  const more = filesPanel.getByRole("button", { name: "Load more pages and files" })
+  await page.route(`**/api${artifactHref(id)}?cursor=*`, route => route.fulfill({ status: 503 }), { times: 1 })
   await more.focus()
   await more.press("Enter")
+  const retry = filesPanel.getByRole("button", { name: "Try again" })
+  await expect(retry).toBeFocused()
+  await expect(page.getByRole("alert")).toHaveText("Couldn’t load more.")
+  await expect(filesPanel.getByText("Couldn’t load more.")).toBeVisible()
+  await expect(page.getByRole("navigation", { name: "Artifact pages" }).getByRole("button", { name: "Try again" })).toHaveCount(1)
+  await retry.press("Enter")
   await expect(files.getByRole("link")).toHaveCount(18)
-  await expect(files.getByRole("link", { name: "z-12.txt" })).toBeFocused()
+  await expect(files.getByRole("link", { name: "z-13.txt" })).toBeFocused()
   await expect(files.getByRole("link", { name: "z-14.txt" })).toBeVisible()
   await page.getByRole("button", { name: "Share", exact: true }).click()
   await expect(page.getByRole("dialog")).toBeVisible()
@@ -982,6 +1075,13 @@ test("attachments allow hover travel over HTML, dismissal, and real downloads wi
   try {
     const touch = await mobile.newPage()
     await touch.goto(`${origin}${artifactHref(id)}`)
+    await touch.getByRole("navigation", { name: "Artifact pages" }).getByRole("link", { name: "Checklist" }).tap()
+    await expect(touch.getByText("Handoff notes")).toBeVisible()
+    const details = touch.getByRole("button", { name: "More actions" })
+    await details.tap()
+    await expect(touch.locator(".artifact-metadata strong")).toHaveText("File handoff")
+    await expect(touch.locator(".artifact-metadata-page")).toHaveText("Checklist")
+    await details.tap()
     const tap = touch.getByRole("button", { name: "Attachments" })
     const list = touch.getByRole("list", { name: "Attachments" })
     await tap.tap()

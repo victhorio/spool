@@ -73,6 +73,8 @@ test("Back to the artifact root opens its new first page directly from the refre
   const first = await fixtures.page(id, "First", "text/plain", "Initial root body")
   await fixtures.page(id, "Second", "text/plain", "New root body")
   const root = artifactHref(id)
+  const article = page.getByRole("article", { name: "Artifact" })
+  const sibling = article.getByRole("link", { name: "Second", exact: true })
   const requests: string[] = []
   page.on("request", request => {
     const path = new URL(request.url()).pathname
@@ -80,13 +82,32 @@ test("Back to the artifact root opens its new first page directly from the refre
   })
   await page.goto(root)
   await expect(page.getByText("Initial root body")).toBeVisible()
-  await page.getByRole("link", { name: "Second", exact: true }).click()
+  await sibling.focus()
+  await sibling.press("Enter")
   await expect(page.getByText("New root body")).toBeVisible()
   await fixtures.remove(first)
 
+  const release = Promise.withResolvers<void>()
+  await page.route(`**/api${root}`, async route => {
+    await release.promise
+    await route.fulfill({ status: 503 })
+  }, { times: 1 })
   requests.length = 0
-  await page.goBack()
-  await expect(page).toHaveURL(root)
+  try {
+    await page.goBack()
+    await expect(page).toHaveURL(root)
+    await expect(article.getByText("Opening artifact…")).toBeVisible()
+    await expect(article.getByText("New root body")).toHaveCount(0)
+    await expect(article.getByRole("link", { name: "Open in new tab" })).toHaveCount(0)
+    await expect(article.getByRole("button", { name: "Share", exact: true })).toHaveCount(0)
+    await expect(sibling).toBeFocused()
+    await expect(sibling).not.toHaveAttribute("aria-current", "page")
+  } finally {
+    release.resolve()
+  }
+  await expect(article.getByRole("alert")).toContainText("Couldn’t load the archive.")
+  await expect(sibling).toBeFocused()
+  await article.getByRole("button", { name: "Try again" }).click()
   await expect(page.getByText("New root body")).toBeVisible()
   expect(requests).toEqual([expect.stringMatching(/\/pages\/page_[a-z0-9]+\/content$/)])
 })
@@ -119,13 +140,27 @@ test("direct page summary runs in parallel with the index, and continuation keep
   await heading.evaluate(element => { element.dataset.kept = "yes" })
 
   const more = page.getByRole("navigation", { name: "Artifact pages" }).getByRole("button", { name: /^Load more pages/ })
+  const continuation = Promise.withResolvers<void>()
+  await page.route(`**/api${root}?cursor=*`, async route => {
+    await continuation.promise
+    await route.continue()
+  })
   const next = page.waitForResponse(response => {
     const url = new URL(response.url())
     return url.pathname === `/api${root}` && url.searchParams.has("cursor")
   })
-  await more.click()
+  const favorite = page.getByRole("article", { name: "Artifact" }).getByRole("button", { name: "Favorite Direct page and index" })
+  try {
+    await more.focus()
+    await more.press("Enter")
+    await expect(page.getByRole("button", { name: "Loading…" })).toBeFocused()
+    await favorite.focus()
+  } finally {
+    continuation.resolve()
+  }
   expect((await next).status()).toBe(200)
   await expect(more).toHaveCount(0)
+  await expect(favorite).toBeFocused()
   await expect(heading).toHaveAttribute("data-kept", "yes")
 })
 
