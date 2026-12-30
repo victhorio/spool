@@ -152,7 +152,8 @@ test("HTML previews can load bound attachments and remote resources", async ({ p
     : route.fulfill({ contentType: "image/png", body: png }))
   const html = `<!doctype html><title>Probe</title><h1>Probe</h1><p id="result">waiting</p>
 <a href="/sessions/ses_paged" target="_blank">Related session</a>
-<img id="artifact" src="probe.png" alt="">
+<a href="probe.png" aria-label="View image"><img id="artifact" src="probe.png" width="24" height="24" alt=""></a>
+<a href="probe.png" download>Download image</a>
 <img id="remote" src="https://cdn.example.com/chart.png" alt="">
 <script src="https://cdn.example.com/lib.js"></script>
 <script>
@@ -192,12 +193,31 @@ test("HTML previews can load bound attachments and remote resources", async ({ p
   await expect(page.getByRole("button", { name: "Show artifacts" })).toBeVisible()
   expect((await frame.boundingBox())?.width).toBe(1440)
 
+  const downloadLink = frame.contentFrame().getByRole("link", { name: "Download image" })
+  const downloadResponse = await request.get((await downloadLink.getAttribute("href"))!)
+  expect(downloadResponse.headers()["content-disposition"]).toMatch(/^attachment;/)
+  expect(downloadResponse.headers()["content-security-policy"]).toBe(`sandbox; frame-ancestors ${origin}`)
+  const imageDownload = page.waitForEvent("download", { timeout: 5000 })
+  await downloadLink.click()
+  expect((await imageDownload).suggestedFilename()).toBe("probe.png")
+  const viewImage = frame.contentFrame().getByRole("link", { name: "View image" })
+  const imageURL = (await viewImage.getAttribute("href"))!
+  const imageFrame = page.waitForEvent("framenavigated", { predicate: frame => frame.url() === imageURL })
+  await viewImage.click()
+  await expect((await imageFrame).locator("img")).toHaveJSProperty("naturalWidth", 1)
+
   await page.goto(content)
   expect(new URL(page.url()).origin).toBe(previewOrigin)
   await expect(page.locator("#result")).toHaveText("true true true")
+  const rawImage = page.getByRole("link", { name: "View image" })
+  const rawImageURL = (await rawImage.getAttribute("href"))!
+  await rawImage.click()
+  await expect(page).toHaveURL(rawImageURL)
+  await expect(page.locator("img")).toHaveJSProperty("naturalWidth", 1)
   expect((await request.get(`${previewOrigin}/api/sessions`)).status()).toBe(404)
   await fixtures.replace(published, "text/html", "<h1>Updated</h1>")
   expect((await request.get(preview.href)).status()).toBe(404)
+  expect((await request.get(imageURL)).status()).toBe(404)
 })
 
 test("raw SVG opens on the preview site", async ({ page }) => {
@@ -593,17 +613,31 @@ test("returning to a sibling waits for the current body before recording a visit
 
 test("HTML shares expose one live page and its bound attachments", async ({ page, request, browser }) => {
   const id = await fixtures.create("Shared report")
+  const webp = Buffer.from("UklGRhwAAABXRUJQVlA4TA8AAAAvAAAAEAcQ0f/+BSKi/wEA", "base64")
   const [image, siblingFile, unbound] = await fixtures.upload(id, [
     { name: "result.png", type: "image/png", body: png },
     { name: "sibling-only.png", type: "image/png", body: png },
     { name: "unbound.png", type: "image/png", body: png },
+  ])
+  await fixtures.upload(id, [
+    { name: "result.webp", type: "image/webp", body: webp },
+    { name: "diagram.svg", type: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg"/>' },
+    { name: "mislabeled.webp", type: "image/webp", body: "<p>This is HTML.</p>" },
+    { name: "truncated.png", type: "image/png", body: png.subarray(0, 33) },
+    { name: "truncated.webp", type: "image/webp", body: webp.subarray(0, 20) },
   ])
   const other = await fixtures.create("Unrelated artifact")
   const [foreign] = await fixtures.upload(other, [{ name: image!.name, type: "image/png", body: png }])
   const sharedPage = await fixtures.page(id, "Summary", "text/html", `<!doctype html>
     <h1>Release summary</h1>
     <p id="result">Waiting</p>
-    <a href="result.png"><img src="./result.png" alt="Screenshot"></a>
+    <a href="result.png"><img src="./result.png" width="24" height="24" alt="Screenshot"></a>
+    <a download href="result.png?density=2#image">Download screenshot</a>
+    <a href="result.webp">WebP screenshot</a>
+    <a href="diagram.svg">Diagram</a>
+    <a href="mislabeled.webp">Mislabeled image</a>
+    <a href="truncated.png">Truncated PNG</a>
+    <a href="truncated.webp">Truncated WebP</a>
     <picture>
       <source srcset="result.png 1x, result.png?density=2 2x">
       <img src="result.png" alt="Responsive image">
@@ -658,11 +692,31 @@ test("HTML shares expose one live page and its bound attachments", async ({ page
     const opened = await guest.request.get(imageURL)
     expect(opened.status()).toBe(200)
     expect(opened.headers()["cache-control"]).toBe("no-store")
-    expect(opened.headers()["content-disposition"]).toMatch(/^attachment/)
+    expect(opened.headers()["content-disposition"]).toBeUndefined()
     expect(opened.headers()["x-content-type-options"]).toBe("nosniff")
+    expect(opened.headers()["content-security-policy"]).toBe("sandbox; frame-ancestors 'none'")
     expect(await opened.body()).toEqual(png)
     const responsive = await raw.getByRole("img", { name: "Responsive image" }).evaluate((image: HTMLImageElement) => image.currentSrc)
     expect(responsive).toContain(imageURL)
+    const download = raw.getByRole("link", { name: "Download screenshot" })
+    await expect(download).toHaveAttribute("href", `${imageURL}?download=1&density=2#image`)
+    const saved = raw.waitForEvent("download")
+    await download.click()
+    expect((await saved).suggestedFilename()).toBe("result.png")
+    for (const name of ["Diagram", "Mislabeled image", "Truncated PNG", "Truncated WebP"]) {
+      const fileURL = (await raw.getByRole("link", { name, exact: true }).getAttribute("href"))!
+      const file = await guest.request.get(fileURL)
+      expect(file.status()).toBe(200)
+      expect(file.headers()["content-disposition"]).toMatch(/^attachment;/)
+    }
+    for (const name of ["Screenshot", "WebP screenshot"]) {
+      const link = raw.getByRole("link", { name, exact: true })
+      const href = (await link.getAttribute("href"))!
+      await link.click()
+      await expect(raw).toHaveURL(href)
+      await expect(raw.locator("img")).toHaveJSProperty("naturalWidth", 1)
+      await raw.goto(url)
+    }
     await expect(raw.locator("#other-origin")).toHaveAttribute("href", "https://example.invalid/result.png")
     for (const file of [siblingFile!, unbound!, foreign!]) {
       expect((await guest.request.get(imageURL.replace(image!.attachment_id, file.attachment_id))).status()).toBe(404)

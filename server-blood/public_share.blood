@@ -173,7 +173,7 @@ priv fn shared_attachment(req: http.Request, token: str) -> (http.ResponseHead, 
     let revision = page_revision(raw) catch { _ => fail ArchiveError.Missing }
     let id = route_param(req, 2) catch { _ => fail ArchiveError.Missing }
     if !valid_attachment_id(id) { fail ArchiveError.Missing }
-    bound_attachment_content("""
+    bound_attachment_content(req, """
         SELECT id,artifact_id FROM artifact_pages WHERE share_token=$1::uuid AND revision=$3::bigint
         """, [token.clone(), move id, "$revision"])?
 }

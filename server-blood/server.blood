@@ -186,11 +186,16 @@ priv layer ArchiveExchange: http.Exchange needs { Downloads, ReaderAccess, Publi
             head.headers.set("x-content-type-options", "nosniff") ?? ()
             head.headers.set("x-robots-tag", "noindex, nofollow, noarchive") ?? ()
             head.headers.set("strict-transport-security", "max-age=31536000") ?? ()
+            if meta.route_id == SHARE_ATTACHMENT || meta.route_id == PREVIEW_ATTACHMENT {
+                if head.header("content-security-policy").is_none() {
+                    head.headers.set("x-frame-options", "DENY") ?? ()
+                    head.headers.set("content-security-policy", "sandbox; frame-ancestors 'none'") ?? ()
+                }
+                return
+            }
             let ancestors = if meta.route_id == PREVIEW_FRAME { ArtifactPreviews.reader() ?? "'none'" } else { "'none'" }
             if ancestors == "'none'" { head.headers.set("x-frame-options", "DENY") ?? () }
-            if meta.route_id == SHARE_ATTACHMENT || meta.route_id == PREVIEW_ATTACHMENT {
-                head.headers.set("content-security-policy", "sandbox; frame-ancestors 'none'") ?? ()
-            } else if head.header("content-security-policy").is_none() {
+            if head.header("content-security-policy").is_none() {
                 head.headers.set("content-security-policy",
                     "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-downloads; frame-ancestors $ancestors") ?? ()
             }

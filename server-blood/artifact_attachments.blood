@@ -135,18 +135,45 @@ priv fn download_attachment(id: str) -> (http.ResponseHead, DownloadBody)
     attachment_content(result, 0)?
 }
 
-priv fn attachment_content(result: u64, row: i32) -> (http.ResponseHead, DownloadBody)
+priv fn attachment_content(result: u64, row: i32, inline_raster: bool = false, raster_reader: Option<str> = .None)
+    -> (http.ResponseHead, DownloadBody)
     needs { Native } fails { ArchiveError, std.Malformed } {
-    let name = required_text(result, row, 0)?
     let media = required_text(result, row, 1)?
     let .Some(content) = read_cell(result, row, 2) else { fail ArchiveError.InvalidEvidence }
+    let head = raw_artifact_head(media, content.len())?
+    if (inline_raster || raster_reader.is_some()) && has_raster_container(media, content) {
+        if raster_reader is .Some(reader) {
+            // WebKit checks the frame ancestor before handling even an attachment response.
+            head = try {
+                head.with_header("content-security-policy", "sandbox; frame-ancestors $reader")?
+            } catch { _ => fail ArchiveError.InvalidEvidence }
+        }
+        if inline_raster { return (move head, .Binary(move content)) }
+    }
+    let name = required_text(result, row, 0)?
     let encoded = ""
     std.url.encode_component(mut encoded, name)
-    let head = raw_artifact_head(media, content.len())?
     let headers = try {
         head.with_header("content-disposition", "attachment; filename*=UTF-8''$encoded")?
     } catch { _ => fail ArchiveError.InvalidEvidence }
     (move headers, .Binary(move content))
+}
+
+priv fn has_raster_container(media: str, bytes: [u8]) -> bool {
+    if media == "image/png" {
+        // Signature, IHDR, at least one nonempty data chunk, and IEND.
+        return bytes.len > 57 && std.bytes.starts_with(bytes, b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR") &&
+            bytes[bytes.len - 12..bytes.len] == b"\x00\x00\x00\x00IEND\xae\x42\x60\x82"
+    }
+    if media == "image/webp" {
+        if bytes.len <= 20 || bytes[0..4] != b"RIFF" || bytes[8..12] != b"WEBP" { return false }
+        let size = std.bytes.load_u32_le(bytes, 4).to_u64()
+        let chunk_size = std.bytes.load_u32_le(bytes, 16).to_u64()
+        if size != bytes.len - 8 || chunk_size == 0 || chunk_size > bytes.len - 20 { return false }
+        let chunk = bytes[12..16]
+        return chunk == b"VP8 " || chunk == b"VP8L" || (chunk == b"VP8X" && chunk_size == 10 && bytes.len > 30)
+    }
+    false
 }
 
 priv fn raw_artifact_head(media: str, size: u64) -> http.ResponseHead fails { ArchiveError } {

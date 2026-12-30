@@ -22,7 +22,8 @@ priv fn bound_attachment_urls(prefix: str) -> str {
     """
 }
 
-priv fn bound_attachment_content(page_scope: str, params: [str]) -> (http.ResponseHead, DownloadBody)
+priv fn bound_attachment_content(req: http.Request, page_scope: str, params: [str], raster_reader: Option<str> = .None)
+    -> (http.ResponseHead, DownloadBody)
     needs { Native, Database } fails { ArchiveError, std.Malformed } {
     let result = query("""
         SELECT bound.name,bound.media_type,file.content
@@ -33,5 +34,13 @@ priv fn bound_attachment_content(page_scope: str, params: [str]) -> (http.Respon
         """, params)?
     defer Native.clear(result)
     if Native.rows(result) == 0 { fail ArchiveError.Missing }
-    attachment_content(result, 0)?
+    attachment_content(result, 0, !explicit_attachment_download(req), raster_reader)?
+}
+
+priv fn explicit_attachment_download(req: http.Request) -> bool {
+    let query = std.bytes.to_str(req.query()) ?? return false
+    for (name, value) in http.Form.parse(query) {
+        if name == "download" && value == "1" { return true }
+    }
+    false
 }

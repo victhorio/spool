@@ -68,7 +68,7 @@ function* sources(value: string, srcset: boolean): Generator<Source> {
 }
 
 type Location = { startOffset: number; endOffset: number }
-type Attribute = { name: string; value: string; location?: Location }
+type Attribute = { name: string; value: string; location?: Location; download: boolean }
 const referenceAttributes = new Map([
   ["a", ["href"]],
   ["img", ["src", "srcset"]],
@@ -88,8 +88,10 @@ function visitHtml(source: string, locations: boolean, visit: (attribute: Attrib
       const parent = tree.parentOf(node)
       if (parent === null || tree.htmlTag(parent) !== "picture") continue
     }
-    for (const { name, value } of tree.attrList(node)) {
-      if (allowed.includes(name)) visit({ name, value, location: locations ? tree.attributeRange(node, name) : undefined })
+    const attributes = tree.attrList(node)
+    const download = locations && tagName === "a" && attributes.some(attribute => attribute.name === "download")
+    for (const { name, value } of attributes) {
+      if (allowed.includes(name)) visit({ name, value, location: locations ? tree.attributeRange(node, name) : undefined, download })
     }
   }
   return { hasBase, doctypeEnd: tree.doctypeEnd }
@@ -125,25 +127,26 @@ function editSize(html: string, edit: Edit) {
 }
 
 // A null replacement erases an unsafe Markdown destination; undefined keeps a URL as written.
-function rewriteHtml(html: string, destination: (url: string, attribute: string) => string | null | undefined,
+function rewriteHtml(html: string, destination: (url: string, attribute: Attribute) => string | null | undefined,
   ready = ""): ArtifactOutput {
   const edits: Edit[] = []
   let size = Buffer.byteLength(html)
-  const { hasBase, doctypeEnd } = visitHtml(html, true, ({ name, value, location }) => {
+  const { hasBase, doctypeEnd } = visitHtml(html, true, attribute => {
+    const { name, value, location } = attribute
     if (!location) return
     let endOfEdit = 0
     let replacement = ""
     let erase = false
     for (const { start, end } of sources(value, name === "srcset")) {
-      const replacementUrl = destination(value.slice(start, end), name)
+      const replacementUrl = destination(value.slice(start, end), attribute)
       if (replacementUrl === undefined) continue
       if (replacementUrl === null) { erase = true; break }
       replacement += value.slice(endOfEdit, start) + replacementUrl
       endOfEdit = end
     }
     if (!erase && !endOfEdit) return
-    const attribute = erase ? "" : `${name}="${escapeAttribute(replacement + value.slice(endOfEdit))}"`
-    const edit = { ...location, text: attribute }
+    const text = erase ? "" : `${name}="${escapeAttribute(replacement + value.slice(endOfEdit))}"`
+    const edit = { ...location, text }
     size += editSize(html, edit)
     if (size > artifactRenderLimit) throw Error("Artifact exceeds the render limit")
     edits.push(edit)
@@ -184,10 +187,14 @@ function* editedHtml(html: string, edits: Edit[]) {
   yield html.slice(offset)
 }
 
-function scopedUrl(url: string, urls: ReadonlyMap<string, string>) {
+function scopedUrl(url: string, urls: ReadonlyMap<string, string>, download = false) {
   const reference = attachmentReference(url)
   const attachment = reference && urls.get(reference.name)
-  return attachment ? attachment + reference.suffix : undefined
+  if (!attachment) return
+  const suffix = reference.suffix
+  if (!download) return attachment + suffix
+  // An opaque sandbox origin needs an attachment response even for an HTML download link.
+  return attachment + "?download=1" + (suffix.startsWith("?") ? "&" + suffix.slice(1) : suffix)
 }
 
 function readerUrl(url: string, name: string, reader: string) {
@@ -198,13 +205,13 @@ export function renderHtml(html: string, urls: ReadonlyMap<string, string>, read
   if (!frame && !urls.size && !reader) return html
   const target = JSON.stringify(reader).replaceAll("<", "\\u003c")
   const ready = frame ? `<script>addEventListener("load", () => parent.postMessage({type:"spool-artifact-ready",path:location.pathname}, ${target}));</script>` : ""
-  return rewriteHtml(html, (url, name) => scopedUrl(url, urls) ?? readerUrl(url, name, reader), ready)
+  return rewriteHtml(html, (url, { name, download }) => scopedUrl(url, urls, download) ?? readerUrl(url, name, reader), ready)
 }
 
 export function renderMarkdown(text: string, urls: ReadonlyMap<string, string>, reader: string): ArtifactOutput {
   const html = markdownHtml(text)
   if (!hasMarkdownDestinations(html)) return html
-  return rewriteHtml(html, (value, name) => {
+  return rewriteHtml(html, (value, { name }) => {
     const attachment = scopedUrl(value, urls)
     if (attachment) return attachment
     if (/%(?![0-9a-f]{2})/i.test(value)) return null

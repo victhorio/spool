@@ -65,7 +65,8 @@ priv layer Previews(config: Option<PreviewConfig>): ArtifactPreviews needs { Nat
         if route == PREVIEW_ATTACHMENT {
             let id = route_param(req, 1) catch { _ => fail ArchiveError.Missing }
             if !valid_attachment_id(id) { fail ArchiveError.Missing }
-            return bound_attachment_content("SELECT p.id,p.artifact_id $PREVIEW_PAGE_SCOPE", [move token, move id])?
+            return bound_attachment_content(req, "SELECT p.id,p.artifact_id $PREVIEW_PAGE_SCOPE",
+                [move token, move id], .Some(settings.reader.clone()))?
         }
         let assets = bound_attachment_urls("$2::text")
         let (text, urls) = {
