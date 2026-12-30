@@ -51,8 +51,14 @@ priv fn maintain_artifacts() needs { Native, Database, std.sys.Clock, std.sys.St
 priv fn maintain_artifact_batch() needs { Native, Database } fails { ArchiveError, std.Malformed } {
     let connection = Database.acquire()?
     defer Database.release(connection)
+    // Purge can hold preview rows through a page cascade. Skip them and release
+    // preview locks before taking artifact locks.
+    execute_on(connection, """
+        DELETE FROM artifact_previews WHERE token_hash IN (
+            SELECT token_hash FROM artifact_previews WHERE expires_at<=now() FOR UPDATE SKIP LOCKED
+        )
+        """)?
     execute_on(connection, "BEGIN ISOLATION LEVEL READ COMMITTED")?
-    execute_on(connection, "DELETE FROM artifact_previews WHERE expires_at<=now()")?
     let candidates = query_on(connection, """
         SELECT ARRAY(
             SELECT a.id $RETENTION_RULE

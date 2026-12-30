@@ -38,7 +38,9 @@ printf '%s' "$names"
     VALUES ('${expired}',false,now()-interval '61 days'),
            ('${protectedArtifacts[0]}',true,NULL),('${protectedArtifacts[1]}',false,now()-interval '59 days');
     INSERT INTO artifact_previews(token_hash,page_id,revision,expires_at)
-    VALUES ('\\x00','page_aaaaaaaaaaaa',1,now()+interval '1 hour');
+    VALUES ('\\x00','page_aaaaaaaaaaaa',1,now()+interval '1 hour'),
+           ('\\x01','page_bbbbbbbbbbbb',1,now()-interval '1 hour'),
+           ('\\x02','page_bbbbbbbbbbbb',1,now()+interval '1 hour');
     INSERT INTO artifact_attachments(id,artifact_id,name,media_type,size,content)
     VALUES ('att_aaaaaaaaaaaa','${expired}','old.txt','text/plain',1,'a');
     INSERT INTO artifact_page_attachment_refs(artifact_id,page_id,attachment_id)
@@ -91,6 +93,7 @@ try {
   assert.equal(await stack.sql(`SELECT
     (SELECT count(*) FROM artifact_previews WHERE page_id='page_aaaaaaaaaaaa'),
     (SELECT count(*) FROM artifact_owner WHERE artifact_id='${expired}')`), "0|0")
+  assert.equal(await stack.sql(`SELECT encode(token_hash,'hex') FROM artifact_previews WHERE page_id='page_bbbbbbbbbbbb'`), "02")
   await responseJson(`/v1/artifacts/${expired}`, 404, json("PATCH", { title: "Cannot rename an expired artifact" }))
   await responseJson(pageAdd(expired, "Cannot republish"), 404, document("POST", "a"))
   await responseJson(`/v1/artifacts/${expired}/attachments`, 404, document("POST",
