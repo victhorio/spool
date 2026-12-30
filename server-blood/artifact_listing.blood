@@ -105,19 +105,35 @@ priv fn artifact_list(pairs: [(str, str)], reader: bool) -> str
     move out
 }
 
+// A one-character substring cannot provide a trigram. A two-character one can
+// if it starts with punctuation, which can anchor the second character at a word boundary.
+priv fn artifact_search_in_recency_order(terms: [str]) -> bool {
+    for term in terms {
+        let count: u64 = 0
+        for _ in term.chars() {
+            count += 1
+            if count >= 3 { return false }
+        }
+        if count == 2 && !std.text.is_ascii_alnum(term.byte(0)) { return false }
+    }
+    !terms.is_empty()
+}
+
 priv fn artifact_list_rows(request: ArtifactListRequest, terms: [str], reader: bool) -> u64
     needs { Native, Database } fails { ArchiveError, std.Malformed } {
+    let shared_pages = "FROM artifact_pages s WHERE s.artifact_id=a.id AND s.share_token IS NOT NULL"
     let view = match request.view {
-        "recent" | "shared" => "",
+        "recent" => "",
         "favorites" => " AND EXISTS (SELECT 1 FROM artifact_owner o WHERE o.artifact_id=a.id AND o.favorite)",
+        "shared" => " AND EXISTS (SELECT 1 $shared_pages)",
         _ => fail ArchiveError.Malformed,
     }
-    let shared_columns = if request.view == "shared" { ", shared.page AS shared_page" } else { "" }
+    // The eligibility check can start at the partial share index. Resolve the
+    // first page only for the selected artifacts, using the same predicate.
     let shared_join = if request.view == "shared" { """
         JOIN LATERAL (
             SELECT jsonb_build_object('page_id',s.id,'title',s.title) AS page
-            FROM artifact_pages s WHERE s.artifact_id=a.id AND s.share_token IS NOT NULL
-            ORDER BY s.position LIMIT 1
+            $shared_pages ORDER BY s.position LIMIT 1
         ) shared ON true
         """ } else { "" }
     let kind = match request.kind {
@@ -134,6 +150,10 @@ priv fn artifact_list_rows(request: ArtifactListRequest, terms: [str], reader: b
     let updated = if request.after is .Some(key) { key.updated.clone() } else { "infinity" }
     let id = if request.after is .Some(key) { key.id.clone() } else { "" }
     let params: Vec<str> = ["${request.limit + 1}", move updated, move id]
+    let by_recency = artifact_search_in_recency_order(terms)
+    let order = "ORDER BY a.updated_at DESC,a.id DESC"
+    // Keep cursor and view/kind eligibility ahead of the per-artifact text probes.
+    let eligible_order = if by_recency { order } else { "" }
 
     let candidates = ""
     let refs = ""
@@ -146,19 +166,28 @@ priv fn artifact_list_rows(request: ArtifactListRequest, terms: [str], reader: b
         for term in terms {
             params.push(like_pattern(term))
             let pattern = "lower($marker${params.len()}::text COLLATE pg_c_utf8)"
-            titles.push(" AND lower(title COLLATE pg_c_utf8) LIKE $pattern")
+            titles.push(" AND lower(a.title COLLATE pg_c_utf8) LIKE $pattern")
             pages.push(" AND lower((p.title || ' ' || coalesce(p.text_content,'')) COLLATE pg_c_utf8) LIKE $pattern")
             files.push(" AND lower(f.name COLLATE pg_c_utf8) LIKE $pattern")
         }
-        candidates = """
+        candidates = if by_recency { """
+            JOIN LATERAL (
+                SELECT 1 WHERE true$titles
+                UNION ALL
+                SELECT 1 FROM artifact_pages p WHERE p.artifact_id=a.id$kind$pages
+                UNION ALL
+                SELECT 1 FROM artifact_attachments f WHERE f.artifact_id=a.id$files
+                LIMIT 1
+            ) matches ON true
+            """ } else { """
             JOIN (
-                SELECT id FROM live_artifacts WHERE published_at IS NOT NULL$titles
+                SELECT a.id FROM live_artifacts a WHERE a.published_at IS NOT NULL$titles
                 UNION
                 SELECT p.artifact_id FROM artifact_pages p WHERE true$kind$pages
                 UNION
                 SELECT f.artifact_id FROM artifact_attachments f WHERE true$files
             ) matches ON matches.id=a.id
-            """
+            """ }
         let cap = ARTIFACT_MATCH_LIMIT
         refs = """
             CROSS JOIN LATERAL (
@@ -188,7 +217,7 @@ priv fn artifact_list_rows(request: ArtifactListRequest, terms: [str], reader: b
             """
     }
     let owner_columns = if reader {
-        let sharing = if request.view == "shared" { ", 'shared_page',a.shared_page" } else { "" }
+        let sharing = if request.view == "shared" { ", 'shared_page',shared.page" } else { "" }
         """
         , 'source_label',src.label, 'favorite',coalesce(owner.favorite,false),
         'default_page',jsonb_build_object('page_id',entry.id,'type',entry.media_type)$sharing
@@ -203,18 +232,21 @@ priv fn artifact_list_rows(request: ArtifactListRequest, terms: [str], reader: b
         """ } else { "" }
     let timestamp = timestamp_sql("a.updated_at")
     query("""
-        WITH selected AS (
-            SELECT a.id,a.title,a.source_id,a.created_at,a.updated_at $shared_columns
-            FROM live_artifacts a $candidates $shared_join
+        WITH eligible AS (
+            SELECT a.id,a.title,a.source_id,a.created_at,a.updated_at
+            FROM live_artifacts a
             WHERE a.published_at IS NOT NULL AND (a.updated_at,a.id)<($2::timestamptz,$3)$view$has_kind
-            ORDER BY a.updated_at DESC,a.id DESC LIMIT $1::int
+            $eligible_order
+        ), selected AS (
+            SELECT a.* FROM eligible a $candidates
+            $order LIMIT $1::int
         )
         SELECT a.id,$timestamp,jsonb_strip_nulls(jsonb_build_object(
             'artifact_id',a.id, 'title',a.title,
             'created_at',${timestamp_sql("a.created_at")}, 'updated_at',$timestamp,
             $summaries $owner_columns
         ))::text
-        FROM selected a $owner_joins $refs
-        ORDER BY a.updated_at DESC,a.id DESC
+        FROM selected a $owner_joins $shared_join $refs
+        $order
         """, params)?
 }

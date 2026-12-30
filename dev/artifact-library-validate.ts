@@ -122,7 +122,10 @@ try {
   assert.equal(summary.more_matching_attachments, true)
   assert.equal(matched.artifacts[0]!.more_matching_attachments, undefined)
   assert.ok(!("favorite" in summary) && !("default_page" in summary) && !("source_label" in summary) && !("shared_page" in summary))
+  assert.deepEqual(await find({ query: "qU cA" }), matched)
+  assert.deepEqual(ids((await find({ query: "é" })).artifacts), [fileOnly])
   assert.deepEqual(ids((await find({ query: "CAFÉ" })).artifacts), [fileOnly])
+  assert.deepEqual(ids((await find({ query: "É kDE" })).artifacts), [fileOnly])
   assert.deepEqual(ids((await find({ query: "literal _" })).artifacts), [grouped])
   assert.deepEqual(ids((await find({ query: "100%" })).artifacts), [])
   assert.deepEqual(ids((await find({ query: "kde" })).artifacts), [fileOnly, titleOnly, grouped])
@@ -156,6 +159,10 @@ try {
   assert.deepEqual(filtered[0]!.shared_page, { page_id: id("page", "a", "b"), title: "Quartz notes" })
   assert.ok(!("has_public_link" in filtered[0]!))
   assert.ok(!JSON.stringify(filtered).includes("share_token"))
+  assert.deepEqual((await browse({ view: "shared", kind: "image", q: "qu ca" })).artifacts, filtered)
+  const [searchShared] = (await browse({ view: "shared", q: "verification" })).artifacts
+  assert.deepEqual(searchShared?.matching_pages, [{ page_id: id("page", "a", "c"), title: "Verification" }])
+  assert.deepEqual(searchShared.shared_page, filtered[0]!.shared_page)
   assert.deepEqual(ids((await browse({ view: "shared" })).artifacts), [grouped])
 
   await favorite(expired, true, 404)
@@ -174,6 +181,7 @@ try {
   assert.equal(await stack.sql(`SELECT (last_opened_at IS NOT NULL)::text FROM artifact_owner WHERE artifact_id='${grouped}'`), "true")
   await stack.sql(`UPDATE artifact_pages SET share_token=NULL WHERE artifact_id='${grouped}'`)
   assert.deepEqual((await browse({ view: "shared" })).artifacts, [])
+  // Five pages already exist. Page 18 is shared and has a higher ID than page 19.
   await stack.sql(`
     INSERT INTO artifact_pages(id,artifact_id,title,media_type,size,text_content,share_token)
     SELECT 'page_aaaaaa'||translate(lpad((20-i)::text,6,'0'),'0123456789','abcdefghij'),
@@ -200,16 +208,18 @@ try {
            ('page_222222222222','${lateFavorite}','Plain text','text/plain',1,'a');
   `)
   for (const artifact of [imageOnly, irrelevant, lateFavorite, fileOnly, grouped]) await favorite(artifact, true)
-  const readerPage = await browse({ view: "favorites", kind: "text", limit: "1", q: "quartz" })
-  assert.deepEqual(ids(readerPage.artifacts), [fileOnly])
-  assert.ok(readerPage.next_cursor)
-  const readerMiddle = await browse({ cursor: readerPage.next_cursor })
-  assert.deepEqual(ids(readerMiddle.artifacts), [grouped])
-  assert.ok(readerMiddle.next_cursor)
-  const readerLast = await browse({ cursor: readerMiddle.next_cursor })
-  assert.deepEqual(ids(readerLast.artifacts), [lateFavorite])
-  assert.equal(readerLast.next_cursor, null)
-  await request(`/v1/artifacts?${query({ cursor: readerPage.next_cursor })}`, machine, 400)
+  for (const q of ["qu", "quartz"]) {
+    const readerPage = await browse({ view: "favorites", kind: "text", limit: "1", q })
+    assert.deepEqual(ids(readerPage.artifacts), [fileOnly])
+    assert.ok(readerPage.next_cursor)
+    const readerMiddle = await browse({ cursor: readerPage.next_cursor })
+    assert.deepEqual(ids(readerMiddle.artifacts), [grouped])
+    assert.ok(readerMiddle.next_cursor)
+    const readerLast = await browse({ cursor: readerMiddle.next_cursor })
+    assert.deepEqual(ids(readerLast.artifacts), [lateFavorite])
+    assert.equal(readerLast.next_cursor, null)
+    await request(`/v1/artifacts?${query({ cursor: readerPage.next_cursor })}`, machine, 400)
+  }
   for (const invalid of ["query=", "query=%00", "query=%FF", "limit=0", "limit=51", "query=test&query=other", "view=recent", "cursor=bogus",
     query({ query: "q".repeat(513) }), query({ query: Array(17).fill("q").join(" ") })]) {
     await request(`/v1/artifacts?${invalid}`, machine, 400)
