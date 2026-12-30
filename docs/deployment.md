@@ -76,11 +76,16 @@ UTF-8 database with PostgreSQL's built-in
 [`pg_c_utf8` collation](https://www.postgresql.org/docs/17/collation.html).
 
 Migration 25 refuses archives with any live or expired legacy artifacts.
-Conversion of those archives is outside this release. The artifact API has
-changed, so use matching server, daemon, and plugin builds, including the
-daemon and plugin in the Yard bundle. Active OpenCode sessions must reload the
-plugin. After the schema upgrade, previous server images cannot start against
-the upgraded database.
+Conversion of those archives is outside this release. After the schema upgrade,
+previous server images cannot start against the upgraded database.
+
+Pause publishing and other artifact tool use during the upgrade. Use
+[Spool's installer](client-setup.md#install-or-upgrade) to install the daemon
+and OpenCode plugin that match the new server. If you use Yard's Antigravity
+MCP adapter, run `yard apply` with Yard's Spool checkout at the same revision
+to refresh that separate bundle. Reload active OpenCode and Antigravity
+sessions. Verify that you can publish and find a test artifact from each
+updated client before resuming normal use.
 
 ### Switch database writers
 
