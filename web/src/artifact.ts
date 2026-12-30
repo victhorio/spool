@@ -24,6 +24,7 @@ export type Artifact = {
 
 export type ArtifactResult = Pick<Artifact, "artifact_id" | "title" | "source_label" | "favorite"> & {
   default_page: Pick<ArtifactPage, "page_id" | "type">
+  shared_page?: Pick<ArtifactPage, "page_id" | "title">
   matching_pages: Pick<ArtifactPage, "page_id" | "title">[]
   matching_attachments: Pick<Attachment, "attachment_id" | "name">[]
   more_matching_pages?: true

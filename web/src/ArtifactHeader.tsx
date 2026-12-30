@@ -4,10 +4,10 @@ import {
 } from "react"
 import { sessionHref } from "./api"
 import { artifactHref, attachmentHref, type Artifact, type ArtifactPage, type Attachment } from "./artifact"
-import { ArtifactPageTabs, type Continuation } from "./ArtifactPageTabs"
+import { ArtifactContinuation, continuationError, type Continuation } from "./ArtifactContinuation"
+import { ArtifactPageTabs } from "./ArtifactPageTabs"
 import { ArtifactShare } from "./ArtifactShare"
 import { Icon } from "./icons"
-import type { LibraryView } from "./navigation"
 import { ReaderSection } from "./sections"
 import { plainClick, Topbar, type useSidebar } from "./shell"
 import "./artifact-reader.css"
@@ -19,13 +19,14 @@ type Popup = { panel: Panel; mode: Mode }
 const updated = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" })
 const pageKinds: Record<string, string> = { "text/html": "HTML", "text/markdown": "Markdown", "text/plain": "Plain text" }
 
-export function ArtifactHeader({ artifact, pages, selected, currentPage, awaitingPage, view, sidebar, continuation, favorite, favoriteError, sharing, onShare }: {
+export function ArtifactHeader({ artifact, pages, selected, currentPage, awaitingPage, openPage, onFocusPage, sidebar, continuation, favorite, favoriteError, sharing, onShare }: {
   artifact: Artifact
   pages: ArtifactPage[]
   selected?: ArtifactPage
   currentPage?: string
   awaitingPage: boolean
-  view: LibraryView
+  openPage: (event: MouseEvent<HTMLAnchorElement>) => void
+  onFocusPage: (page?: ArtifactPage) => void
   sidebar: ReturnType<typeof useSidebar>
   continuation?: Continuation
   favorite: ReactNode
@@ -39,25 +40,48 @@ export function ArtifactHeader({ artifact, pages, selected, currentPage, awaitin
   const expired = !!artifact.expired_at
   const mobileLibrary = sidebar.mobile && sidebar.open
   const hasPages = !expired && pages.length > 1
+  const identity = useRef<HTMLDivElement>(null)
   const actions = useRef<HTMLDivElement>(null)
-  const movedAction = useRef(false)
-  const currentTitle = selected?.title ?? (pages[0]?.page_id === currentPage ? pages[0]?.title : undefined)
+  const details = useRef<HTMLButtonElement>(null)
+  const collapsedAction = useRef<string>(undefined)
+  const currentTitle = selected?.title ?? pages.find(page => page.page_id === currentPage)?.title
   const secondaryTitle = currentTitle === artifact.title ? undefined : currentTitle
 
   useLayoutEffect(() => {
+    const active = document.activeElement
+    if (active && actions.current?.contains(active) && active.closest(".artifact-popup")) {
+      active.closest(".artifact-disclosure")?.querySelector("button")?.focus()
+    }
     setPopup(undefined)
   }, [route.url.pathname, target, mobileLibrary])
 
-  const rememberFocus = useCallback((link: HTMLAnchorElement | null) => {
-    if (!link) return
+  const rememberFocus = useCallback((control: HTMLElement | null) => {
+    if (!control) return
     return () => {
-      if (document.activeElement === link) movedAction.current = true
+      if (!control.contains(document.activeElement)) return
+      const action = control.dataset.artifactAction
+      const wasInline = control.parentElement === actions.current
+      // A resize can remove a scroll arrow in the strip's own commit.
+      queueMicrotask(() => {
+        if (!identity.current || document.activeElement !== document.body) return
+        const secondary = action === "session" || action === "open"
+        const inline = secondary && actions.current?.querySelector<HTMLElement>(`:scope > [data-artifact-action="${action}"]`)
+        if (inline) {
+          inline.focus()
+          return
+        }
+        if (secondary && wasInline && actions.current?.dataset.mobile) collapsedAction.current = action
+        const tab = !action && (identity.current.querySelector<HTMLElement>("a[aria-current]") ?? identity.current.querySelector("a"))
+        const fallback = tab || details.current || identity.current.querySelector("h1")
+        fallback?.focus()
+      })
     }
   }, [])
   useLayoutEffect(() => {
-    if (sidebar.mobile && movedAction.current && document.activeElement === document.body)
-      actions.current?.querySelector("button")?.focus()
-    movedAction.current = false
+    if (sidebar.mobile || document.activeElement !== details.current || !collapsedAction.current) return
+    const action = collapsedAction.current
+    collapsedAction.current = undefined
+    actions.current?.querySelector<HTMLElement>(`:scope > [data-artifact-action="${action}"]`)?.focus()
   }, [sidebar.mobile])
 
   function controls(panel: Panel) {
@@ -80,19 +104,20 @@ export function ArtifactHeader({ artifact, pages, selected, currentPage, awaitin
   const metadata = (
     <div className="artifact-metadata">
       <strong>{artifact.title}</strong>
+      {secondaryTitle && <span className="artifact-metadata-page">{secondaryTitle}</span>}
       <span>{selected ? `${pageKinds[selected.type] ?? "Image"} · ` : ""}{artifact.source_label}</span>
       <time dateTime={artifact.updated_at}>Updated {updated.format(Date.parse(artifact.updated_at))}</time>
     </div>
   )
   const secondaryLinks = <>
     {artifact.session && (
-      <a ref={sidebar.mobile ? undefined : rememberFocus} className={sidebar.mobile ? "artifact-popup-row" : "icon-button"} href={sessionHref(artifact.session)}
+      <a ref={rememberFocus} data-artifact-action="session" className={sidebar.mobile ? "artifact-popup-row" : "icon-button"} href={sessionHref(artifact.session)}
         aria-label="Open session" data-tip={sidebar.mobile ? undefined : "Open session"} onClick={openSession}>
         <Icon name="sessions" />{sidebar.mobile && <span>Open session</span>}
       </a>
     )}
     {selected && (
-      <a ref={sidebar.mobile ? undefined : rememberFocus} className={sidebar.mobile ? "artifact-popup-row" : "icon-button"}
+      <a ref={rememberFocus} data-artifact-action="open" className={sidebar.mobile ? "artifact-popup-row" : "icon-button"}
         href={`${artifactHref(id, selected.page_id)}/content`} target="_blank" rel="noreferrer"
         aria-label="Open in new tab" data-tip={sidebar.mobile ? undefined : "Open in new tab"}>
         <Icon name="open" />{sidebar.mobile && <span>Open in new tab</span>}
@@ -102,17 +127,18 @@ export function ArtifactHeader({ artifact, pages, selected, currentPage, awaitin
 
   return (
     <Topbar section="artifacts" sidebar={sidebar} identity={
-      <div className="artifact-identity" data-page-tabs={hasPages || undefined}>
-        <h1 className="artifact-title" title={artifact.title}>{artifact.title}</h1>
+      <div ref={identity} className="artifact-identity" data-page-tabs={hasPages || undefined}>
+        <h1 className="artifact-title" title={artifact.title} tabIndex={-1}>{artifact.title}</h1>
         {hasPages
           ? <ArtifactPageTabs artifact={id} pages={pages} currentPage={currentPage} continuation={continuation}
-              navigate={url => navigate(url, { state: { view } })} />
+              indexedCount={artifact.pages.length} rememberFocus={rememberFocus} openPage={openPage} onFocusPage={onFocusPage} />
           : secondaryTitle && <span className="artifact-single-page" title={secondaryTitle}>{secondaryTitle}</span>}
       </div>
     }>
       {!expired && <>
-        <div className="artifact-actions" ref={actions}>
+        <div className="artifact-actions" ref={actions} data-mobile={sidebar.mobile || undefined}>
           <ArtifactDisclosure className="artifact-action-menu" label={sidebar.mobile ? "More actions" : "Artifact details"}
+            triggerRef={details} onTriggerBlur={() => { collapsedAction.current = undefined }}
             {...controls("actions")} trigger={<Icon name={sidebar.mobile ? "more" : "info"} size={sidebar.mobile ? 19 : 17} />}>
             <>
               {metadata}
@@ -129,16 +155,18 @@ export function ArtifactHeader({ artifact, pages, selected, currentPage, awaitin
             </ArtifactDisclosure>
           )}
           {sharing && (selected
-            ? <ArtifactShare key={selected.page_id} artifact={id} page={selected} onChange={onShare} />
+            ? <ArtifactShare key={selected.page_id} artifact={id} page={selected} onChange={onShare} rememberFocus={rememberFocus} />
             : awaitingPage && <span className="share-control artifact-action-space"><Icon name="share" /><span>Share</span></span>)}
         </div>
+        {continuation?.state === "failed" && <p className="artifact-action-error artifact-continuation-alert"
+          data-in-popup={popup?.panel === "attachments" || undefined} role="alert">{continuationError}</p>}
         {favoriteError && <p className="artifact-action-error" role="alert">Couldn’t save favorite. Try again.</p>}
       </>}
     </Topbar>
   )
 }
 
-function ArtifactDisclosure({ className, label, trigger, children, mode, change, hover }: {
+function ArtifactDisclosure({ className, label, trigger, children, mode, change, hover, triggerRef, onTriggerBlur }: {
   className: string
   label: string
   trigger: ReactNode
@@ -146,10 +174,13 @@ function ArtifactDisclosure({ className, label, trigger, children, mode, change,
   mode?: Mode
   change: (mode?: Mode) => void
   hover?: boolean
+  triggerRef?: RefObject<HTMLButtonElement | null>
+  onTriggerBlur?: () => void
 }) {
   const id = useId()
   const root = useRef<HTMLDivElement>(null)
-  const button = useRef<HTMLButtonElement>(null)
+  const ownButton = useRef<HTMLButtonElement>(null)
+  const button = triggerRef ?? ownButton
   const timer = useRef<number>(undefined)
   const dismissed = useRef(false)
 
@@ -216,6 +247,7 @@ function ArtifactDisclosure({ className, label, trigger, children, mode, change,
       } : undefined}>
       <button className="icon-button"
         ref={button} aria-label={label} aria-expanded={!!mode} aria-controls={mode ? id : undefined}
+        onBlur={onTriggerBlur}
         data-tip={!mode ? label : undefined}
         onPointerMove={hover ? event => {
           // Returning straight from an iframe may not fire another pointerenter.
@@ -234,28 +266,6 @@ function ArtifactDisclosure({ className, label, trigger, children, mode, change,
 
 function PopupHeading({ name, count }: { name: string; count?: number }) {
   return <p className="artifact-popup-heading">{name}{count !== undefined && <span>{count}</span>}</p>
-}
-
-function LoadMore({ list, continuation }: { list: RefObject<HTMLUListElement | null>; continuation?: Continuation }) {
-  const before = useRef<HTMLAnchorElement>(null)
-  const hasMore = !!continuation
-  useLayoutEffect(() => {
-    if (!hasMore && document.activeElement === document.body) before.current?.focus()
-  }, [hasMore])
-  if (!continuation) return null
-  const { state, load } = continuation
-  return (
-    <div className="artifact-popup-more">
-      {state === "failed" && <p role="alert">Couldn’t load more.</p>}
-      <button aria-disabled={state === "loading" || undefined} onClick={() => {
-        if (state === "loading") return
-        before.current = list.current?.lastElementChild?.querySelector("a") ?? null
-        load()
-      }}>
-        {state === "loading" ? "Loading…" : state === "failed" ? "Try again" : "Load more pages and files"}
-      </button>
-    </div>
-  )
 }
 
 function displayName(name: string) {
@@ -287,7 +297,10 @@ function Attachments({ artifact, files, continuation }: { artifact: string; file
             )
           })}
         </ul>
-        <LoadMore list={list} continuation={continuation} />
+        <div className="artifact-popup-more" hidden={!continuation}>
+          {continuation?.state === "failed" && <p aria-hidden="true">{continuationError}</p>}
+          <ArtifactContinuation continuation={continuation} list={list} count={files.length} />
+        </div>
       </div>
     </>
   )

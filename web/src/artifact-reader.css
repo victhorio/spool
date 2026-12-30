@@ -11,6 +11,7 @@
 [data-section="artifacts"] .artifact-row.selected,
 [data-section="artifacts"] .artifact-row.selected .file-icon,
 .artifact-expired a, .artifact .loading-note a { color: var(--ink); }
+.artifact-matches small { flex: none; margin-inline-start: 7px; color: var(--muted); }
 
 .artifact-unselected {
   display: grid;
@@ -120,6 +121,7 @@
 }
 .artifact-metadata:last-child { border: 0; }
 .artifact-metadata strong { color: var(--ink); font-size: .875rem; font-weight: 560; }
+.artifact-metadata-page { color: var(--ink); margin-block: 2px; }
 .artifact-popup-scroll {
   max-height: min(360px, 100dvh - var(--header-height) - 49px);
   overflow-y: auto;
@@ -159,6 +161,8 @@
 }
 .artifact-popup-more button:hover { background: var(--block); }
 .artifact-popup-more button[aria-disabled="true"] { color: var(--muted); cursor: wait; }
+.artifact-continuation-alert { inset-inline: 8px auto; }
+.artifact-continuation-alert[data-in-popup] { clip-path: inset(50%); }
 .artifact-attachment-icon {
   width: 23px;
   height: 26px;

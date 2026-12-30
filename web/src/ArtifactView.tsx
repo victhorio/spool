@@ -1,9 +1,8 @@
-import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react"
+import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode, type RefObject } from "react"
 import { ArchiveError, read, readText, request, sessionHref } from "./api"
 import { artifactHref, type Artifact, type ArtifactPage, type ArtifactSelection } from "./artifact"
 import { ArtifactHeader } from "./ArtifactHeader"
 import { SanitizedMarkup } from "./messages"
-import type { LibraryView } from "./navigation"
 import { useSectionReady } from "./sections"
 import { Topbar, type useSidebar } from "./shell"
 
@@ -15,11 +14,11 @@ type PageSelection = { request: PageRequest } & ({ page: ArtifactPage } | { erro
 const dateTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" })
 const renderLimit = 2 * 1024 * 1024
 
-export function ArtifactView({ selection, view, sidebar, load, onType, favorite, favoriteError, onShare }: {
+export function ArtifactView({ selection, sidebar, load, openPage, onType, favorite, favoriteError, onShare }: {
   selection: ArtifactSelection
-  view: LibraryView
   sidebar: ReturnType<typeof useSidebar>
   load: (id: string, signal: AbortSignal) => Promise<ArtifactDetail>
+  openPage: (event: MouseEvent<HTMLAnchorElement>) => void
   onType: (type?: string) => void
   favorite: (artifact: Artifact) => ReactNode
   favoriteError: boolean
@@ -29,15 +28,15 @@ export function ArtifactView({ selection, view, sidebar, load, onType, favorite,
   const lifetime = useRef<AbortController>(null)
   const visited = useRef(false)
   const typeResolved = useRef(false)
-  const [detail, setDetail] = useState<ArtifactDetail>()
+  const [index, setIndex] = useState<{ attempt: number; detail: ArtifactDetail }>()
   const [error, setError] = useState("")
   const [attempt, setAttempt] = useState(0)
   const [more, setMore] = useState<"loading" | "failed">()
   const [pageRequest, setPageRequest] = useState<PageRequest>({ pageID })
   const [direct, setDirect] = useState<PageSelection>()
+  const [focusedPage, setFocusedPage] = useState<ArtifactPage>()
 
   function refreshIndex() {
-    setDetail(undefined)
     setError("")
     setMore(undefined)
     setAttempt(current => current + 1)
@@ -54,20 +53,33 @@ export function ArtifactView({ selection, view, sidebar, load, onType, favorite,
     else refreshIndex()
   }
 
+  const detail = index?.detail
   const list = detail?.artifact
+  const resolvedIndex = index?.attempt === attempt
   const current = direct?.request === pageRequest ? direct : undefined
   const directPage = current && "page" in current ? current.page : undefined
-  const selected = pageID ? directPage : list?.pages[0]
+  const selected = pageID ? directPage : resolvedIndex ? list?.pages[0] : undefined
   const pageError = current && "error" in current ? current.error : undefined
+  // A newly loaded root index may not include the focused tab. Keep its link
+  // until blur, without using it to select the root body or page actions.
+  const tabPage = directPage ?? focusedPage
+  const pages = useMemo(() => {
+    if (!list) return []
+    if (!tabPage) return list.pages
+    const known = list.pages.find(page => page.page_id === tabPage.page_id)
+    if (!known) return [...list.pages, tabPage]
+    if (!directPage || known.title === tabPage.title) return list.pages
+    return list.pages.map(page => page === known ? tabPage : page)
+  }, [list, tabPage, directPage])
   const displayed = !sidebar.mobile || !sidebar.open
-  const empty = !!list && !selected && !pageID
+  const empty = resolvedIndex && !selected && !pageID
   useSectionReady(displayed && (!!error || !!pageError || empty || !!list?.expired_at))
 
   useEffect(() => {
     const controller = new AbortController()
     lifetime.current = controller
     void load(id, controller.signal).then(
-      result => { if (!controller.signal.aborted) setDetail(result) },
+      result => { if (!controller.signal.aborted) setIndex({ attempt, detail: result }) },
       (failure: unknown) => {
         if (controller.signal.aborted) return
         setError(failure instanceof ArchiveError && failure.status === 404
@@ -105,18 +117,21 @@ export function ArtifactView({ selection, view, sidebar, load, onType, favorite,
 
   async function loadMore() {
     const signal = lifetime.current?.signal
-    if (!list?.next_cursor || !signal || more === "loading") return
+    if (!resolvedIndex || !list?.next_cursor || !signal || more === "loading") return
     setMore("loading")
     try {
       const { artifact } = await read<ArtifactDetail>(`/api${artifactHref(id)}?${new URLSearchParams({ cursor: list.next_cursor })}`, signal)
       if (signal.aborted) return
-      setDetail(current => current && ({
+      setIndex(current => current && ({
         ...current,
-        artifact: {
-          ...current.artifact,
-          pages: [...current.artifact.pages, ...artifact.pages],
-          attachments: [...current.artifact.attachments, ...artifact.attachments],
-          next_cursor: artifact.next_cursor,
+        detail: {
+          ...current.detail,
+          artifact: {
+            ...current.detail.artifact,
+            pages: [...current.detail.artifact.pages, ...artifact.pages],
+            attachments: [...current.detail.artifact.attachments, ...artifact.attachments],
+            next_cursor: artifact.next_cursor,
+          },
         },
       }))
       setMore(undefined)
@@ -133,21 +148,20 @@ export function ArtifactView({ selection, view, sidebar, load, onType, favorite,
     </>
   }
 
-  let pages = list.pages
-  if (selected && pageID) {
-    pages = pages.some(page => page.page_id === selected.page_id)
-      ? pages.map(page => page.page_id === selected.page_id ? selected : page)
-      : [...pages, selected]
-  }
   const session = list.session ? sessionHref(list.session) : undefined
   const expired = list.expired_at
   return (
     <article className="artifact" aria-label="Artifact">
-      <ArtifactHeader artifact={list} pages={pages} selected={selected} currentPage={pageID ?? list.pages[0]?.page_id} view={view} sidebar={sidebar}
-        awaitingPage={!!pageID && !selected && !pageError}
-        continuation={list.next_cursor ? { state: more, load: () => void loadMore() } : undefined}
+      <ArtifactHeader artifact={list} pages={pages} selected={selected} currentPage={pageID ?? selected?.page_id}
+        openPage={openPage} onFocusPage={setFocusedPage} sidebar={sidebar}
+        awaitingPage={!error && (!resolvedIndex || !!pageID && !selected && !pageError)}
+        continuation={list.next_cursor && (!error || resolvedIndex)
+          ? { state: resolvedIndex ? more : "loading", load: () => void loadMore() } : undefined}
         favorite={!expired && favorite(list)} favoriteError={favoriteError} sharing={detail?.sharing ?? false} onShare={onShare} />
-      {expired ? (
+      {!resolvedIndex ? (
+        <PageScroll>{error ? <PageError retry={refreshIndex}>{error}</PageError>
+          : <p className="loading-note" role="status">Opening artifact…</p>}</PageScroll>
+      ) : expired ? (
         <PageScroll>
           <div className="artifact-expired">
             <div className="conversation-meta">

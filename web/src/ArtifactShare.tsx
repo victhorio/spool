@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from "react"
+import { useCallback, useId, useRef, useState, type RefCallback } from "react"
 import { ArchiveError, request } from "./api"
 import { artifactHref, type ArtifactPage } from "./artifact"
 import "./artifact-share.css"
@@ -13,12 +13,22 @@ const errors: Record<Action["method"], string> = {
   DELETE: "Couldn’t revoke the link. Try again.",
 }
 
-export function ArtifactShare({ artifact, page, onChange }: {
+export function ArtifactShare({ artifact, page, onChange, rememberFocus }: {
   artifact: string
   page: ArtifactPage
   onChange: () => void
+  rememberFocus: RefCallback<HTMLElement>
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
+  const setDialog = useCallback((node: HTMLDialogElement | null) => {
+    if (!node) return
+    dialog.current = node
+    const restoreFocus = rememberFocus(node)
+    return () => {
+      if (restoreFocus) restoreFocus()
+      dialog.current = null
+    }
+  }, [rememberFocus])
   const titleID = useId()
   const [link, setLink] = useState<Link | null>()
   const [pending, setPending] = useState(false)
@@ -91,10 +101,11 @@ export function ArtifactShare({ artifact, page, onChange }: {
 
   return (
     <>
-      <button className="share-control" onClick={show} aria-haspopup="dialog" aria-label="Share" data-tip="Share">
+      <button ref={rememberFocus} className="share-control" onClick={show} aria-haspopup="dialog" aria-label="Share"
+        data-artifact-action="share" data-tip="Share">
         <Icon name="share" /> <span>Share</span>
       </button>
-      <dialog ref={dialog} className="share-dialog" aria-labelledby={titleID}>
+      <dialog ref={setDialog} className="share-dialog" data-artifact-action="share" aria-labelledby={titleID}>
         <header className="share-dialog-heading">
           <div>
             <h2 id={titleID}>{confirmRevoke ? "Revoke public link?" : "Share page"}</h2>

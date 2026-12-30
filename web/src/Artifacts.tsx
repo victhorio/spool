@@ -145,7 +145,8 @@ export function Artifacts({ library }: { library: ReturnType<typeof useArtifactL
   function openArtifact(event: MouseEvent<HTMLAnchorElement>) {
     if (!plainClick(event)) return
     event.preventDefault()
-    navigate(event.currentTarget.href, { state: { view } })
+    const href = event.currentTarget.pathname
+    if (href !== route.url.pathname) navigate(href, { state: { view } })
     sidebar.chose()
   }
 
@@ -183,22 +184,7 @@ export function Artifacts({ library }: { library: ReturnType<typeof useArtifactL
                 </a>
                 {star(artifact, "list")}
               </div>
-              {(artifact.matching_pages.length > 0 || artifact.matching_attachments.length > 0) && (
-                <ul className="artifact-matches" aria-label={`Matches in ${artifact.title}`}>
-                  {artifact.matching_pages.map(page => (
-                    <li key={page.page_id}>
-                      <a href={artifactHref(artifact.artifact_id, page.page_id)} onClick={openArtifact}
-                        aria-current={page.page_id === selection?.page ? "page" : undefined}>{page.title}</a>
-                    </li>
-                  ))}
-                  {artifact.matching_attachments.map(file => (
-                    <li key={file.attachment_id}>
-                      <a href={attachmentHref(artifact.artifact_id, file.attachment_id)}>{file.name}</a>
-                    </li>
-                  ))}
-                  {(artifact.more_matching_pages || artifact.more_matching_attachments) && <li>More matches</li>}
-                </ul>
-              )}
+              <ArtifactMatches artifact={artifact} currentPage={selection?.page} open={openArtifact} />
             </div>
           ))}
         </>,
@@ -226,9 +212,9 @@ export function Artifacts({ library }: { library: ReturnType<typeof useArtifactL
         <ArtifactView
           key={id}
           selection={selection}
-          view={view}
           sidebar={sidebar}
           load={loadDetail}
+          openPage={openArtifact}
           onType={resolveFilter}
           favorite={artifact => star(artifact, "detail")}
           favoriteError={favoriteError?.from === "detail" && favoriteError.id === id}
@@ -236,5 +222,34 @@ export function Artifacts({ library }: { library: ReturnType<typeof useArtifactL
         />
       )}
     </Layout>
+  )
+}
+
+function ArtifactMatches({ artifact, currentPage, open }: {
+  artifact: ArtifactResult
+  currentPage?: string
+  open: (event: MouseEvent<HTMLAnchorElement>) => void
+}) {
+  const { artifact_id: id, shared_page: shared, matching_pages: matches, matching_attachments: files } = artifact
+  const pages = shared && !matches.some(page => page.page_id === shared.page_id) ? [shared, ...matches] : matches
+  if (!pages.length && !files.length) return null
+  const label = matches.length || files.length ? "Matches" : "Shared page"
+  return (
+    <ul className="artifact-matches" aria-label={`${label} in ${artifact.title}`}>
+      {pages.map(page => (
+        <li key={page.page_id}>
+          <a href={artifactHref(id, page.page_id)} onClick={open}
+            aria-current={page.page_id === currentPage ? "page" : undefined}>
+            <span>{page.title}</span>{page.page_id === shared?.page_id && <small>Shared</small>}
+          </a>
+        </li>
+      ))}
+      {files.map(file => (
+        <li key={file.attachment_id}>
+          <a href={attachmentHref(id, file.attachment_id)}>{file.name}</a>
+        </li>
+      ))}
+      {(artifact.more_matching_pages || artifact.more_matching_attachments) && <li>More matches</li>}
+    </ul>
   )
 }
