@@ -77,8 +77,15 @@ priv fn require_page_path(artifact: str, page: str) fails { ArchiveError } {
     if !valid_artifact_id(artifact) || !valid_page_id(page) { fail ArchiveError.Missing }
 }
 
-priv fn reader_page_revision(pairs: [(str, str)]) -> str fails { ArchiveError } {
-    for (name, _) in pairs { if name != "revision" { fail ArchiveError.Malformed } }
+priv fn migrated_page_id(artifact: str) -> str fails { ArchiveError } {
+    if !valid_artifact_id(artifact) { fail ArchiveError.Missing }
+    "page_${artifact[4..artifact.len()]}"
+}
+
+priv fn reader_page_revision(pairs: [(str, str)], allow_other_params: bool = false) -> str fails { ArchiveError } {
+    if !allow_other_params {
+        for (name, _) in pairs { if name != "revision" { fail ArchiveError.Malformed } }
+    }
     if optional_param(pairs, "revision")? is .Some(value) {
         let revision = page_revision(value)?
         return "$revision"
