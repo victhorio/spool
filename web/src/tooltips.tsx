@@ -16,10 +16,12 @@ export function Tooltips() {
       const anchor = event.target instanceof Element && event.target.closest<HTMLElement>("[data-tip]")
       if (!anchor || (event.relatedTarget instanceof Node && anchor.contains(event.relatedTarget))) return
       if (event.type === "focusin" && !anchor.matches(":focus-visible")) return
-      if (anchor.classList.contains("topbar-title") && anchor.scrollWidth <= anchor.clientWidth) return
+      const label = anchor.querySelector<HTMLElement>("[data-tip-label]") ??
+        (anchor.classList.contains("topbar-title") ? anchor : null)
       hide()
       timer = window.setTimeout(() => {
         if (!anchor.isConnected || !anchor.dataset.tip) return
+        if (label && label.scrollWidth <= label.clientWidth) return
         const box = anchor.getBoundingClientRect()
         tip.textContent = anchor.dataset.tip
         const shortcut = anchor.getAttribute("aria-keyshortcuts")
@@ -34,7 +36,7 @@ export function Tooltips() {
           ? box.bottom + 6 : box.top - tip.offsetHeight - 6
         tip.style.left = `${Math.max(8, Math.min(left, innerWidth - tip.offsetWidth - 8))}px`
         tip.style.top = `${Math.max(8, top)}px`
-      }, anchor.classList.contains("session-row") ? 280 : 125)
+      }, anchor.classList.contains("session-row") ? 280 : label && label !== anchor ? 220 : 125)
     }
     function leave(event: PointerEvent) {
       const anchor = event.target instanceof Element && event.target.closest("[data-tip]")

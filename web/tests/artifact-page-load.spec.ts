@@ -118,8 +118,7 @@ test("direct page summary runs in parallel with the index, and continuation keep
   await expect(heading).toBeVisible()
   await heading.evaluate(element => { element.dataset.kept = "yes" })
 
-  const more = page.getByRole("button", { name: /^Load more pages/ })
-  if (!(await more.isVisible())) await page.getByRole("button", { name: /^Artifact pages:/ }).click()
+  const more = page.getByRole("navigation", { name: "Artifact pages" }).getByRole("button", { name: /^Load more pages/ })
   const next = page.waitForResponse(response => {
     const url = new URL(response.url())
     return url.pathname === `/api${root}` && url.searchParams.has("cursor")
@@ -130,7 +129,7 @@ test("direct page summary runs in parallel with the index, and continuation keep
   await expect(heading).toHaveAttribute("data-kept", "yes")
 })
 
-test("the page picker keeps the direct page current while its summary loads", async ({ page, fixtures }) => {
+test("the folder strip keeps the direct page current while its summary loads", async ({ page, fixtures }) => {
   await page.setViewportSize({ width: 320, height: 780 })
   const id = await fixtures.create("Release handoff for the verification team")
   await fixtures.page(id, "Overview of the release handoff", "text/plain", "Overview body")
@@ -141,26 +140,24 @@ test("the page picker keeps the direct page current while its summary loads", as
     await gate.promise
     await route.continue()
   })
-  const picker = page.getByRole("button", { name: `Artifact pages: ${directPage.title}` })
   const nav = page.getByRole("navigation", { name: "Artifact pages" })
   const selected = nav.getByRole("link", { name: directPage.title })
   let before
   try {
     await page.goto(direct)
     await expect(page.getByRole("status").filter({ hasText: "Opening page…" })).toBeVisible()
-    await picker.click()
     await expect(nav.getByRole("link")).toHaveCount(2)
     await expect(selected).toHaveAttribute("aria-current", "page")
     await expect(selected).toHaveAttribute("href", direct)
     await page.evaluate(() => document.fonts.ready.then(() => undefined))
-    before = await picker.boundingBox()
+    before = await selected.boundingBox()
   } finally {
     gate.resolve()
   }
   await expect(page.getByText("Current verification body")).toBeVisible()
   await expect(nav.getByRole("link")).toHaveCount(2)
   await expect(selected).toHaveAttribute("aria-current", "page")
-  expect(await picker.boundingBox()).toEqual(before)
+  expect(await selected.boundingBox()).toEqual(before)
 })
 
 test("HTML and SVG use pinned inert source when previews are disabled", async ({ page, fixtures }) => {

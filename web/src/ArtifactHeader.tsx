@@ -4,6 +4,7 @@ import {
 } from "react"
 import { sessionHref } from "./api"
 import { artifactHref, attachmentHref, type Artifact, type ArtifactPage, type Attachment } from "./artifact"
+import { ArtifactPageTabs, type Continuation } from "./ArtifactPageTabs"
 import { ArtifactShare } from "./ArtifactShare"
 import { Icon } from "./icons"
 import type { LibraryView } from "./navigation"
@@ -11,10 +12,9 @@ import { ReaderSection } from "./sections"
 import { plainClick, Topbar, type useSidebar } from "./shell"
 import "./artifact-reader.css"
 
-type Panel = "pages" | "attachments" | "actions"
+type Panel = "attachments" | "actions"
 type Mode = "hover" | "pinned"
 type Popup = { panel: Panel; mode: Mode }
-type Continuation = { state?: "loading" | "failed"; load: () => void }
 
 const updated = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" })
 const pageKinds: Record<string, string> = { "text/html": "HTML", "text/markdown": "Markdown", "text/plain": "Plain text" }
@@ -39,53 +39,14 @@ export function ArtifactHeader({ artifact, pages, selected, currentPage, awaitin
   const expired = !!artifact.expired_at
   const mobileLibrary = sidebar.mobile && sidebar.open
   const hasPages = !expired && pages.length > 1
-  const short = hasPages && pages.length <= 3
-  const slot = useRef<HTMLDivElement>(null)
-  const heading = useRef<HTMLDivElement>(null)
-  const pageMenuList = useRef<HTMLUListElement>(null)
   const actions = useRef<HTMLDivElement>(null)
   const movedAction = useRef(false)
-  const moveFocus = useRef(false)
-  const [fits, setFits] = useState(false)
-  const inline = short && fits
-  const picker = hasPages && !inline
-  const currentTitle = selected?.title ?? pages.find(page => page.page_id === currentPage)?.title
+  const currentTitle = selected?.title ?? (pages[0]?.page_id === currentPage ? pages[0]?.title : undefined)
   const secondaryTitle = currentTitle === artifact.title ? undefined : currentTitle
-
-  useLayoutEffect(() => {
-    if (!short) return
-    const space = slot.current!
-    const row = heading.current!
-    function measure() {
-      const next = row.getBoundingClientRect().width <= space.clientWidth
-      if (next === space.hasAttribute("data-inline")) return
-      moveFocus.current = space.contains(document.activeElement)
-      setFits(next)
-    }
-    measure()
-    const observer = new ResizeObserver(measure)
-    observer.observe(space)
-    observer.observe(row)
-    return () => observer.disconnect()
-  }, [short])
-
-  useLayoutEffect(() => {
-    if (!moveFocus.current) return
-    moveFocus.current = false
-    const space = slot.current
-    const destination = inline
-      ? space?.querySelector<HTMLElement>(".artifact-inline-pages a[aria-current]") ??
-        space?.querySelector<HTMLElement>(".artifact-inline-pages a")
-      : space?.querySelector<HTMLElement>(".artifact-page-trigger")
-    destination?.focus()
-  }, [inline])
 
   useLayoutEffect(() => {
     setPopup(undefined)
   }, [route.url.pathname, target, mobileLibrary])
-  useLayoutEffect(() => {
-    if (!picker) setPopup(current => current?.panel === "pages" ? undefined : current)
-  }, [picker])
 
   const rememberFocus = useCallback((link: HTMLAnchorElement | null) => {
     if (!link) return
@@ -108,27 +69,6 @@ export function ArtifactHeader({ artifact, pages, selected, currentPage, awaitin
         return { panel, mode }
       }),
     }
-  }
-
-  function pageLinks(inPopup: boolean, close?: () => void) {
-    return pages.map(page => {
-      const current = page.page_id === currentPage
-      return (
-        <li key={page.page_id}>
-          <a href={artifactHref(id, page.page_id)} aria-current={current ? "page" : undefined}
-            className={inPopup ? "artifact-popup-row" : undefined}
-            onClick={event => {
-              if (!plainClick(event)) return
-              event.preventDefault()
-              close?.()
-              navigate(event.currentTarget.href, { state: { view } })
-            }}>
-            <span>{page.title}</span>
-            {inPopup && current && <Icon name="check" size={15} />}
-          </a>
-        </li>
-      )
-    })
   }
 
   function openSession(event: MouseEvent<HTMLAnchorElement>) {
@@ -162,50 +102,22 @@ export function ArtifactHeader({ artifact, pages, selected, currentPage, awaitin
 
   return (
     <Topbar section="artifacts" sidebar={sidebar} identity={
-      <div className="artifact-identity" ref={slot} data-inline={inline || undefined}>
-        <div className="artifact-heading-clip" data-compact={picker || undefined}>
-          <div ref={heading} className="artifact-heading" data-measure={short || undefined}>
-            <h1 className="artifact-title" title={artifact.title}>{artifact.title}</h1>
-            {short && (
-              <nav className="artifact-inline-pages" aria-label="Artifact pages" aria-hidden={!inline || undefined} inert={!inline}>
-                <ul>{pageLinks(false)}</ul>
-              </nav>
-            )}
-            {!hasPages && secondaryTitle && <span className="artifact-single-page" title={secondaryTitle}>{secondaryTitle}</span>}
-          </div>
-        </div>
-        {picker && (
-          <ArtifactDisclosure className="artifact-page-picker" label={`Artifact pages: ${currentTitle ?? artifact.title}`}
-            {...controls("pages")} trigger={<>
-              <span className="artifact-page-picker-label">
-                <span>{artifact.title}</span>
-                <strong>{currentTitle ?? "Pages"}</strong>
-              </span>
-              <Icon name="chevron" size={13} />
-            </>}>
-            {close => (
-              <nav aria-label="Artifact pages">
-                <PopupHeading name="Pages" count={continuation ? undefined : pages.length} />
-                <div className="artifact-popup-scroll">
-                  <ul ref={pageMenuList}>{pageLinks(true, close)}</ul>
-                  <LoadMore list={pageMenuList} continuation={continuation} />
-                </div>
-              </nav>
-            )}
-          </ArtifactDisclosure>
-        )}
+      <div className="artifact-identity" data-page-tabs={hasPages || undefined}>
+        <h1 className="artifact-title" title={artifact.title}>{artifact.title}</h1>
+        {hasPages
+          ? <ArtifactPageTabs artifact={id} pages={pages} currentPage={currentPage} continuation={continuation}
+              navigate={url => navigate(url, { state: { view } })} />
+          : secondaryTitle && <span className="artifact-single-page" title={secondaryTitle}>{secondaryTitle}</span>}
       </div>
     }>
       {!expired && <>
         <div className="artifact-actions" ref={actions}>
           <ArtifactDisclosure className="artifact-action-menu" label={sidebar.mobile ? "More actions" : "Artifact details"}
             {...controls("actions")} trigger={<Icon name={sidebar.mobile ? "more" : "info"} size={sidebar.mobile ? 19 : 17} />}>
-            {() => (
-              <>
-                {metadata}
-                {sidebar.mobile && (artifact.session || selected) && <div className="artifact-popup-scroll">{secondaryLinks}</div>}
-              </>
-            )}
+            <>
+              {metadata}
+              {sidebar.mobile && (artifact.session || selected) && <div className="artifact-popup-scroll">{secondaryLinks}</div>}
+            </>
           </ArtifactDisclosure>
           {!sidebar.mobile && secondaryLinks}
           {!sidebar.mobile && awaitingPage && <span className="icon-button artifact-action-space" />}
@@ -213,7 +125,7 @@ export function ArtifactHeader({ artifact, pages, selected, currentPage, awaitin
           {artifact.attachments.length > 0 && (
             <ArtifactDisclosure className="artifact-files" label="Attachments" hover {...controls("attachments")}
               trigger={<Icon name="paperclip" size={20} />}>
-            {() => <Attachments artifact={id} files={artifact.attachments} continuation={continuation} />}
+              <Attachments artifact={id} files={artifact.attachments} continuation={continuation} />
             </ArtifactDisclosure>
           )}
           {sharing && (selected
@@ -230,7 +142,7 @@ function ArtifactDisclosure({ className, label, trigger, children, mode, change,
   className: string
   label: string
   trigger: ReactNode
-  children: (close: () => void) => ReactNode
+  children: ReactNode
   mode?: Mode
   change: (mode?: Mode) => void
   hover?: boolean
@@ -302,9 +214,9 @@ function ArtifactDisclosure({ className, label, trigger, children, mode, change,
           if (!root.current?.matches(":focus-within")) change()
         }, 220)
       } : undefined}>
-      <button className={className === "artifact-page-picker" ? "artifact-page-trigger" : "icon-button"}
+      <button className="icon-button"
         ref={button} aria-label={label} aria-expanded={!!mode} aria-controls={mode ? id : undefined}
-        data-tip={!mode && className !== "artifact-page-picker" ? label : undefined}
+        data-tip={!mode ? label : undefined}
         onPointerMove={hover ? event => {
           // Returning straight from an iframe may not fire another pointerenter.
           if (event.pointerType === "mouse") preview()
@@ -315,7 +227,7 @@ function ArtifactDisclosure({ className, label, trigger, children, mode, change,
           button.current?.focus()
           change(mode === "pinned" ? undefined : "pinned")
         }}>{trigger}</button>
-      {mode && <div id={id} className="artifact-popup">{children(closeAndFocus)}</div>}
+      {mode && <div id={id} className="artifact-popup">{children}</div>}
     </div>
   )
 }

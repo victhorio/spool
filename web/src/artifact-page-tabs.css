@@ -1,0 +1,164 @@
+@property --shelf-progress {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 1;
+}
+.artifact-page-tabs {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+}
+.artifact-tab-rail {
+  contain: layout paint;
+  height: 100%;
+  overflow: auto hidden;
+  overscroll-behavior-inline: contain;
+  scrollbar-width: none;
+}
+.artifact-page-tabs[data-scroll-gutter] .artifact-tab-rail { margin-inline: 24px; }
+.artifact-page-tabs ol {
+  display: flex;
+  position: relative;
+  isolation: isolate;
+  width: max-content;
+  min-width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0 12px;
+  list-style: none;
+  overflow: clip;
+}
+.artifact-page-tabs ol:not([data-measured]) { visibility: hidden; }
+.artifact-page-tab {
+  container-type: inline-size;
+  position: relative;
+  flex: none;
+  width: var(--to-width);
+  width: calc(var(--from-width) + (var(--to-width) - var(--from-width)) * var(--shelf-progress, 1));
+}
+.artifact-page-tab a {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  height: 100%;
+  padding: 0 clamp(6px, 31cqi - 11px, 18px) 7px;
+  color: var(--ink);
+  font-size: var(--small);
+  font-weight: 550;
+  text-decoration: none;
+  white-space: nowrap;
+  user-select: none;
+}
+.artifact-tab-face, .artifact-tab-title, .artifact-tab-index {
+  pointer-events: none;
+  transition: transform 175ms cubic-bezier(.23, .8, .27, 1);
+  transform: translateY(min(var(--selected-lift, 0px), var(--lift, 0px)));
+}
+.artifact-tab-face {
+  position: absolute;
+  z-index: -1;
+  inset: 13px -15px -9px -13px;
+  transform: translate(var(--spread, 0px), min(var(--selected-lift, 0px), var(--lift, 0px)));
+  --folder: shape(from 0 100%,
+    curve to 8px calc(100% - 11px) with 5px 100% / 7px calc(100% - 5px),
+    line to 10px 10px, curve to 19px 0 with 11px 4px / 14px 0,
+    hline to calc(100% - 26px), curve to calc(100% - 16px) 8px with calc(100% - 21px) 0 / calc(100% - 18px) 3px,
+    line to calc(100% - 7px) calc(100% - 8px),
+    curve to 100% 100% with calc(100% - 5px) calc(100% - 2px) / calc(100% - 3px) 100%, close);
+  border-radius: 11px 12px 0 0;
+  clip-path: var(--folder);
+  background: var(--tab-edge, #bdc6d4);
+}
+.artifact-tab-face::before {
+  content: "";
+  position: absolute;
+  inset: 1px 1px 0;
+  border-radius: inherit;
+  clip-path: var(--folder);
+  background: var(--tab-fill, #f4f6fa);
+}
+.artifact-tab-title {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.artifact-tab-index { display: none; }
+@container (width < 52px) {
+  .artifact-page-tab a { justify-content: center; padding-inline: 4px; }
+  .artifact-tab-title { position: absolute; width: 0; }
+  .artifact-tab-index {
+    display: block;
+    color: #454f60;
+    font: 600 .6875rem/1.65 var(--mono);
+  }
+}
+@media (pointer: coarse) {
+  .artifact-page-tab a { padding-inline: clamp(6px, 20cqi - 9px, 11px); }
+}
+.artifact-page-tab:has(a[aria-current]) {
+  z-index: 2;
+  --selected-lift: -3px;
+  --tab-edge: color-mix(in srgb, var(--cyan), #aab8c5 52%);
+  --tab-fill: linear-gradient(#e8f8fc, #f5fcfd);
+}
+.artifact-page-tab[data-wave="-2"], .artifact-page-tab[data-wave="2"] { --lift: -2px; }
+.artifact-page-tab[data-wave="-1"] { --lift: -5px; --spread: -3px; }
+.artifact-page-tab[data-wave="1"] { --lift: -5px; --spread: 3px; }
+.artifact-page-tab[data-wave="0"] { z-index: 3; --lift: -8px; }
+.artifact-page-tab[data-wave="0"]:not(:has(a[aria-current])) {
+  --tab-edge: color-mix(in srgb, var(--pink), #c4aebc 43%);
+  --tab-fill: #fff8fb;
+}
+.artifact-page-tab:has(a:focus-visible) { z-index: 4; }
+.artifact-page-tab a:focus-visible {
+  outline-offset: -3px;
+  border-radius: 5px;
+}
+.artifact-tabs-more {
+  flex: 0 0 47px;
+  display: grid;
+  place-items: center;
+  padding-inline-start: 13px;
+}
+.artifact-tabs-more button, .artifact-tab-scroll {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  color: var(--muted);
+  padding: 0;
+}
+.artifact-tabs-more button { height: 36px; border-radius: 5px; }
+.artifact-tabs-more button:hover { background: var(--block); }
+.artifact-tabs-more button[aria-disabled="true"] { cursor: wait; opacity: .55; }
+.artifact-tabs-error {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.artifact-tab-scroll {
+  position: absolute;
+  inset-block: 0;
+  width: 24px;
+  background: var(--paper);
+  z-index: 4;
+}
+.artifact-tab-scroll[data-side="before"] {
+  inset-inline-start: 0;
+  box-shadow: 4px 0 6px -4px var(--paper);
+}
+.artifact-tab-scroll[data-side="after"] {
+  inset-inline-end: 0;
+  box-shadow: -4px 0 6px -4px var(--paper);
+}
+.artifact-tab-scroll[data-side="before"] svg { rotate: 90deg; }
+.artifact-tab-scroll[data-side="after"] svg { rotate: -90deg; }
+.artifact-tab-scroll[aria-disabled="true"]:not(:focus-visible) { visibility: hidden; }
+.artifact-tab-scroll:focus-visible { outline-offset: -3px; }
+@media (prefers-reduced-motion: reduce) {
+  .artifact-page-tab { width: var(--to-width); }
+  .artifact-tab-face, .artifact-tab-title, .artifact-tab-index { transform: none; transition: none; }
+}
