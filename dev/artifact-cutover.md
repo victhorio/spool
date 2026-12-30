@@ -16,6 +16,8 @@ bun --no-env-file scripts/artifact-cutover.ts prepare \
 
 Use `--user ROLE` if the local database role differs from the current account. `--output` must be a new absolute directory in an owner-only parent outside the checkout. Only counts and fixed diagnostic codes go to standard output. Reconcile the counts with [`artifact-upgrade-inventory.sql`](artifact-upgrade-inventory.sql). For an unexpected code or count, stop. Do not change the staged rows manually. `changed_html_with_style_or_script` flags active content for review: the tool checks exact URL spans and keeps the other source bytes, but does not execute or validate arbitrary scripts or styles.
 
+`residual_mentions` counts source ranges that still mention an image also converted in the same HTML page. Text, comments, descriptive attributes, and ordinary reader links stay byte-for-byte. Mentions in scripts, styles, resource attributes, and unknown contexts remain a blocker. The diagnostic contains counts by context only.
+
 `prepare` creates an owner-only directory containing:
 
 - `manifest.json`: The exact UTF-8 body, with no trailing newline. It seals the full legacy reference index and snapshot fields for every live text and image row. Only changed text appears as a replacement. Only images with embedded references need payload digests; explicit bindings copy the original PNG or WebP bytes into the referring artifact.

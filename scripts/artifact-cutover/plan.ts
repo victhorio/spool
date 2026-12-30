@@ -4,6 +4,7 @@ import { html, parse, serialize, type DefaultTreeAdapterTypes } from "parse5"
 import { parseArtifactTree } from "../artifact-html-tree"
 import { referenceNames, renderHtml, renderMarkdown } from "../artifact-references"
 import type { LegacyHtml } from "./legacy-html"
+import { inspectResidualHtml } from "./residual-html"
 
 export type DocumentRow = {
   document_id: string
@@ -65,7 +66,7 @@ function decodedText(text: string) {
     Buffer.from(run.replaceAll("%", ""), "hex").toString())
 }
 
-function collectImageMentions(decoded: string, images: Map<string, ImageRow>) {
+function collectImageMentions(decoded: string, images: { has(id: string): boolean }) {
   const mentions = new Set<string>()
   // Find overlapping IDs as well as bare or URL-embedded mentions.
   for (let at = decoded.indexOf("art_"); at >= 0; at = decoded.indexOf("art_", at + 4)) {
@@ -191,7 +192,14 @@ function markdownEdits(doc: DocumentRow, approved: Map<string, string>, reader: 
   return edits
 }
 
-function rewriteDocument(doc: DocumentRow, edges: Map<string, Edge>, images: Map<string, ImageRow>, origins: Origins, legacyHtml: LegacyHtml) {
+function rewriteDocument(
+  doc: DocumentRow,
+  edges: Map<string, Edge>,
+  images: Map<string, ImageRow>,
+  origins: Origins,
+  legacyHtml: LegacyHtml,
+  countResidual: (category: string) => void,
+) {
   const names = new Map<string, string>()
   for (const edge of edges.values()) {
     if (!edge.embedded) continue
@@ -218,8 +226,13 @@ function rewriteDocument(doc: DocumentRow, edges: Map<string, Edge>, images: Map
     : markdownEdits(doc, names, origins.reader)
   const touched = new Set(edits.map(edit => edit.id))
   requireProof(touched.size === names.size && [...names.keys()].every(id => touched.has(id)), "missing_destination")
-  const residual = collectImageMentions(decodedText(sourceWithEdits(doc.text, edits, () => "")), images)
-  requireProof(![...touched].some(id => residual.has(id)), "unclassified_destination")
+  const residual = sourceWithEdits(doc.text, edits, () => proof("converted"))
+  const hasMention = (part: string) => collectImageMentions(decodedText(part), touched).size !== 0
+  if (hasMention(residual)) {
+    if (doc.old_media_type === "text/markdown") countResidual("markdown")
+    requireProof(doc.old_media_type === "text/html" &&
+      inspectResidualHtml(residual, [origins.reader, origins.shareReader], hasMention, countResidual), "unclassified_destination")
+  }
   const text = sourceWithEdits(doc.text, edits, id => names.get(id)!)
   requireProof(Buffer.byteLength(text) <= limit, "page_size_limit")
   const resolved = new Set(referenceNames(text, doc.old_media_type))
@@ -264,6 +277,8 @@ export function plan(snapshot: Snapshot, origins: Origins, legacyHtml: LegacyHtm
     public_documents: 0, public_embeds: 0, public_anchors: 0,
     live_other_raw_mentions: 0, missing_raw_mentions: 0, changed_html_with_style_or_script: 0,
   }
+  const residualMentions: Record<string, number> = {}
+  const countResidual = (category: string) => { residualMentions[category] = (residualMentions[category] ?? 0) + 1 }
   const originals: Pick<DocumentRow, "document_id" | "old_revision" | "old_sha256" | "text">[] = []
   const bindings: Binding[] = []
   const documents = snapshot.documents.map(({ text, ...doc }) => {
@@ -279,7 +294,7 @@ export function plan(snapshot: Snapshot, origins: Origins, legacyHtml: LegacyHtm
       requireProof(sha256(text) === doc.old_sha256, "text_fingerprint")
       const mentions = collectImageMentions(decodedText(text), images)
       requireProof(![...mentions].some(id => id !== doc.document_id && !indexed.has(id)), "unindexed_live_image_mention")
-      const result = rewriteDocument({ ...doc, text }, indexed, images, origins, legacyHtml)
+      const result = rewriteDocument({ ...doc, text }, indexed, images, origins, legacyHtml, countResidual)
       new_text = result.text
       if (new_text !== null) {
         const { document_id, old_revision, old_sha256 } = doc
@@ -305,6 +320,6 @@ export function plan(snapshot: Snapshot, origins: Origins, legacyHtml: LegacyHtm
   })
   return {
     manifest: { version: 1, legacy_origins: origins, references_sha256: snapshot.references_sha256, documents, bindings, images: snapshot.images },
-    originals, counts, errors,
+    originals, counts: { ...counts, residual_mentions: residualMentions }, errors,
   }
 }

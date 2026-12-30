@@ -110,7 +110,7 @@ assert.deepEqual(converted.errors, {})
 assert.deepEqual(converted.counts, {
   text_rows: 17, image_rows: 105, changed: 16, bindings: 87, html_bindings: 77, markdown_bindings: 10,
   cross_source: 5, nonembedded_pairs: 18, public_documents: 3, public_embeds: 20, public_anchors: 18,
-  live_other_raw_mentions: 22, missing_raw_mentions: 16, changed_html_with_style_or_script: 13,
+  live_other_raw_mentions: 22, missing_raw_mentions: 16, changed_html_with_style_or_script: 13, residual_mentions: {},
 })
 const rewritten = converted.manifest.documents.map(doc => doc.new_text ?? "").join("\n")
 for (const literal of unchanged) assert(rewritten.includes(literal))
@@ -134,7 +134,16 @@ const result = single(download)
 assert.deepEqual(result.errors, {})
 assert(result.manifest.documents[0]?.new_text?.includes(`href="${pic.image_id}.png?v=2&amp;other=3#image"`))
 assert.equal(result.counts.public_anchors, 1)
-assert.deepEqual(single(`<img src="${raw}"><script>const raw="${raw}"</script>`).errors, { unclassified_destination: 1 })
+const active = single(`<img src="${raw}"><script>const raw="${raw}"</script><b style="background:url(${raw})">x</b>`)
+assert.deepEqual(active.errors, { unclassified_destination: 1 })
+assert.deepEqual(active.counts.residual_mentions, { style: 1, script: 1 })
+const inert = `<p id="${pic.image_id}">${raw}</p><!-- ${raw} --><a href="/artifacts/${pic.image_id}">Standalone</a>`
+const withMentions = single(`<img src="${raw}">${inert}`)
+assert.deepEqual(withMentions.errors, {})
+assert(withMentions.manifest.documents[0]?.new_text?.endsWith(inert))
+assert.deepEqual(withMentions.counts.residual_mentions, { reader_anchor: 1, comment: 1, descriptive_attribute: 1, text: 1 })
+assert.deepEqual(single(`<img src="${raw}"><template><img src="${raw.replace("art_", "%61rt_")}"></template>`).counts.residual_mentions,
+  { template_or_noscript: 1 })
 assert.deepEqual(single(`<base href="${reader}/"><img src="${reader}${raw}">`).errors, { new_renderer_did_not_bind: 1 })
 assert.deepEqual(single(`<img src="${reader}${raw}">`, html, share, true, { ...origins, shareReader: "" }).errors, { public_image_scope_differs: 1 })
 assert.deepEqual(single(`<img src="${raw}">`, html, share, false).errors, { public_image_scope_differs: 1 })
