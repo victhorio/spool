@@ -21,6 +21,7 @@ type ReaderArtifact = Artifact & {
   source_label: string
   favorite: boolean
   has_public_link: boolean
+  shared_page?: { page_id: string; title: string }
 }
 type Listing<T> = { artifacts: T[]; next_cursor: string | null }
 
@@ -121,7 +122,7 @@ try {
   assert.equal(summary.more_matching_pages, true)
   assert.equal(summary.more_matching_attachments, true)
   assert.equal(matched.artifacts[0]!.more_matching_attachments, undefined)
-  assert.ok(!("favorite" in summary) && !("default_page" in summary) && !("source_label" in summary))
+  assert.ok(!("favorite" in summary) && !("default_page" in summary) && !("source_label" in summary) && !("shared_page" in summary))
   assert.deepEqual(ids((await find({ query: "CAFÉ" })).artifacts), [fileOnly])
   assert.deepEqual(ids((await find({ query: "literal _" })).artifacts), [grouped])
   assert.deepEqual(ids((await find({ query: "100%" })).artifacts), [])
@@ -154,6 +155,7 @@ try {
   assert.equal(filtered[0]!.more_matching_pages, undefined)
   assert.equal(filtered[0]!.source_label, "Artifact fixture")
   assert.equal(filtered[0]!.has_public_link, true)
+  assert.deepEqual(filtered[0]!.shared_page, { page_id: id("page", "a", "b"), title: "Quartz notes" })
   assert.ok(!JSON.stringify(filtered).includes("share_token"))
   assert.deepEqual(ids((await browse({ view: "shared" })).artifacts), [grouped])
 
@@ -164,6 +166,8 @@ try {
   const [starred] = (await browse({ view: "favorites", q: "quartz" })).artifacts
   assert.equal(starred?.artifact_id, grouped)
   assert.equal(starred.favorite, true)
+  assert.equal(starred.has_public_link, true)
+  assert.equal(starred.shared_page, undefined)
   assert.equal(starred.updated_at, summary.updated_at)
   await request(`/api/artifacts/${grouped}/open`, reader, 204, { method: "POST" })
   await favorite(grouped, false)
@@ -172,6 +176,16 @@ try {
   assert.equal(await stack.sql(`SELECT (last_opened_at IS NOT NULL)::text FROM artifact_owner WHERE artifact_id='${grouped}'`), "true")
   await stack.sql(`UPDATE artifact_pages SET share_token=NULL WHERE artifact_id='${grouped}'`)
   assert.deepEqual((await browse({ view: "shared" })).artifacts, [])
+  await stack.sql(`
+    INSERT INTO artifact_pages(id,artifact_id,title,media_type,size,text_content,share_token)
+    SELECT 'page_aaaaaa'||translate(lpad((20-i)::text,6,'0'),'0123456789','abcdefghij'),
+           '${grouped}','Extra page '||i,'text/plain',1,'x',CASE WHEN i>=13 THEN gen_random_uuid() END
+    FROM generate_series(1,14) i ORDER BY i;
+  `)
+  const [shared] = (await browse({ view: "shared" })).artifacts
+  assert.equal(shared?.artifact_id, grouped)
+  assert.deepEqual(shared.shared_page, { page_id: "page_aaaaaaaaaaah", title: "Extra page 13" })
+  await stack.sql(`DELETE FROM artifact_pages WHERE artifact_id='${grouped}' AND title LIKE 'Extra page %'`)
 
   const imageOnly = "art_hhhhhhhhhhhh"
   const irrelevant = "art_iiiiiiiiiiii"

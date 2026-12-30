@@ -107,13 +107,18 @@ priv fn artifact_list(pairs: [(str, str)], reader: bool) -> str
 
 priv fn artifact_list_rows(request: ArtifactListRequest, terms: [str], reader: bool) -> u64
     needs { Native, Database } fails { ArchiveError, std.Malformed } {
-    let shared = "EXISTS (SELECT 1 FROM artifact_pages s WHERE s.artifact_id=a.id AND s.share_token IS NOT NULL)"
+    let shared_pages = "FROM artifact_pages s WHERE s.artifact_id=a.id AND s.share_token IS NOT NULL"
+    let shared_columns = if request.view == "shared" { ", shared.id AS shared_id, shared.title AS shared_title" } else { "" }
     let view = match request.view {
-        "recent" => "",
+        "recent" | "shared" => "",
         "favorites" => " AND EXISTS (SELECT 1 FROM artifact_owner o WHERE o.artifact_id=a.id AND o.favorite)",
-        "shared" => " AND $shared",
         _ => fail ArchiveError.Malformed,
     }
+    let shared_join = if request.view == "shared" { """
+        JOIN LATERAL (
+            SELECT s.id,s.title $shared_pages ORDER BY s.position LIMIT 1
+        ) shared ON true
+        """ } else { "" }
     let kind = match request.kind {
         "" => "",
         "html" => " AND p.media_type='text/html'",
@@ -181,10 +186,15 @@ priv fn artifact_list_rows(request: ArtifactListRequest, terms: [str], reader: b
             'more_matching_attachments',nullif(files.more,false)
             """
     }
-    let owner_columns = if reader { """
-        , 'source_label',src.label, 'favorite',coalesce(owner.favorite,false), 'has_public_link',$shared,
+    let owner_columns = if reader {
+        let sharing = if request.view == "shared" {
+            "'has_public_link',true,'shared_page',jsonb_build_object('page_id',a.shared_id,'title',a.shared_title)"
+        } else { "'has_public_link',EXISTS (SELECT 1 $shared_pages)" }
+        """
+        , 'source_label',src.label, 'favorite',coalesce(owner.favorite,false), $sharing,
         'default_page',jsonb_build_object('page_id',entry.id,'type',entry.media_type)
-        """ } else { "" }
+        """
+    } else { "" }
     let owner_joins = if reader { """
         JOIN sources src ON src.id=a.source_id
         LEFT JOIN artifact_owner owner ON owner.artifact_id=a.id
@@ -195,8 +205,8 @@ priv fn artifact_list_rows(request: ArtifactListRequest, terms: [str], reader: b
     let timestamp = timestamp_sql("a.updated_at")
     query("""
         WITH selected AS (
-            SELECT a.id,a.title,a.source_id,a.created_at,a.updated_at
-            FROM live_artifacts a $candidates
+            SELECT a.id,a.title,a.source_id,a.created_at,a.updated_at $shared_columns
+            FROM live_artifacts a $candidates $shared_join
             WHERE a.published_at IS NOT NULL AND (a.updated_at,a.id)<($2::timestamptz,$3)$view$has_kind
             ORDER BY a.updated_at DESC,a.id DESC LIMIT $1::int
         )
