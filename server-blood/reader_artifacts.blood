@@ -1,10 +1,10 @@
 namespace spool_archive
 
-priv fn reader_artifact_index(id: str, pairs: [(str, str)], sharing: bool) -> str
+priv fn reader_artifact_index(id: str, pairs: [(str, str)], sharing: bool, preview: bool) -> str
     needs { Native, Database } fails { ArchiveError, std.Malformed } {
     for (name, _) in pairs { if name != "cursor" { fail ArchiveError.Malformed } }
     let artifact = artifact_index(id, "", optional_param(pairs, "cursor")?)?
-    "{\"artifact\":$artifact,\"sharing\":$sharing}"
+    "{\"artifact\":$artifact,\"sharing\":$sharing,\"preview\":$preview}"
 }
 
 priv fn reader_page_summary(artifact: str, page: str) -> str

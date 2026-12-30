@@ -19,11 +19,12 @@ type Continuation = { state?: "loading" | "failed"; load: () => void }
 const updated = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" })
 const pageKinds: Record<string, string> = { "text/html": "HTML", "text/markdown": "Markdown", "text/plain": "Plain text" }
 
-export function ArtifactHeader({ artifact, pages, selected, currentPage, view, sidebar, continuation, favorite, favoriteError, sharing, onShare }: {
+export function ArtifactHeader({ artifact, pages, selected, currentPage, awaitingPage, view, sidebar, continuation, favorite, favoriteError, sharing, onShare }: {
   artifact: Artifact
   pages: ArtifactPage[]
   selected?: ArtifactPage
   currentPage?: string
+  awaitingPage: boolean
   view: LibraryView
   sidebar: ReturnType<typeof useSidebar>
   continuation?: Continuation
@@ -48,7 +49,8 @@ export function ArtifactHeader({ artifact, pages, selected, currentPage, view, s
   const [fits, setFits] = useState(false)
   const inline = short && fits
   const picker = hasPages && !inline
-  const secondaryTitle = selected?.title === artifact.title ? undefined : selected?.title
+  const currentTitle = selected?.title ?? pages.find(page => page.page_id === currentPage)?.title
+  const secondaryTitle = currentTitle === artifact.title ? undefined : currentTitle
 
   useLayoutEffect(() => {
     if (!short) return
@@ -173,11 +175,11 @@ export function ArtifactHeader({ artifact, pages, selected, currentPage, view, s
           </div>
         </div>
         {picker && (
-          <ArtifactDisclosure className="artifact-page-picker" label={`Artifact pages: ${selected?.title ?? artifact.title}`}
+          <ArtifactDisclosure className="artifact-page-picker" label={`Artifact pages: ${currentTitle ?? artifact.title}`}
             {...controls("pages")} trigger={<>
               <span className="artifact-page-picker-label">
                 <span>{artifact.title}</span>
-                <strong>{selected?.title ?? "Pages"}</strong>
+                <strong>{currentTitle ?? "Pages"}</strong>
               </span>
               <Icon name="chevron" size={13} />
             </>}>
@@ -206,6 +208,7 @@ export function ArtifactHeader({ artifact, pages, selected, currentPage, view, s
             )}
           </ArtifactDisclosure>
           {!sidebar.mobile && secondaryLinks}
+          {!sidebar.mobile && awaitingPage && <span className="icon-button artifact-action-space" />}
           {favorite}
           {artifact.attachments.length > 0 && (
             <ArtifactDisclosure className="artifact-files" label="Attachments" hover {...controls("attachments")}
@@ -213,7 +216,9 @@ export function ArtifactHeader({ artifact, pages, selected, currentPage, view, s
             {() => <Attachments artifact={id} files={artifact.attachments} continuation={continuation} />}
             </ArtifactDisclosure>
           )}
-          {selected && sharing && <ArtifactShare key={selected.page_id} artifact={id} page={selected} onChange={onShare} />}
+          {sharing && (selected
+            ? <ArtifactShare key={selected.page_id} artifact={id} page={selected} onChange={onShare} />
+            : awaitingPage && <span className="share-control artifact-action-space"><Icon name="share" /><span>Share</span></span>)}
         </div>
         {favoriteError && <p className="artifact-action-error" role="alert">Couldn’t save favorite. Try again.</p>}
       </>}

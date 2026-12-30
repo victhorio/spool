@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react"
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react"
 import { ArchiveError, read, readText, request, sessionHref } from "./api"
 import { artifactHref, type Artifact, type ArtifactPage, type ArtifactSelection } from "./artifact"
 import { ArtifactHeader } from "./ArtifactHeader"
@@ -7,7 +7,10 @@ import type { LibraryView } from "./navigation"
 import { useSectionReady } from "./sections"
 import { Topbar, type useSidebar } from "./shell"
 
-export type ArtifactDetail = { artifact: Artifact; sharing: boolean }
+export type ArtifactDetail = { artifact: Artifact; sharing: boolean; preview: boolean }
+
+type PageRequest = { pageID: string | undefined }
+type PageSelection = { request: PageRequest } & ({ page: ArtifactPage } | { error: string })
 
 const dateTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" })
 const renderLimit = 2 * 1024 * 1024
@@ -26,33 +29,39 @@ export function ArtifactView({ selection, view, sidebar, load, onType, favorite,
   const lifetime = useRef<AbortController>(null)
   const visited = useRef(false)
   const typeResolved = useRef(false)
-  const previousPage = useRef(pageID)
   const [detail, setDetail] = useState<ArtifactDetail>()
   const [error, setError] = useState("")
   const [attempt, setAttempt] = useState(0)
   const [more, setMore] = useState<"loading" | "failed">()
-  const [direct, setDirect] = useState<{ id: string; page?: ArtifactPage; error?: string }>()
-  const list = detail?.artifact
-  const listed = pageID ? list?.pages.find(page => page.page_id === pageID) : list?.pages[0]
-  const selected = listed ?? (direct?.id === pageID ? direct?.page : undefined)
-  const pageError = !listed && direct?.id === pageID ? direct?.error : undefined
-  const displayed = !sidebar.mobile || !sidebar.open
-  const empty = !!list && !selected && !pageID
-  useSectionReady(displayed && (!!error || !!pageError || empty || !!list?.expired_at))
+  const [pageRequest, setPageRequest] = useState<PageRequest>({ pageID })
+  const [direct, setDirect] = useState<PageSelection>()
 
-  const refresh = useCallback(() => {
+  function refreshIndex() {
     setDetail(undefined)
-    setDirect(undefined)
     setError("")
     setMore(undefined)
     setAttempt(current => current + 1)
-  }, [])
+  }
 
-  useLayoutEffect(() => {
-    // The root always opens the latest first surviving page.
-    if (previousPage.current && !pageID) refresh()
-    previousPage.current = pageID
-  }, [pageID, refresh])
+  if (pageRequest.pageID !== pageID) {
+    setPageRequest({ pageID })
+    // Back to the root must resolve the current first page before mounting its body.
+    if (!pageID) refreshIndex()
+  }
+
+  function refreshPage() {
+    if (pageID) setPageRequest({ pageID })
+    else refreshIndex()
+  }
+
+  const list = detail?.artifact
+  const current = direct?.request === pageRequest ? direct : undefined
+  const directPage = current && "page" in current ? current.page : undefined
+  const selected = pageID ? directPage : list?.pages[0]
+  const pageError = current && "error" in current ? current.error : undefined
+  const displayed = !sidebar.mobile || !sidebar.open
+  const empty = !!list && !selected && !pageID
+  useSectionReady(displayed && (!!error || !!pageError || empty || !!list?.expired_at))
 
   useEffect(() => {
     const controller = new AbortController()
@@ -69,21 +78,20 @@ export function ArtifactView({ selection, view, sidebar, load, onType, favorite,
     return () => controller.abort()
   }, [id, load, attempt])
 
-  const needsPage = !!list && !list.expired_at && !!pageID && !listed
   useEffect(() => {
-    if (!needsPage || !pageID) return
+    if (!pageRequest.pageID) return
     const controller = new AbortController()
-    void read<ArtifactPage>(`/api${artifactHref(id, pageID)}`, controller.signal).then(
-      page => { if (!controller.signal.aborted) setDirect({ id: pageID, page }) },
+    void read<ArtifactPage>(`/api${artifactHref(id, pageRequest.pageID)}`, controller.signal).then(
+      page => { if (!controller.signal.aborted) setDirect({ request: pageRequest, page }) },
       (failure: unknown) => {
         if (controller.signal.aborted) return
-        setDirect({ id: pageID, error: failure instanceof ArchiveError && failure.status === 404
+        setDirect({ request: pageRequest, error: failure instanceof ArchiveError && failure.status === 404
           ? "This page is no longer in the artifact."
           : "Couldn’t load this page." })
       },
     )
     return () => controller.abort()
-  }, [id, pageID, needsPage, attempt])
+  }, [id, pageRequest])
 
   const initialType = selected?.type
   const unavailable = !!error || !!pageError || empty || !!list?.expired_at
@@ -120,17 +128,23 @@ export function ArtifactView({ selection, view, sidebar, load, onType, favorite,
   if (!list) {
     return <>
       <Topbar section="artifacts" sidebar={sidebar} />
-      <PageScroll>{error ? <PageError retry={refresh}>{error}</PageError>
+      <PageScroll>{error ? <PageError retry={refreshIndex}>{error}</PageError>
         : <p className="loading-note" role="status">Opening artifact…</p>}</PageScroll>
     </>
   }
 
-  const pages = selected && !listed ? [...list.pages, selected] : list.pages
+  let pages = list.pages
+  if (selected && pageID) {
+    pages = pages.some(page => page.page_id === selected.page_id)
+      ? pages.map(page => page.page_id === selected.page_id ? selected : page)
+      : [...pages, selected]
+  }
   const session = list.session ? sessionHref(list.session) : undefined
   const expired = list.expired_at
   return (
     <article className="artifact" aria-label="Artifact">
       <ArtifactHeader artifact={list} pages={pages} selected={selected} currentPage={pageID ?? list.pages[0]?.page_id} view={view} sidebar={sidebar}
+        awaitingPage={!!pageID && !selected && !pageError}
         continuation={list.next_cursor ? { state: more, load: () => void loadMore() } : undefined}
         favorite={!expired && favorite(list)} favoriteError={favoriteError} sharing={detail?.sharing ?? false} onShare={onShare} />
       {expired ? (
@@ -147,9 +161,9 @@ export function ArtifactView({ selection, view, sidebar, load, onType, favorite,
         </PageScroll>
       ) : selected ? (
         <PageBody key={`${selected.page_id}:${selected.revision}`} artifact={id} page={selected}
-          refresh={refresh} displayed={displayed} visited={visited} />
+          previewEnabled={detail.preview} refresh={refreshPage} displayed={displayed} visited={visited} />
       ) : (
-        <PageScroll>{pageError ? <PageError retry={refresh}>{pageError}</PageError>
+        <PageScroll>{pageError ? <PageError retry={refreshPage}>{pageError}</PageError>
           : pageID ? <p className="loading-note" role="status">Opening page…</p>
             : <p className="loading-note">This artifact has no pages.</p>}</PageScroll>
       )}
@@ -172,30 +186,33 @@ function PageError({ children, retry }: { children: ReactNode; retry: () => void
 
 type PageLoad =
   | { kind: "loading" }
-  | { kind: "frame"; url: string; ready: boolean }
+  | { kind: "frame"; url: string; state: "loading" | "unconfirmed" | "ready" }
   | { kind: "ready"; text: string }
   | { kind: "error"; refresh: boolean }
 
-function PageBody({ artifact, page, displayed, visited, refresh }: {
+function PageBody({ artifact, page, previewEnabled, displayed, visited, refresh }: {
   artifact: string
   page: ArtifactPage
+  previewEnabled: boolean
   displayed: boolean
   visited: RefObject<boolean>
   refresh: () => void
 }) {
   const path = artifactHref(artifact, page.page_id)
-  const raw = `${path}/content`
   const version = `?revision=${page.revision}`
-  const html = page.type === "text/html"
+  const raw = `${path}/content${version}`
+  const html = page.type === "text/html" && previewEnabled
   const markdown = page.type === "text/markdown"
-  const text = page.type === "text/plain"
+  const text = page.type === "text/plain" ||
+    !previewEnabled && (page.type === "text/html" || page.type === "image/svg+xml")
   const large = (markdown || text) && page.size > renderLimit
   const [load, setLoad] = useState<PageLoad>({ kind: "loading" })
   const [attempt, setAttempt] = useState(0)
   const frame = useRef<HTMLIFrameElement>(null)
   const preview = load.kind === "frame" ? load.url : undefined
-  const ready = large || load.kind === "ready" || load.kind === "frame" && load.ready
-  const shown = useSectionReady(displayed && (ready || load.kind === "error"))
+  const ready = load.kind === "ready" || load.kind === "frame" && load.state === "ready"
+  const settled = large || ready || load.kind === "error" || load.kind === "frame" && load.state === "unconfirmed"
+  const shown = useSectionReady(displayed && settled)
   useArtifactVisit(artifact, ready, displayed && shown, visited)
 
   useEffect(() => {
@@ -205,11 +222,11 @@ function PageBody({ artifact, page, displayed, visited, refresh }: {
     const response = html
       ? request(`/api${path}/preview${version}`, { signal, method: "POST" })
         .then(async response => ((await response.json()) as { url: string }).url)
-      : readText(markdown ? `/api${path}/render${version}` : raw + version, signal)
+      : readText(markdown ? `/api${path}/render${version}` : raw, signal)
     void response.then(
       value => {
         if (signal.aborted) return
-        setLoad(html ? { kind: "frame", url: value, ready: false } : { kind: "ready", text: value })
+        setLoad(html ? { kind: "frame", url: value, state: "loading" } : { kind: "ready", text: value })
       },
       (failure: unknown) => {
         if (!signal.aborted) setLoad({ kind: "error", refresh: failure instanceof ArchiveError && failure.status === 404 })
@@ -222,25 +239,19 @@ function PageBody({ artifact, page, displayed, visited, refresh }: {
     const node = frame.current
     if (!preview || !node) return
     const pathname = new URL(preview).pathname
-    let timer: number | undefined
-    let acknowledged = false
     const finished = () => {
-      if (acknowledged) return
-      window.clearTimeout(timer)
-      // An HTTP error still fires the frame's load event, but cannot send ready.
-      timer = window.setTimeout(() => setLoad({ kind: "error", refresh: true }), 1500)
+      // A frame's load event also fires on failure, so it can settle navigation but cannot prove a visit.
+      setLoad(current => current.kind === "frame" && current.state === "loading"
+        ? { ...current, state: "unconfirmed" } : current)
     }
     const loaded = (event: MessageEvent) => {
-      if (event.source !== node.contentWindow || event.origin !== "null" ||
-          event.data?.type !== "spool-artifact-ready" || event.data?.path !== pathname) return
-      acknowledged = true
-      window.clearTimeout(timer)
-      setLoad({ kind: "frame", url: preview, ready: true })
+      if (event.source !== node.contentWindow || event.origin !== "null" || event.data?.path !== pathname) return
+      if (event.data.type === "spool-artifact-ready") setLoad({ kind: "frame", url: preview, state: "ready" })
+      if (event.data.type === "spool-artifact-error") setLoad({ kind: "error", refresh: event.data.status === 404 })
     }
     node.addEventListener("load", finished)
     window.addEventListener("message", loaded)
     return () => {
-      window.clearTimeout(timer)
       node.removeEventListener("load", finished)
       window.removeEventListener("message", loaded)
     }
@@ -261,7 +272,7 @@ function PageBody({ artifact, page, displayed, visited, refresh }: {
       ? markdown ? <SanitizedMarkup html={load.text} images /> : <pre className="artifact-text">{load.text}</pre>
       : <p className="loading-note" role="status">Opening page…</p>
   } else {
-    content = <img className="artifact-image" src={raw + version} alt={page.title}
+    content = <img className="artifact-image" src={raw} alt={page.title}
       onLoad={() => setLoad({ kind: "ready", text: "" })} onError={() => setLoad({ kind: "error", refresh: true })} />
   }
   return <PageScroll>{content}</PageScroll>

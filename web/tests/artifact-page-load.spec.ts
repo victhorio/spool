@@ -1,0 +1,250 @@
+import { expect, test as base, type Page } from "@playwright/test"
+import { artifactFixtures } from "../../dev/artifact-fixtures"
+import { artifactHref } from "../src/artifact"
+
+const sources = JSON.parse(process.env.SPOOL_WEB_FIXTURES!) as Record<string, { token: string }>
+const archive = artifactFixtures(process.env.SPOOL_INGEST_URL!, sources.laptop!.token)
+const previewOrigin = process.env.SPOOL_WEB_PREVIEW_ORIGIN
+const test = base.extend<{ fixtures: typeof archive }>({
+  fixtures: async ({}, use) => {
+    const published = new Map<string, Awaited<ReturnType<typeof archive.page>>>()
+    async function track(result: ReturnType<typeof archive.page>) {
+      const page = await result
+      published.set(page.page_id, page)
+      return page
+    }
+    try {
+      await use({
+        ...archive,
+        page: (...args) => track(archive.page(...args)),
+        replace: (...args) => track(archive.replace(...args)),
+        async remove(page) {
+          const result = await archive.remove(page)
+          published.delete(page.page_id)
+          return result
+        },
+      })
+    } finally {
+      // Later browser specs share the archive and expect no published fixtures from this spec.
+      for (const page of published.values()) await archive.remove(page)
+    }
+  },
+})
+
+function visits(page: Page, artifact: string) {
+  const writes: string[] = []
+  page.on("request", request => {
+    const path = new URL(request.url()).pathname
+    if (request.method() === "POST" && path === `/api${artifactHref(artifact)}/open`) writes.push(path)
+  })
+  return writes
+}
+
+test("a sibling and Back fetch current page summaries instead of using cached index revisions", async ({ page, fixtures }) => {
+  const id = await fixtures.create("Changing sibling revisions")
+  const first = await fixtures.page(id, "First", "text/plain", "Original first body")
+  const second = await fixtures.page(id, "Second", "text/plain", "Original second body")
+  const firstPath = artifactHref(id, first.page_id)
+  const secondPath = artifactHref(id, second.page_id)
+  const reads: string[] = []
+  page.on("request", request => {
+    const url = new URL(request.url())
+    if (url.pathname === `${firstPath}/content` || url.pathname === `${secondPath}/content`) {
+      reads.push(url.pathname + url.search)
+    }
+  })
+
+  await page.goto(firstPath)
+  await expect(page.getByText("Original first body")).toBeVisible()
+  await fixtures.replace(second, "text/plain", "Fresh second body")
+  await page.getByRole("link", { name: "Second", exact: true }).click()
+  await expect(page).toHaveURL(secondPath)
+  await expect(page.getByText("Fresh second body")).toBeVisible()
+
+  await fixtures.replace(first, "text/plain", "Fresh first body")
+  await page.goBack()
+  await expect(page).toHaveURL(firstPath)
+  await expect(page.getByText("Fresh first body")).toBeVisible()
+  expect(reads).toEqual([`${firstPath}/content?revision=1`, `${secondPath}/content?revision=2`, `${firstPath}/content?revision=2`])
+})
+
+test("Back to the artifact root opens its new first page directly from the refreshed index", async ({ page, fixtures }) => {
+  const id = await fixtures.create("Changing first surviving page")
+  const first = await fixtures.page(id, "First", "text/plain", "Initial root body")
+  await fixtures.page(id, "Second", "text/plain", "New root body")
+  const root = artifactHref(id)
+  const requests: string[] = []
+  page.on("request", request => {
+    const path = new URL(request.url()).pathname
+    if (path.startsWith(`${root}/pages/`) || path.startsWith(`/api${root}/pages/`)) requests.push(path)
+  })
+  await page.goto(root)
+  await expect(page.getByText("Initial root body")).toBeVisible()
+  await page.getByRole("link", { name: "Second", exact: true }).click()
+  await expect(page.getByText("New root body")).toBeVisible()
+  await fixtures.remove(first)
+
+  requests.length = 0
+  await page.goBack()
+  await expect(page).toHaveURL(root)
+  await expect(page.getByText("New root body")).toBeVisible()
+  expect(requests).toEqual([expect.stringMatching(/\/pages\/page_[a-z0-9]+\/content$/)])
+})
+
+test("direct page summary runs in parallel with the index, and continuation keeps the live frame", async ({ page, fixtures }) => {
+  test.skip(!previewOrigin, "Requires a preview origin")
+  const id = await fixtures.create("Direct page and index")
+  for (let i = 1; i <= 16; i++) {
+    await fixtures.page(id, `Part ${i}`, "text/plain", `Part ${i} body`)
+  }
+  const entry = await fixtures.page(id, "Direct report", "text/html", "<h1>Selected preview</h1>")
+  const root = artifactHref(id)
+  const direct = artifactHref(id, entry.page_id)
+  const gate = Promise.withResolvers<void>()
+  await page.route(`**/api${root}`, async route => {
+    await gate.promise
+    await route.continue()
+  })
+  const summary = page.waitForResponse(response => new URL(response.url()).pathname === `/api${direct}`)
+  try {
+    await page.goto(direct)
+    expect((await summary).status()).toBe(200)
+    await expect(page.getByText("Opening artifact…")).toBeVisible()
+  } finally {
+    gate.resolve()
+  }
+  const frame = page.frameLocator("iframe")
+  const heading = frame.getByRole("heading", { name: "Selected preview" })
+  await expect(heading).toBeVisible()
+  await heading.evaluate(element => { element.dataset.kept = "yes" })
+
+  const more = page.getByRole("button", { name: /^Load more pages/ })
+  if (!(await more.isVisible())) await page.getByRole("button", { name: /^Artifact pages:/ }).click()
+  const next = page.waitForResponse(response => {
+    const url = new URL(response.url())
+    return url.pathname === `/api${root}` && url.searchParams.has("cursor")
+  })
+  await more.click()
+  expect((await next).status()).toBe(200)
+  await expect(more).toHaveCount(0)
+  await expect(heading).toHaveAttribute("data-kept", "yes")
+})
+
+test("the page picker keeps the direct page current while its summary loads", async ({ page, fixtures }) => {
+  await page.setViewportSize({ width: 320, height: 780 })
+  const id = await fixtures.create("Release handoff for the verification team")
+  await fixtures.page(id, "Overview of the release handoff", "text/plain", "Overview body")
+  const directPage = await fixtures.page(id, "Verification notes and the rollback plan", "text/plain", "Current verification body")
+  const direct = artifactHref(id, directPage.page_id)
+  const gate = Promise.withResolvers<void>()
+  await page.route(`**/api${direct}`, async route => {
+    await gate.promise
+    await route.continue()
+  })
+  const picker = page.getByRole("button", { name: `Artifact pages: ${directPage.title}` })
+  const nav = page.getByRole("navigation", { name: "Artifact pages" })
+  const selected = nav.getByRole("link", { name: directPage.title })
+  let before
+  try {
+    await page.goto(direct)
+    await expect(page.getByRole("status").filter({ hasText: "Opening page…" })).toBeVisible()
+    await picker.click()
+    await expect(nav.getByRole("link")).toHaveCount(2)
+    await expect(selected).toHaveAttribute("aria-current", "page")
+    await expect(selected).toHaveAttribute("href", direct)
+    await page.evaluate(() => document.fonts.ready.then(() => undefined))
+    before = await picker.boundingBox()
+  } finally {
+    gate.resolve()
+  }
+  await expect(page.getByText("Current verification body")).toBeVisible()
+  await expect(nav.getByRole("link")).toHaveCount(2)
+  await expect(selected).toHaveAttribute("aria-current", "page")
+  expect(await picker.boundingBox()).toEqual(before)
+})
+
+test("HTML and SVG use pinned inert source when previews are disabled", async ({ page, fixtures }) => {
+  test.skip(!!previewOrigin, "Requires a reader with previews disabled")
+  const id = await fixtures.create("Inert sources")
+  const contents = [
+    { type: "text/html", text: "<h1>Source heading</h1><script>window.unexpected = true</script>" },
+    { type: "image/svg+xml", text: '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"/>' },
+  ]
+  const grants: string[] = []
+  page.on("request", request => {
+    if (new URL(request.url()).pathname.endsWith("/preview")) grants.push(request.url())
+  })
+  for (const { type, text } of contents) {
+    const entry = await fixtures.page(id, type, type, text)
+    const direct = artifactHref(id, entry.page_id)
+    const path = `${direct}/content?revision=${entry.revision}`
+    const source = page.waitForResponse(response => response.url().endsWith(path))
+    await page.goto(direct)
+    expect((await source).headers()["content-type"]).toBe("text/plain; charset=utf-8")
+    await expect(page.locator(".artifact-text")).toHaveText(text)
+    await expect(page.locator("iframe, .artifact-image")).toHaveCount(0)
+  }
+  expect(grants).toEqual([])
+})
+
+test("a large page notice does not prove a visit", async ({ page, fixtures }) => {
+  const id = await fixtures.create("Text beyond the inline limit")
+  const entry = await fixtures.page(id, "Large text", "text/plain", "x".repeat(2 * 1024 * 1024 + 1))
+  const direct = artifactHref(id, entry.page_id)
+  const writes = visits(page, id)
+  await page.clock.install()
+  await page.goto(direct)
+  const notice = page.getByText("This page is too large to show here.")
+  await expect(notice).toBeVisible()
+  await expect(notice.getByRole("link")).toHaveAttribute("href", `${direct}/content?revision=1`)
+  await page.clock.fastForward(3000)
+  expect(writes).toEqual([])
+})
+
+test("an unconfirmed preview can keep painting without proving a visit", async ({ page, fixtures }) => {
+  test.skip(!previewOrigin, "Requires a preview origin")
+  const id = await fixtures.create("Preview with a replacement document")
+  const entry = await fixtures.page(id, "Replacement", "text/html", `<!doctype html><script>
+    document.addEventListener("DOMContentLoaded", () => {
+      document.open();
+      document.write("<!doctype html><h1>Replacement content</h1>");
+      document.close();
+    });
+    </script>`)
+  const writes = visits(page, id)
+  await page.clock.install()
+  await page.goto(artifactHref(id, entry.page_id))
+  const heading = page.frameLocator("iframe").getByRole("heading", { name: "Replacement content" })
+  await expect(heading).toBeVisible()
+  await page.clock.fastForward(3000)
+  await expect(heading).toBeVisible()
+  await expect(page.getByRole("alert")).toHaveCount(0)
+  expect(writes).toEqual([])
+})
+
+test("a missing preview frame reports its real status and retries with a fresh grant", async ({ page, request, fixtures }) => {
+  test.skip(!previewOrigin, "Requires a preview origin")
+  const id = await fixtures.create("Replaced before preview")
+  const entry = await fixtures.page(id, "Report", "text/html", "<h1>Old preview</h1>")
+  const direct = artifactHref(id, entry.page_id)
+  const writes = visits(page, id)
+  await page.route(`${previewOrigin}/p/*/frame`, async route => {
+    await fixtures.replace(entry, "text/html", "<h1>New preview</h1>")
+    await route.continue()
+  }, { times: 1 })
+  const failed = page.waitForResponse(response => response.url().startsWith(`${previewOrigin}/p/`) && response.status() === 404)
+  await page.goto(direct)
+  const response = await failed
+  expect(response.headers()["content-type"]).toBe("text/html; charset=utf-8")
+  expect(response.headers()["cache-control"]).toBe("no-store")
+  expect(response.headers()["content-security-policy"]).toContain("sandbox")
+  const raw = await request.get(response.url().replace(/\/frame$/, ""))
+  expect(raw.status()).toBe(404)
+  expect(raw.headers()["content-type"]).toContain("application/json")
+  await expect(page.getByRole("alert")).toContainText("Couldn’t load this page.")
+  expect(writes).toEqual([])
+
+  await page.getByRole("button", { name: "Try again" }).click()
+  await expect(page.frameLocator("iframe").getByRole("heading", { name: "New preview" })).toBeVisible()
+  await expect.poll(() => writes.length).toBe(1)
+})

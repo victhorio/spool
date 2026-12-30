@@ -140,6 +140,7 @@
   gap: 1px;
   flex: none;
 }
+.artifact-action-space { visibility: hidden; }
 .artifact-disclosure {
   display: flex;
   align-items: center;

@@ -212,44 +212,110 @@ test("only short complete unbound text returns inline, including exact UTF-8 bou
 test("complete page bundle spans manifest continuations and reserves its filename beside attachments", async () => {
   await scratch(async () => {
     const contents = Uint8Array.of(1, 2, 3, 4)
-    const colliding = { ...file, name: "page.md" }
+    const ordinary = { ...file, name: "page.md" }
     const secondary = { ...file, attachment_id: other_id, name: "observé.txt" }
+    const attachmentBytes = Uint8Array.of(4, 3, 2, 1)
+    const pinnedRoute = `${pageRoute}/content?revision=1`
     const { run, seen } = fake(route => {
-      if (route === pageRoute) return Response.json({ ...page, content: null, attachments: [colliding], next_cursor: "opaque" })
+      if (route === pageRoute) return Response.json({ ...page, content: null, attachments: [ordinary], next_cursor: "opaque" })
       if (route === `${pageRoute}?cursor=opaque`) return Response.json({ ...page, content: null, attachments: [secondary] })
-      if (route === firstAttachment) return raw(contents, 4, colliding.name, file.type)
+      if (route === firstAttachment) return raw(attachmentBytes, 4, ordinary.name, file.type)
       if (route === secondAttachment) return raw(contents, 4, secondary.name, file.type)
+      expect(route).toBe(pinnedRoute)
       return raw(contents)
     })
     const result = await run("read_page", { page_id })
     const dir = path.dirname(result.path)
-    expect(path.basename(result.path)).toBe("page-2.md")
+    expect(path.extname(result.path)).toBe(".md")
+    expect(path.basename(result.path)).not.toBe(ordinary.name)
     expect((await stat(dir)).mode & 0o777).toBe(0o700)
     expect((await stat(result.path)).mode & 0o777).toBe(0o600)
-    expect(await readdir(dir)).toEqual(["observé.txt", "page-2.md", "page.md"])
-    for (const name of await readdir(dir)) expect(await readFile(path.join(dir, name))).toEqual(Buffer.from(contents))
-    expect(seen.map(x => x.route)).toEqual([pageRoute, firstAttachment, `${pageRoute}?cursor=opaque`, secondAttachment, `${pageRoute}/content?revision=1`])
+    expect((await readdir(dir)).sort()).toEqual([secondary.name, ordinary.name, path.basename(result.path)].sort())
+    expect(await readFile(result.path)).toEqual(Buffer.from(contents))
+    expect(await readFile(path.join(dir, ordinary.name))).toEqual(Buffer.from(attachmentBytes))
+    expect(await readFile(path.join(dir, secondary.name))).toEqual(Buffer.from(contents))
+    expect(seen.map(x => x.route)).toEqual([pageRoute, pinnedRoute, firstAttachment, `${pageRoute}?cursor=opaque`, secondAttachment])
   })
 })
 
-test("stale, incomplete, or colliding page bundles leave no files", async () => {
+test("a stale or invalid pinned page leaves no files and skips all 64 attachment downloads", async () => {
   await scratch(async dir => {
     const data = Uint8Array.of(1, 2, 3, 4)
-    for (const failure of ["revision_conflict", "short", "oversized", "header", "duplicate"] as const) {
-      const { run } = fake(route => {
-        if (route === pageRoute) return Response.json({
-          ...page, content: null, attachments: failure === "duplicate" ? [file, { ...file, attachment_id: other_id }] : [file],
-        })
-        if (route === firstAttachment || route === secondAttachment) return raw(data, 4, file.name, file.type)
+    const alphabet = "abcdefghijkmnpqrstuvwxyz23456789"
+    const attachments = Array.from({ length: 64 }, (_, i) => ({
+      ...file, attachment_id: `att_${alphabet[i % 32]}${alphabet[i >> 5]}abcdefghij`, name: `asset-${i}.txt`,
+    }))
+    const pinnedRoute = `${pageRoute}/content?revision=1`
+    for (const failure of ["revision_conflict", "short", "oversized", "header"] as const) {
+      const { run, seen } = fake(route => {
+        if (route === pageRoute) return Response.json({ ...page, content: null, attachments })
+        expect(route).toBe(pinnedRoute)
         if (failure === "revision_conflict") return Response.json({ error: { code: failure, current_revision: "2" } }, { status: 409 })
         if (failure === "short") return raw(data.subarray(0, 3), 4)
-        if (failure === "oversized") return raw(Uint8Array.of(1, 2, 3, 4, 5), 4)
+        if (failure === "oversized") return new Response(new ReadableStream({
+          start(stream) {
+            stream.enqueue(data)
+            stream.enqueue(Uint8Array.of(5))
+            stream.close()
+          },
+        }), { headers: { "content-type": "application/octet-stream", "content-length": "4" } })
         return raw(data, 4, undefined, "image/png")
       })
       const result = await run("read_page", { page_id })
       const expected = failure === "revision_conflict" ? { code: failure, current_revision: "2" }
-        : failure === "duplicate" ? { code: "file_name_conflict", name: file.name } : { code: "download_incomplete" }
+        : { code: "download_incomplete" }
       expect(result).toEqual({ error: expected })
+      expect(seen.map(x => x.route)).toEqual([pageRoute, pinnedRoute])
+      expect(await readdir(dir)).toEqual([])
+    }
+  })
+})
+
+test("a local attachment collision removes the page bundle and preserves only page metadata", async () => {
+  await scratch(async dir => {
+    const probe = path.join(dir, file.name)
+    const alias = "cafe\u0301.txt"
+    await writeFile(probe, "")
+    // Exercise a distinct alias on normalization-insensitive filesystems.
+    const name = await Bun.file(path.join(dir, alias)).exists() ? alias : file.name
+    await rm(probe)
+    const other = { ...file, name, attachment_id: other_id }
+    const data = Uint8Array.of(1, 2, 3, 4)
+    const pinnedRoute = `${pageRoute}/content?revision=1`
+    const { run, seen } = fake(route => {
+      if (route === pageRoute) return Response.json({ ...page, has_public_link: true, content: null, attachments: [file, other] })
+      if (route === pinnedRoute) return raw(data)
+      return raw(data, 4, route === firstAttachment ? file.name : other.name, file.type)
+    })
+    expect(await run("read_page", { page_id })).toEqual({
+      error: {
+        code: "file_name_conflict", name, artifact_id, page_id, title: page.title, type: page.type,
+        url: origin + pagesUrl, revision: page.revision, has_public_link: true,
+      },
+    })
+    expect(seen.map(x => x.route)).toEqual([pageRoute, pinnedRoute, firstAttachment, secondAttachment])
+    expect(await readdir(dir)).toEqual([])
+  })
+})
+
+test("a conflicting manifest continuation removes the verified page and downloaded attachments", async () => {
+  await scratch(async dir => {
+    const data = Uint8Array.of(1, 2, 3, 4)
+    const pinnedRoute = `${pageRoute}/content?revision=1`
+    const cursorRoute = `${pageRoute}?cursor=opaque`
+    for (const failure of ["revision_conflict", "wrong_revision", "wrong_page"] as const) {
+      const { run, seen } = fake(route => {
+        if (route === pageRoute) return Response.json({ ...page, content: null, attachments: [file], next_cursor: "opaque" })
+        if (route === pinnedRoute) return raw(data)
+        if (route === firstAttachment) return raw(data, 4, file.name, file.type)
+        expect(route).toBe(cursorRoute)
+        if (failure === "revision_conflict") return Response.json({ error: { code: failure, current_revision: "2" } }, { status: 409 })
+        return Response.json({ ...page, content: null, ...(failure === "wrong_revision"
+          ? { revision: "2" } : { page_id: "page_23456789abcd" }) })
+      })
+      const expected = failure === "revision_conflict" ? { code: failure, current_revision: "2" } : { code: "download_incomplete" }
+      expect(await run("read_page", { page_id })).toEqual({ error: expected })
+      expect(seen.map(x => x.route)).toEqual([pageRoute, pinnedRoute, firstAttachment, cursorRoute])
       expect(await readdir(dir)).toEqual([])
     }
   })
