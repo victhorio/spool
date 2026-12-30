@@ -1,0 +1,147 @@
+import assert from "node:assert/strict"
+import { fileURLToPath } from "node:url"
+import { loadLegacyHtml } from "../scripts/artifact-cutover/legacy-html"
+import { plan, sha256, type DocumentRow, type ImageRow, type Snapshot } from "../scripts/artifact-cutover/plan"
+
+const reader = "https://reader.example"
+const origins = { reader, shareReader: reader }
+const source = "11111111-1111-1111-1111-111111111111"
+const otherSource = "22222222-2222-2222-2222-222222222222"
+const share = "33333333-3333-3333-3333-333333333333"
+const alphabet = "abcdefghijkmnpqrstuvwxyz23456789"
+const legacyHtml = await loadLegacyHtml(fileURLToPath(new URL("..", import.meta.url)))
+
+function id(number: number) {
+  let suffix = ""
+  for (let i = 0; i < 12; i++) {
+    suffix = alphabet[number % alphabet.length]! + suffix
+    number = Math.floor(number / alphabet.length)
+  }
+  return `art_${suffix}`
+}
+
+const path = (id: string) => `/artifacts/${id}/content`
+const markdown = "text/markdown"
+const html = "text/html"
+const png = "image/png"
+const webp = "image/webp"
+
+function document(number: number, text: string, mediaType: string = html, token: string | null = null): DocumentRow {
+  return { document_id: id(number), source_id: source, old_revision: "42", old_media_type: mediaType, old_share_token: token,
+    old_sha256: sha256(text), text }
+}
+
+function image(number: number, sourceId = source): ImageRow {
+  return { image_id: id(number), source_id: sourceId, old_revision: "13", old_media_type: number % 2 ? png : webp,
+    old_share_token: null, old_sha256: sha256("synthetic bytes"), size: 15 }
+}
+
+function snapshot(documents: DocumentRow[], images: ImageRow[], liveNonImages: string[] = []): Snapshot {
+  return { documents, images, live_ids: [...documents.map(doc => doc.document_id), ...images.map(pic => pic.image_id), ...liveNonImages],
+    edges: [], pending: 0, references_sha256: sha256("") }
+}
+
+// Mirror the inventory shape; all strings and bytes are synthetic.
+const all = snapshot([], [])
+const unchanged: string[] = []
+let number = 1
+let publicAnchors = 0
+for (const [index, count] of [7, 7, 6, 6, 6, 6, 6, 6, 6, 6, 5, 5, 5, 4, 3, 3].entries()) {
+  const media = index < 13 ? html : markdown
+  const shared = index < 3
+  let text = media === html ? "<!doctype html>\r\n雪 <style>.x { color: blue }</style><script>const path = '/other/page'</script>" : "# 雪\n\n"
+  const documentId = id(200 + index)
+  for (let i = 0; i < count; i++) {
+    const pic = image(number, number <= 5 ? otherSource : source)
+    number++
+    all.images.push(pic)
+    all.edges.push({ document_id: documentId, image_id: pic.image_id, embedded: true })
+    const relative = path(pic.image_id)
+    const destination = (i % 2 ? reader : "") + relative
+    if (media === html) {
+      text += `<img src='${destination}?v=1&amp;x=2#image' alt="synthetic">`
+      if (shared && publicAnchors < 18) {
+        text += `<a href="${relative}" target="_blank">View image</a>`
+        publicAnchors++
+      }
+    } else {
+      text += i % 2 ? `![image][pic-${i}]\r\n\r\n[pic-${i}]: <${destination}> "reference"\r\n\r\n` : `![image](${relative})\n\n`
+    }
+  }
+  if (index >= 3 && index <= 9) {
+    for (let i = 0; i < [3, 3, 2, 2, 2, 1, 1][index - 3]!; i++) {
+      const pic = image(100 + index * 3 + i)
+      all.images.push(pic)
+      all.edges.push({ document_id: documentId, image_id: pic.image_id, embedded: false })
+      const literal = `<a href="${path(pic.image_id)}">Standalone</a>`
+      text += literal
+      unchanged.push(literal)
+    }
+    if (index < 7) {
+      const pic = image(140 + index)
+      all.images.push(pic)
+      all.edges.push({ document_id: documentId, image_id: pic.image_id, embedded: false })
+      const literal = `<a href="/artifacts/${pic.image_id}">Reader page</a>`
+      text += literal
+      unchanged.push(literal)
+    }
+  }
+  if (index >= 13) {
+    for (let i = 0; i < 7; i++) {
+      const item = id(300 + index * 7 + i)
+      all.live_ids.push(item)
+      const literal = `[other](${path(item)})\n\n`
+      text += literal
+      unchanged.push(literal)
+    }
+    for (let i = 0; i < (index === 15 ? 6 : 5); i++) {
+      const literal = `[missing](${path(id(500 + index * 6 + i))})\n\n`
+      text += literal
+      unchanged.push(literal)
+    }
+  }
+  all.documents.push(document(200 + index, text, media, shared ? share : null))
+}
+const other = id(350)
+all.documents.push(document(220, path(other), "text/plain"))
+all.live_ids.push(other, ...all.documents.map(doc => doc.document_id), ...all.images.map(pic => pic.image_id))
+const converted = plan(all, origins, legacyHtml)
+assert.deepEqual(converted.errors, {})
+assert.deepEqual(converted.counts, {
+  text_rows: 17, image_rows: 105, changed: 16, bindings: 87, html_bindings: 77, markdown_bindings: 10,
+  cross_source: 5, nonembedded_pairs: 18, public_documents: 3, public_embeds: 20, public_anchors: 18,
+  live_other_raw_mentions: 22, missing_raw_mentions: 16, changed_html_with_style_or_script: 13,
+})
+const rewritten = converted.manifest.documents.map(doc => doc.new_text ?? "").join("\n")
+for (const literal of unchanged) assert(rewritten.includes(literal))
+for (const original of converted.originals) {
+  const prior = all.documents.find(doc => doc.document_id === original.document_id)!
+  assert.equal(original.text, prior.text)
+  assert.equal(sha256(original.text), prior.old_sha256)
+}
+const pic = image(187)
+const raw = path(pic.image_id)
+const safe = `<!doctype html>\r\n雪 <picture><source srcset="${reader}${raw}?x=1&amp;y=2 1x, /other.png 2x"><img src='${raw}'></picture>`
+function single(text: string, mediaType = html, token: string | null = share, embedded = true, settings = origins) {
+  const doc = document(222, text, mediaType, token)
+  const input = snapshot([doc], [pic])
+  input.edges.push({ document_id: doc.document_id, image_id: pic.image_id, embedded })
+  return plan(input, settings, legacyHtml)
+}
+assert.equal(single(safe).manifest.documents[0]!.new_text, safe.replaceAll(reader + raw, pic.image_id + ".png").replaceAll(raw, pic.image_id + ".png"))
+const download = safe + `<a download="figure.png" href="${raw}?v=2&amp;other=3#image">Save image</a>`
+const result = single(download)
+assert.deepEqual(result.errors, {})
+assert(result.manifest.documents[0]?.new_text?.includes(`href="${pic.image_id}.png?v=2&amp;other=3#image"`))
+assert.equal(result.counts.public_anchors, 1)
+assert.deepEqual(single(`<img src="${raw}"><script>const raw="${raw}"</script>`).errors, { unclassified_destination: 1 })
+assert.deepEqual(single(`<base href="${reader}/"><img src="${reader}${raw}">`).errors, { new_renderer_did_not_bind: 1 })
+assert.deepEqual(single(`<img src="${reader}${raw}">`, html, share, true, { ...origins, shareReader: "" }).errors, { public_image_scope_differs: 1 })
+assert.deepEqual(single(`<img src="${raw}">`, html, share, false).errors, { public_image_scope_differs: 1 })
+assert.deepEqual(single(`![image](${raw})`, markdown).errors, { shared_markdown_would_expose_image: 1 })
+assert.deepEqual(single(`![image][r] [standalone][r]\n\n[r]: ${raw}`, markdown, null).errors, { markdown_destination_disagrees: 1 })
+assert.deepEqual(single(`![one](${raw}) ![two](${reader}${raw.replace("/artifacts/", "/ARTIFACTS/")})`, markdown, null).errors, { unclassified_destination: 1 })
+assert.deepEqual(single(`![legacy maps an absolute URL](https://elsewhere.example${raw})`, markdown, null).errors, {})
+assert.deepEqual(single(`![external stays external](https://elsewhere.example${raw}#image)`, markdown, null).errors, { markdown_original_destination_disagrees: 1 })
+assert.deepEqual(single(`<img src="${raw}"><a href="${pic.image_id}.png">unrelated</a>`).errors, { name_collision: 1 })
+console.log("Synthetic artifact image conversion and stop conditions passed.")
