@@ -207,24 +207,20 @@ export async function saveAttachment(
 export async function savePage(
   dir: string, extension: string, size: number, load: () => Promise<Response>,
 ): Promise<string> {
-  let counter = 1
-  for (;;) {
-    const target = path.join(dir, counter === 1 ? `page${extension}` : `page-${counter}${extension}`)
-    const file = await exclusive(target)
-    if (file) {
-      try {
-        const response = await load()
-        try {
-          if (response.headers.get("content-type") !== "application/octet-stream") throw new ArtifactError("download_incomplete")
-          await writeResponse(file, response, size)
-          return target
-        } finally {
-          await response.body?.cancel().catch(() => {})
-        }
-      } finally {
-        await file.close()
-      }
+  // Reuse the temporary directory's random suffix so ordinary attachment names remain available.
+  const target = path.join(dir, `${path.basename(dir)}${extension}`)
+  const file = await exclusive(target)
+  if (!file) throw new ArtifactError("file_write_failed")
+  try {
+    const response = await load()
+    try {
+      if (response.headers.get("content-type") !== "application/octet-stream") throw new ArtifactError("download_incomplete")
+      await writeResponse(file, response, size)
+      return target
+    } finally {
+      await response.body?.cancel().catch(() => {})
     }
-    counter++
+  } finally {
+    await file.close()
   }
 }

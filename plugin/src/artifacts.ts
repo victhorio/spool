@@ -182,8 +182,10 @@ async function readPage(archive: Archive, id: string, signal?: AbortSignal) {
   const route = `/v1/pages/${id}`
   const page = await artifactJson<PageManifest>(archive, route, {}, signal)
   const { artifact_id, type, size, revision, has_public_link } = page
-  if (page.page_id !== id || !matches(artifact_id, definitions.read_artifact.properties.artifact_id.pattern) || !Number.isSafeInteger(size) ||
-      size < 0 || size > maximumArtifactBytes) throw new ArtifactError("archive_unavailable")
+  if (page.page_id !== id || !matches(artifact_id, definitions.read_artifact.properties.artifact_id.pattern) ||
+      typeof has_public_link !== "boolean" || !Number.isSafeInteger(size) || size < 0 || size > maximumArtifactBytes) {
+    throw new ArtifactError("archive_unavailable")
+  }
 
   const result = { artifact_id, ...pageReceipt(archive, page), type, has_public_link }
   const format = pageFormat(type)
@@ -192,7 +194,9 @@ async function readPage(archive: Archive, id: string, signal?: AbortSignal) {
     return { ...result, content: page.content }
   }
 
+  const contentRoute = withQuery(`${route}/content`, { revision })
   const path = await inTemporaryBundle(async dir => {
+    const saved = await savePage(dir, format.extension, size, () => artifactResponse(archive, contentRoute, {}, signal, 120_000))
     let part = page
     const cursors = new Set<string>()
     for (;;) {
@@ -206,8 +210,12 @@ async function readPage(archive: Archive, id: string, signal?: AbortSignal) {
       part = await artifactJson<PageManifest>(archive, withQuery(route, { cursor }), {}, signal)
       if (part.page_id !== id || part.revision !== revision) throw new ArtifactError("download_incomplete")
     }
-    const contentRoute = withQuery(`${route}/content`, { revision })
-    return savePage(dir, format.extension, size, () => artifactResponse(archive, contentRoute, {}, signal, 120_000))
+    return saved
+  }).catch(error => {
+    if (error instanceof ArtifactError && error.code === "file_name_conflict") {
+      throw new ArtifactError(error.code, { ...error.detail, ...result })
+    }
+    throw error
   })
   return { ...result, path }
 }
