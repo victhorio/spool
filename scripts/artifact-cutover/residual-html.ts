@@ -1,18 +1,91 @@
+import { parse as parseScript, type Node as ScriptNode } from "acorn"
 import { decodeHTML } from "entities"
 import { html, parse, type DefaultTreeAdapterTypes } from "parse5"
 
 type Category = "comment" | "text" | "reader_anchor" | "descriptive_attribute" |
-  "script" | "style" | "template_or_noscript" | "resource_attribute" | "other_attribute" | "unparsed"
+  "script" | "style" | "template_or_noscript" | "resource_attribute" | "other_attribute" | "unparsed" |
+  "reviewed_script_raw_url" | "script_relative_raw_url" | "script_other_origin"
 type Range = { startOffset: number; endOffset: number }
+type ReviewedScript = { reader: string; staticImages: ReadonlySet<string>; spliceMarker: string }
 
-const knownSafe = new Set<Category>(["comment", "text", "reader_anchor", "descriptive_attribute"])
+const knownSafe = new Set<Category>(["comment", "text", "reader_anchor", "descriptive_attribute", "reviewed_script_raw_url"])
 const descriptions = new Set(["id", "class", "title", "alt", "role"])
 const resources = new Set(["href", "src", "srcset", "poster", "background", "action", "formaction", "ping", "srcdoc"])
+const rawArtifactPath = /\/artifacts\/art_[a-z0-9]{12}\/content/
 
 function readerAnchor(value: string, origins: readonly string[]) {
   const path = value.trim().split(/[?#]/, 1)[0]!
   const readerPath = /^\/artifacts\/art_[abcdefghijkmnpqrstuvwxyz23456789]{12}$/
   return readerPath.test(path) || origins.some(origin => origin && path.startsWith(origin) && readerPath.test(path.slice(origin.length)))
+}
+
+type JsNode = ScriptNode & Record<string, unknown>
+function jsNode(value: unknown): value is JsNode {
+  return typeof value === "object" && value !== null && "type" in value && typeof value.type === "string"
+}
+
+function scriptUrls(source: string, sourceType: "script" | "module" = "script") {
+  const nodes: unknown[] = [parseScript(source, { ecmaVersion: "latest", sourceType })]
+  const propertyValues = new Set<JsNode>()
+  const destinations: JsNode[] = []
+  while (nodes.length) {
+    const node = nodes.pop()
+    if (!jsNode(node)) continue
+    if (node.type === "Property" && node.kind === "init" && !node.computed && jsNode(node.value)) {
+      propertyValues.add(node.value)
+    }
+    if (node.type === "Literal" && typeof node.value === "string" && rawArtifactPath.test(node.value)) destinations.push(node)
+    if (node.type === "TemplateElement" && typeof node.value === "object" && node.value !== null &&
+      "cooked" in node.value && typeof node.value.cooked === "string" && rawArtifactPath.test(node.value.cooked)) destinations.push(node)
+    for (const value of Object.values(node)) {
+      if (jsNode(value)) nodes.push(value)
+      else if (Array.isArray(value)) for (const child of value) if (jsNode(child)) nodes.push(child)
+    }
+  }
+  return { destinations, propertyValues }
+}
+
+function reviewedUrl(source: string, review: ReviewedScript, hasMention: (part: string) => boolean): Category {
+  if (source.includes(review.spliceMarker) || source.match(new RegExp(rawArtifactPath, "g"))?.length !== 1) return "script"
+  // The operator reviewed this exact program. Verify its literal AST shape,
+  // without interpreting the program or inferring its runtime branches.
+  let literal: JsNode | undefined
+  try {
+    const { destinations, propertyValues } = scriptUrls(source)
+    const url = destinations[0]
+    if (url && destinations.length === 1 && propertyValues.has(url)) literal = url
+  } catch { return "script" }
+  if (!literal || typeof literal.value !== "string" || hasMention(source.slice(0, literal.start) + source.slice(literal.end))) return "script"
+  const url = literal.value
+  const token = source.slice(literal.start, literal.end)
+  if (token !== `"${url}"` && token !== `'${url}'`) return "script"
+  const target = /(\/artifacts\/(art_[abcdefghijkmnpqrstuvwxyz23456789]{12})\/content)$/.exec(url)
+  if (!target || !review.staticImages.has(target[2]!)) return "script"
+  if (url === target[1]) return "script_relative_raw_url"
+  return url === review.reader + target[1] ? "reviewed_script_raw_url" : "script_other_origin"
+}
+
+function scriptElement(node: DefaultTreeAdapterTypes.ParentNode | null): node is DefaultTreeAdapterTypes.Element {
+  return !!node && "tagName" in node && node.namespaceURI === html.NS.HTML && node.tagName === "script"
+}
+
+function scriptAttribute(node: DefaultTreeAdapterTypes.Element, name: string) {
+  return node.attrs.find(attribute => attribute.name === name)?.value.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "").toLowerCase()
+}
+
+function classicInline(node: DefaultTreeAdapterTypes.Element) {
+  if (node.attrs.some(attribute => attribute.name === "src")) return false
+  const media = scriptAttribute(node, "type")
+  const language = scriptAttribute(node, "language")
+  return (!language || language === "javascript") && (!media || media === "text/javascript" || media === "application/javascript")
+}
+
+function otherScriptUrl(source: string, node: DefaultTreeAdapterTypes.Element) {
+  if (rawArtifactPath.test(source)) return true
+  // A URL hidden by JavaScript string escaping still counts.
+  if (!source.includes("\\")) return false
+  try { return scriptUrls(source, scriptAttribute(node, "type") === "module" ? "module" : "script").destinations.length > 0 }
+  catch { return true }
 }
 
 // This parses a temporary copy with the proved source destinations masked.
@@ -22,14 +95,16 @@ export function inspectResidualHtml(
   origins: readonly string[],
   hasMention: (part: string) => boolean,
   count: (category: Category) => void,
+  review?: ReviewedScript,
 ) {
   const nodes: { node: DefaultTreeAdapterTypes.Node; context?: Category }[] = [
     { node: parse(source, { sourceCodeLocationInfo: true }) },
   ]
   const recognized: Range[] = []
   let blocked = false
-  function account(range: Range | null | undefined, category: Category) {
-    if (!range || !hasMention(source.slice(range.startOffset, range.endOffset))) return
+  let usedReview = false
+  function account(range: Range | null | undefined, category: Category, extraUrl = false) {
+    if (!range || (!extraUrl && !hasMention(source.slice(range.startOffset, range.endOffset)))) return
     recognized.push(range)
     count(category)
     if (!knownSafe.has(category)) blocked = true
@@ -38,8 +113,8 @@ export function inspectResidualHtml(
     const { node, context } = nodes.pop()!
     if ("tagName" in node) {
       const tag = node.tagName
-      const childContext = tag === "script" || tag === "style" ? tag
-        : tag === "noscript" || tag === "template" ? "template_or_noscript" : context
+      const childContext = context ?? (tag === "script" || tag === "style" ? tag
+        : tag === "noscript" || tag === "template" ? "template_or_noscript" : undefined)
       for (const attribute of node.attrs) {
         const name = attribute.name
         const descriptive = descriptions.has(name) || name.startsWith("aria-")
@@ -57,11 +132,24 @@ export function inspectResidualHtml(
       for (const child of node.childNodes) nodes.push({ node: child, context })
     } else if ("value" in node) {
       const range = node.sourceCodeLocation
+      const sourceText = range ? source.slice(range.startOffset, range.endOffset) : ""
+      const normalized = sourceText.replace(/\r\n?/g, "\n")
+      if (review && scriptElement(node.parentNode)) {
+        if (context === "script" && !usedReview && classicInline(node.parentNode) &&
+            node.value === normalized && hasMention(sourceText)) {
+          const category = reviewedUrl(sourceText, review, hasMention)
+          usedReview = category === "reviewed_script_raw_url"
+          account(range, category)
+          continue
+        }
+        if (otherScriptUrl(sourceText, node.parentNode)) {
+          account(range, context ?? "script", true)
+          continue
+        }
+      }
       // Tree recovery can merge text across markup that it then omits. Only
       // classify the range as inert text when all of it belongs to this node.
-      const category = context ?? (range && node.value === decodeHTML(
-        source.slice(range.startOffset, range.endOffset).replace(/\r\n?/g, "\n"),
-      ) ? "text" : "unparsed")
+      const category = context ?? (range && node.value === decodeHTML(normalized) ? "text" : "unparsed")
       account(range, category)
     } else if ("data" in node) account(node.sourceCodeLocation, context ?? "comment")
   }

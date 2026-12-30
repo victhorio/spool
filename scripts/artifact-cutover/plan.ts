@@ -199,6 +199,7 @@ function rewriteDocument(
   origins: Origins,
   legacyHtml: LegacyHtml,
   countResidual: (category: string) => void,
+  reviewedScript: boolean,
 ) {
   const names = new Map<string, string>()
   for (const edge of edges.values()) {
@@ -226,12 +227,14 @@ function rewriteDocument(
     : markdownEdits(doc, names, origins.reader)
   const touched = new Set(edits.map(edit => edit.id))
   requireProof(touched.size === names.size && [...names.keys()].every(id => touched.has(id)), "missing_destination")
-  const residual = sourceWithEdits(doc.text, edits, () => proof("converted"))
+  const spliceMarker = proof("converted")
+  const residual = sourceWithEdits(doc.text, edits, () => spliceMarker)
   const hasMention = (part: string) => collectImageMentions(decodedText(part), touched).size !== 0
   if (hasMention(residual)) {
     if (doc.old_media_type === "text/markdown") countResidual("markdown")
     requireProof(doc.old_media_type === "text/html" &&
-      inspectResidualHtml(residual, [origins.reader, origins.shareReader], hasMention, countResidual), "unclassified_destination")
+      inspectResidualHtml(residual, [origins.reader, origins.shareReader], hasMention, countResidual,
+        reviewedScript ? { reader: origins.reader, staticImages: touched, spliceMarker } : undefined), "unclassified_destination")
   }
   const text = sourceWithEdits(doc.text, edits, id => names.get(id)!)
   requireProof(Buffer.byteLength(text) <= limit, "page_size_limit")
@@ -258,7 +261,7 @@ function rewriteDocument(
   return { text, bindings, anchors, embedded: edits.length - anchors }
 }
 
-export function plan(snapshot: Snapshot, origins: Origins, legacyHtml: LegacyHtml) {
+export function plan(snapshot: Snapshot, origins: Origins, legacyHtml: LegacyHtml, reviewedHtmlSha256?: string) {
   const errors: Record<string, number> = {}
   const blocked = (code: string) => { errors[code] = (errors[code] ?? 0) + 1 }
   if (snapshot.pending) blocked("legacy_reference_backfill")
@@ -279,6 +282,14 @@ export function plan(snapshot: Snapshot, origins: Origins, legacyHtml: LegacyHtm
   }
   const residualMentions: Record<string, number> = {}
   const countResidual = (category: string) => { residualMentions[category] = (residualMentions[category] ?? 0) + 1 }
+  let reviewedScriptId: string | undefined
+  if (reviewedHtmlSha256) {
+    const matching = snapshot.documents.filter(doc => doc.old_sha256 === reviewedHtmlSha256)
+    const doc = matching[0]
+    if (matching.length === 1 && doc?.old_media_type === "text/html" && doc.old_share_token === null && origins.reader) {
+      reviewedScriptId = doc.document_id
+    } else blocked("reviewed_script_document_mismatch")
+  }
   const originals: Pick<DocumentRow, "document_id" | "old_revision" | "old_sha256" | "text">[] = []
   const bindings: Binding[] = []
   const documents = snapshot.documents.map(({ text, ...doc }) => {
@@ -294,7 +305,8 @@ export function plan(snapshot: Snapshot, origins: Origins, legacyHtml: LegacyHtm
       requireProof(sha256(text) === doc.old_sha256, "text_fingerprint")
       const mentions = collectImageMentions(decodedText(text), images)
       requireProof(![...mentions].some(id => id !== doc.document_id && !indexed.has(id)), "unindexed_live_image_mention")
-      const result = rewriteDocument({ ...doc, text }, indexed, images, origins, legacyHtml, countResidual)
+      const result = rewriteDocument({ ...doc, text }, indexed, images, origins, legacyHtml, countResidual,
+        doc.document_id === reviewedScriptId)
       new_text = result.text
       if (new_text !== null) {
         const { document_id, old_revision, old_sha256 } = doc
@@ -318,8 +330,15 @@ export function plan(snapshot: Snapshot, origins: Origins, legacyHtml: LegacyHtm
     }
     return { ...doc, new_text }
   })
+  if (reviewedScriptId && !residualMentions.reviewed_script_raw_url && Object.keys(errors).length === 0) {
+    blocked("reviewed_script_not_proved")
+  }
   return {
-    manifest: { version: 1, legacy_origins: origins, references_sha256: snapshot.references_sha256, documents, bindings, images: snapshot.images },
+    manifest: {
+      version: 1, legacy_origins: origins, references_sha256: snapshot.references_sha256,
+      ...(reviewedHtmlSha256 ? { reviewed_script_document_sha256: reviewedHtmlSha256 } : {}),
+      documents, bindings, images: snapshot.images,
+    },
     originals, counts: { ...counts, residual_mentions: residualMentions }, errors,
   }
 }

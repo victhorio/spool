@@ -12,7 +12,8 @@ const usage = `Usage: bun --no-env-file scripts/artifact-cutover.ts <dry-run|pre
   prepare: --output NEW_PRIVATE_DIRECTORY
   import:  --input PRIVATE_DIRECTORY (requires SPOOL_ARTIFACT_CUTOVER_SHA256)
   emit-stage: --input PRIVATE_DIRECTORY --output NEW_PRIVATE_DIRECTORY (no database connection)
-Set SPOOL_CUTOVER_READER_ORIGIN and SPOOL_CUTOVER_SHARE_READER_ORIGIN explicitly; use empty for no origin.`
+Set SPOOL_CUTOVER_READER_ORIGIN and SPOOL_CUTOVER_SHARE_READER_ORIGIN explicitly; use empty for no origin.
+SPOOL_CUTOVER_REVIEWED_HTML_SHA256: optional private approval for one reviewed original HTML document.`
 const privateFiles = ["manifest.json", "originals.json", "manifest.sha256"] as const
 const origins = { reader: "SPOOL_CUTOVER_READER_ORIGIN", shareReader: "SPOOL_CUTOVER_SHARE_READER_ORIGIN" }
 const repository = fileURLToPath(new URL("..", import.meta.url))
@@ -147,13 +148,16 @@ async function main() {
   assert(validConnection(connection))
   failure = "invalid_legacy_origin"
   const configured = { reader: origin(origins.reader), shareReader: origin(origins.shareReader) }
+  failure = "invalid_reviewed_script_digest"
+  const reviewedHtmlSha256 = Bun.env.SPOOL_CUTOVER_REVIEWED_HTML_SHA256
+  assert(reviewedHtmlSha256 === undefined || /^[0-9a-f]{64}$/.test(reviewedHtmlSha256))
   const approved = operation === "import" ? approval() : undefined
   failure = "legacy_renderer_unavailable"
   const legacyHtml = await loadLegacyHtml(repository)
   failure = "snapshot_read_failed"
   const snapshot = await readSnapshot(connection)
   failure = "conversion_failed"
-  const result = plan(snapshot, configured, legacyHtml)
+  const result = plan(snapshot, configured, legacyHtml, reviewedHtmlSha256)
   const blocked = Object.keys(result.errors).length !== 0
   if (!blocked && operation !== "dry-run") {
     const body = JSON.stringify(result.manifest)

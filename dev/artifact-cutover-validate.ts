@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { fileURLToPath } from "node:url"
+import { renderHtml } from "../scripts/artifact-references"
 import { loadLegacyHtml } from "../scripts/artifact-cutover/legacy-html"
 import { plan, sha256, type DocumentRow, type ImageRow, type Snapshot } from "../scripts/artifact-cutover/plan"
 
@@ -122,11 +123,11 @@ for (const original of converted.originals) {
 const pic = image(187)
 const raw = path(pic.image_id)
 const safe = `<!doctype html>\r\n雪 <picture><source srcset="${reader}${raw}?x=1&amp;y=2 1x, /other.png 2x"><img src='${raw}'></picture>`
-function single(text: string, mediaType = html, token: string | null = share, embedded = true, settings = origins) {
+function single(text: string, mediaType = html, token: string | null = share, embedded = true, settings = origins, reviewedDigest?: string) {
   const doc = document(222, text, mediaType, token)
   const input = snapshot([doc], [pic])
   input.edges.push({ document_id: doc.document_id, image_id: pic.image_id, embedded })
-  return plan(input, settings, legacyHtml)
+  return plan(input, settings, legacyHtml, reviewedDigest)
 }
 assert.equal(single(safe).manifest.documents[0]!.new_text, safe.replaceAll(reader + raw, pic.image_id + ".png").replaceAll(raw, pic.image_id + ".png"))
 const download = safe + `<a download="figure.png" href="${raw}?v=2&amp;other=3#image">Save image</a>`
@@ -156,4 +157,41 @@ assert.deepEqual(single(`![one](${raw}) ![two](${reader}${raw.replace("/artifact
 assert.deepEqual(single(`![legacy maps an absolute URL](https://elsewhere.example${raw})`, markdown, null).errors, {})
 assert.deepEqual(single(`![external stays external](https://elsewhere.example${raw}#image)`, markdown, null).errors, { markdown_original_destination_disagrees: 1 })
 assert.deepEqual(single(`<img src="${raw}"><a href="${pic.image_id}.png">unrelated</a>`).errors, { name_collision: 1 })
+
+// The authored reader URL stays both the dynamic image source and the
+// navigation target. Only the separate static embed follows the attachment.
+const script = (url: string) => `<script>\r\nconst figures = { example: "${url}" };\r\n` +
+  `const key = "example"; document.getElementById("photo").src = figures[key];\r\n` +
+  `document.getElementById("view").href = figures[key];\r\n</script>`
+const staticEmbed = `<img id="photo" src="${raw}"><a id="view">Open</a>`
+const reviewed = staticEmbed + script(reader + raw)
+const convertedScript = (text: string, token: string | null = null) => single(text, html, token, true, origins, sha256(text))
+const approved = convertedScript(reviewed)
+assert.deepEqual(approved.errors, {})
+assert.deepEqual(approved.counts.residual_mentions, { reviewed_script_raw_url: 1 })
+assert.equal(approved.manifest.reviewed_script_document_sha256, sha256(reviewed))
+const changed = approved.manifest.documents[0]!.new_text!
+assert.equal(changed, `<img id="photo" src="${pic.image_id}.png"><a id="view">Open</a>` + script(reader + raw))
+const attachment = "https://preview.example/p/synthetic/attachments/att_aaaaaaaaaaaa"
+const parts = renderHtml(changed, new Map([[`${pic.image_id}.png`, attachment]]), reader, false)
+const delivered = typeof parts === "string" ? parts : [...parts].join("")
+assert(delivered.includes(`src="${attachment}"`) && delivered.endsWith(script(reader + raw)))
+assert.deepEqual(legacyHtml(reviewed, reader, true).map(edit => edit.id), [pic.image_id])
+assert.deepEqual(single(reviewed, html, null).errors, { unclassified_destination: 1 })
+assert.deepEqual(single(reviewed + " ", html, null, true, origins, sha256(reviewed)).errors,
+  { reviewed_script_document_mismatch: 1, unclassified_destination: 1 })
+assert.deepEqual(convertedScript(reviewed, share).errors, { reviewed_script_document_mismatch: 1, unclassified_destination: 1 })
+assert.deepEqual(convertedScript(staticEmbed + script(raw)).counts.residual_mentions, { script_relative_raw_url: 1 })
+assert.deepEqual(convertedScript(staticEmbed + script("https://other.example" + raw)).counts.residual_mentions, { script_other_origin: 1 })
+assert.deepEqual(convertedScript(staticEmbed + script(reader + raw + "?v=2")).errors, { unclassified_destination: 1 })
+assert.deepEqual(convertedScript(reviewed.replace("<script>", '<script type="module">')).errors, { unclassified_destination: 1 })
+assert.deepEqual(convertedScript(reviewed.replace("<script>", '<script type=" text/javascript">')).errors, { unclassified_destination: 1 })
+assert.deepEqual(convertedScript(reviewed.replace("<script>", '<script language="vbscript">')).errors, { unclassified_destination: 1 })
+assert.deepEqual(convertedScript(staticEmbed + `<script>/* {x: "${reader}${raw}"} */</script>`).errors, { unclassified_destination: 1 })
+assert.deepEqual(convertedScript(reviewed.replace("</script>", `const other = "${reader}${path(id(188))}";</script>`)).errors, { unclassified_destination: 1 })
+assert.deepEqual(convertedScript(reviewed + script(reader + raw)).errors, { unclassified_destination: 1 })
+assert.deepEqual(convertedScript(staticEmbed + `<template>${script(reader + raw)}</template>`).errors, { unclassified_destination: 1 })
+assert.deepEqual(convertedScript(reviewed + script(reader + path(id(188)))).errors, { unclassified_destination: 1 })
+assert.deepEqual(convertedScript(reviewed + script(reader + path(id(188)).replace("/artifacts", "/\\u0061rtifacts"))).errors, { unclassified_destination: 1 })
+assert.deepEqual(convertedScript(script(reader + raw)).errors, { old_preview_did_not_embed: 1 })
 console.log("Synthetic artifact image conversion and stop conditions passed.")
