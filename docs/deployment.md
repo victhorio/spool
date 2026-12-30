@@ -59,6 +59,16 @@ before activating a new epoch. Use the new migrator for recovery.
 After the new server accepts Antigravity queue traffic, fix forward. Keep the
 applied migrations and queued deliveries.
 
+### Enable Antigravity resume
+
+Deploy migration 24 and the server before updating daemons. Older daemons
+continue to advertise only attached sessions. Migration 24 enables resume
+for managed sessions with accepted starts. If the start receipt has already
+expired, it requires an archived Antigravity session on the same source.
+Let active turns finish before restarting each daemon. With `agy` 1.6.5,
+send a follow-up to a session from the previous boot and verify its reply
+comes from the same address.
+
 ### Switch database writers
 
 Before stopping the sole writer for a database handoff, give in-flight

@@ -177,6 +177,7 @@ try {
      GRANT SELECT ON artifact_share_key, archive_revision_state, _sqlx_migrations TO export_reader;
      GRANT SELECT, INSERT ON session_refs TO export_reader;
     GRANT SELECT, INSERT ON delivery_instances, managed_sessions TO export_reader;
+    GRANT UPDATE (instance, admitted) ON managed_sessions TO export_reader;
     GRANT USAGE ON SEQUENCE session_ref_number TO export_reader;
     GRANT UPDATE (epoch) ON archive_revision_state TO export_reader;
     GRANT SELECT, INSERT, UPDATE, DELETE ON sessions, messages, timeline_entries, sources,
@@ -232,14 +233,25 @@ try {
     await expectRejected(direct, /run migrate with the deployment's SPOOL_REVISION_EPOCH/)
   }
   for (const file of await readdir(migrations)) {
-    if (file.endsWith(".sql") && file >= "0018" && file < "0022") await copyFile(path.join(migrations, file), path.join(legacy, file))
+    if (file.endsWith(".sql") && file >= "0018" && file < "0024") await copyFile(path.join(migrations, file), path.join(legacy, file))
   }
   const older = await applyMigrations("3", { SPOOL_MIGRATIONS_DIR: legacy })
   assert.equal(older.code, 0, older.stderr)
   await rejectDirectServe("3")
+  const legacyAgy = crypto.randomUUID()
+  await migrationSql(`
+    SET spool.archive_writer='1';
+    SET spool.revision_epoch='3';
+    INSERT INTO delivery_instances SELECT id,gen_random_uuid() FROM sources;
+    INSERT INTO managed_sessions
+      SELECT source_id,'${legacyAgy}',gen_random_uuid(),instance FROM delivery_instances
+      UNION ALL SELECT source_id,gen_random_uuid()::text,gen_random_uuid(),instance FROM delivery_instances;
+    INSERT INTO sessions (source_id,session_id,revision,format,info,info_sha256,upstream_version,collector_version,captured_at,parent_id)
+      SELECT id,'${legacyAgy}',next_archive_revision(0),'antigravity.v1','{}',sha256('{}'),'fixture','fixture',now(),'' FROM sources;`)
   const migrated = await applyMigrations("3")
   assert.equal(migrated.code, 0, migrated.stderr)
-  const registry = "SELECT session_id,ref FROM session_refs ORDER BY session_id"
+  assert.equal(await migrationSql("SELECT session_id FROM managed_sessions WHERE admitted"), legacyAgy)
+  const registry = `SELECT session_id,ref FROM session_refs WHERE session_id<>'${legacyAgy}' ORDER BY session_id`
   const assigned = await migrationSql(registry)
   assert.deepEqual(assigned.split("\n").map(row => row.split("|")[0]), ["child", "origin", "parent", "sender", "start"])
   for (const row of assigned.split("\n")) {

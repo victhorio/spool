@@ -255,6 +255,27 @@ export async function validateManagedDelivery(
     assert.equal((await send(opencode, localOpen, registered.session_ref, "Never delivered", 409)).error.code, "session_offline")
     assert.equal((await send(antigravity, managed, command.from.ref, "Never sent", 409)).error.code, "session_offline")
     assert.equal(await readStatus(independentAddress), "unmanaged")
+
+    // Cold routing outlives the original receipt. Sending as the session still
+    // requires attachment by the daemon that received the follow-up.
+    await sql(`DELETE FROM deliveries WHERE id='${agyStart.id}'`)
+    const awake = { instance: replacement, can_resume: true }
+    await poll(awake)
+    assert.equal(await readStatus(registered.session_ref), "idle")
+    assert.equal(await readStatus(independentAddress), "unmanaged")
+    assert.equal((await send(opencode, localOpen, interrupted.session_ref, "Failed start", 409)).error.code, "session_offline")
+    assert.equal((await send(antigravity, managed, command.from.ref, "Still sleeping", 409)).error.code, "session_offline")
+    const wake = await send(opencode, localOpen, registered.session_ref, "Wake")
+    assert.equal((await poll(awake)).commands[0].id, wake.request)
+    const attach = { instance: replacement, id: wake.request, session: managed }
+    await call(antigravity, `${prefix}/register`, { ...attach, session: additional }, 409)
+    await call(antigravity, `${prefix}/register`, { ...attach, instance }, 409)
+    assert.deepEqual(await call(antigravity, `${prefix}/register`, attach), registered)
+    assert.deepEqual(await call(antigravity, `${prefix}/register`, attach), registered)
+    await poll({ ...awake, managed: [managed], running: [managed], outcomes: [ack(wake.request)] })
+    assert.equal(await readStatus(registered.session_ref), "running")
+    await poll(awake)
+    assert.equal(await readStatus(registered.session_ref), "idle")
   } finally {
     end.abort()
   }

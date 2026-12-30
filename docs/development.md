@@ -44,10 +44,13 @@ executable, two source aliases, and an isolated archive. It pauses capture to
 check both directions of delivery, exact sender attribution, and original text.
 It then checks CLI owner messages, read-only independent conversations, five
 live sessions, permissions in a Git worktree, and a 31-minute daemon clock
-advance. It drops the first of two follow-up offers while a provider request
+advance. It verifies that idle processes retire while a silent turn stays
+active, then checks native context after wake without a start receipt.
+It drops the first of two follow-up offers while a provider request
 is open and checks that the next model step sees both inputs in order.
-It also checks legacy settings and receipt replay after a crash and journal
-removal. It requires `agy` on `PATH`, with the ACP features
+It also checks legacy settings, receipt replay, scoped replies after a daemon
+crash, and recovery after restoring a missing worktree. It requires `agy`
+on `PATH`, with the ACP features
 from 1.6.5, on Apple Silicon macOS. It does not
 need Antigravity credentials. Set `SPOOL_TEST_POSTGRES_BIN`
 to a PostgreSQL 17 `bin` directory to use a disposable native PostgreSQL

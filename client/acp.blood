@@ -22,7 +22,9 @@ priv struct McpServer {
 }
 
 @derive(std.Json)
-priv struct AcpNew {
+priv struct AcpSession {
+    @std.Json(omit_empty)
+    sessionId: Option<str>,
     cwd: str,
     mcpServers: Vec<McpServer>,
     @std.Json(raw)
@@ -61,18 +63,34 @@ priv fn acp_initialize(handle: u64) -> bool needs { Acp } {
         r#"{"protocolVersion":1,"clientInfo":{"name":"Spool","version":"1"},"clientCapabilities":{}}"#) == 1
 }
 
-priv fn acp_new(handle: u64, config: Config, cwd: str) -> bool needs { Acp } {
+priv fn acp_session(handle: u64, id: u64, config: Config, cwd: str, session: str) -> bool needs { Acp } {
     let name = "spool_delivery"
     let server = McpServer {
         name: name.clone(),
         command: "${config.directory}/spool-agy-mcp",
         args: ["${config.directory}/spool.sock"],
     }
-    acp_request(handle, 2, "session/new", std.json.encode(AcpNew {
+    let method = if session.is_empty() { "session/new" } else { "session/resume" }
+    acp_request(handle, id, method, std.json.encode(AcpSession {
+        sessionId: if session.is_empty() { .None } else { .Some(session.clone()) },
         cwd: cwd.clone(),
         mcpServers: [server],
         _meta: "{\"antigravity\":{\"eagerMcpServers\":[\"$name\"]}}",
     })) == 1
+}
+
+priv fn acp_capability(result: std.json.Cursor, name: str) -> bool {
+    let supported: Option<bool> = try {
+        let item = result.field("agentCapabilities")?.field("sessionCapabilities")?.field(name)?
+        let bytes = item.raw()?
+        !bytes.is_empty() && bytes[0] == '{'
+    }
+    supported ?? false
+}
+
+priv fn acp_list(handle: u64, id: u64, cursor: str) -> bool needs { Acp } {
+    let params = if cursor.is_empty() { "{}" } else { "{\"cursor\":${std.json.encode(cursor)}}" }
+    acp_request(handle, id, "session/list", params) == 1
 }
 
 priv fn acp_prompt(handle: u64, id: u64, session: str, text: str) -> i32 needs { Acp } {

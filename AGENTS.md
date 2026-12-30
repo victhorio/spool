@@ -5,7 +5,8 @@ The archive preserves sessions even when their machines disappear. The artifact
 library keeps documents according to owner activity, favorites, shares and
 embedded images. Delivery reaches online Spool daemons to message existing
 sessions or start new ones on online machines.
-Built-in reader-agent orchestration and session resume remain out of scope.
+The daemon can resume Antigravity sessions it started. Built-in reader-agent
+orchestration remains out of scope.
 
 ## Architecture
 
