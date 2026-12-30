@@ -99,9 +99,14 @@ function markdownHtml(text: string): string {
   return Bun.markdown.html(text, { noHtmlBlocks: true, noHtmlSpans: true, autolinks: true })
 }
 
+function hasMarkdownDestinations(html: string) {
+  return html.includes(" href=") || html.includes(" src=")
+}
+
 export function referenceNames(text: string, media: string): string[] {
   if (media !== "text/html" && media !== "text/markdown") return []
   const html = media === "text/markdown" ? markdownHtml(text) : text
+  if (media === "text/markdown" && !hasMarkdownDestinations(html)) return []
   const names = new Set<string>()
   const { hasBase } = visitHtml(html, false, ({ name, value }) => {
     for (const { start, end } of sources(value, name === "srcset")) {
@@ -185,17 +190,20 @@ function scopedUrl(url: string, urls: ReadonlyMap<string, string>) {
   return attachment ? attachment + reference.suffix : undefined
 }
 
+function readerUrl(url: string, name: string, reader: string) {
+  if (reader && name === "href" && /^\/(?:artifacts(?:[/?#]|$)|sessions\/)/.test(url)) return reader + url
+}
+
 export function renderHtml(html: string, urls: ReadonlyMap<string, string>, reader: string, frame: boolean): ArtifactOutput {
   if (!frame && !urls.size && !reader) return html
   const target = JSON.stringify(reader).replaceAll("<", "\\u003c")
   const ready = frame ? `<script>addEventListener("load", () => parent.postMessage({type:"spool-artifact-ready",path:location.pathname}, ${target}));</script>` : ""
-  return rewriteHtml(html, (url, name) => scopedUrl(url, urls) ??
-    (reader && name === "href" && /^\/(?:artifacts(?:\/|$)|sessions\/)/.test(url) ? reader + url : undefined), ready)
+  return rewriteHtml(html, (url, name) => scopedUrl(url, urls) ?? readerUrl(url, name, reader), ready)
 }
 
-export function renderMarkdown(text: string, urls: ReadonlyMap<string, string>): ArtifactOutput {
+export function renderMarkdown(text: string, urls: ReadonlyMap<string, string>, reader: string): ArtifactOutput {
   const html = markdownHtml(text)
-  if (!html.includes(" href=") && !html.includes(" src=")) return html
+  if (!hasMarkdownDestinations(html)) return html
   return rewriteHtml(html, (value, name) => {
     const attachment = scopedUrl(value, urls)
     if (attachment) return attachment
@@ -203,7 +211,9 @@ export function renderMarkdown(text: string, urls: ReadonlyMap<string, string>):
     if (name === "src" && /^data:image\/(?:png|jpeg|gif|webp);base64,[a-z0-9+/]+={0,2}$/i.test(value)) return
     try {
       const url = new URL(value, "https://spool.invalid")
-      if (url.protocol === "https:" || url.protocol === "http:" || (name === "href" && url.protocol === "mailto:")) return
+      if (url.protocol === "https:" || url.protocol === "http:" || (name === "href" && url.protocol === "mailto:")) {
+        return readerUrl(value, name, reader)
+      }
     } catch { /* Render malformed destinations as text. */ }
     return null
   })

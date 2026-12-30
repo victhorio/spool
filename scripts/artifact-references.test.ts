@@ -11,7 +11,8 @@ test("references and edits follow HTML tree construction while preserving the or
     '<script>const x = "<img src=script.png>"</script><noscript><img src=noscript.png></noscript>' +
     '<svg><image href="svg.png"/></svg>'
   const foreign = '<svg><foreignObject><image src="image%F0%9F%93%8E.png?x=1&amp;y=2"></foreignObject></svg>'
-  const route = `<a href="/sessions/example">Reader link</a>`
+  const route = `<a href="/artifacts?view=favorites&amp;sort=recent">Favorites</a>` +
+    `<a href="/artifacts#top">Top of library</a><a href="/sessions/example">Reader link</a>`
   const source = start + table + picture + kept + foreign + route
   const names = ["foster&ed.csv", "inner.csv", "small.png", "large.png", "image📎.png"]
   expect(referenceNames(source, "text/html")).toEqual(names)
@@ -22,6 +23,8 @@ test("references and edits follow HTML tree construction while preserving the or
     '<table><tr><td><a href="https://share.invalid/1">inside</a></td></tr><a href="https://share.invalid/0">outside</a></table>' +
     '<picture><table><source srcset="https://share.invalid/2 1x, https://share.invalid/3 2x, bad.png invalid"></table></picture>' +
     kept + '<svg><foreignObject><image src="https://share.invalid/4?x=1&amp;y=2"></foreignObject></svg>' +
+    '<a href="https://reader.invalid/artifacts?view=favorites&amp;sort=recent">Favorites</a>' +
+    '<a href="https://reader.invalid/artifacts#top">Top of library</a>' +
     '<a href="https://reader.invalid/sessions/example">Reader link</a>')
 
   const withBase = source + '<base href="/somewhere/">'
@@ -33,11 +36,31 @@ test("Markdown still binds decoded names and removes unsafe destinations", () =>
   const source = '[Entity][name] ![safe](file\\&copy;.txt) [unsafe](javascript&colon;alert%281%29)\n\n' +
     '[name]: file&copy;.txt\n\n<img src=ignored.png>'
   expect(referenceNames(source, "text/markdown")).toEqual(["file©.txt", "file&copy;.txt"])
-  const rendered = content(renderMarkdown(source, new Map([["file©.txt", "https://share.invalid/file"]])))
+  const rendered = content(renderMarkdown(source, new Map([["file©.txt", "https://share.invalid/file"]]), "https://reader.invalid"))
   expect(rendered).toContain('href="https://share.invalid/file"')
   expect(rendered).toContain('src="file&amp;copy;.txt"')
   expect(rendered).toContain("<a >unsafe</a>")
   expect(rendered).toContain("&lt;img src=ignored.png&gt;")
+})
+
+test("Markdown renders reader links on the configured origin and leaves other destinations on their own", () => {
+  const reader = "https://reader.invalid"
+  const source = "[Session](/sessions/0/39?view=timeline#top) [Favorites](/artifacts?view=favorites#top)\n\n" +
+    "[External](//outside.invalid/artifacts) [Neighbor](/artifacts-old) [Local](#top) " +
+    "![Image](/artifacts/image) [Malformed](/artifacts?bad=%)"
+  const privateHtml = content(renderMarkdown(source, new Map(), ""))
+  expect(privateHtml).toContain('href="/sessions/0/39?view=timeline#top"')
+  expect(privateHtml).toContain('href="/artifacts?view=favorites#top"')
+  expect(privateHtml).toContain("<a >Malformed</a>")
+  expect(content(renderMarkdown(source, new Map(), reader))).toBe(privateHtml
+    .replace('href="/sessions/0/39', `href="${reader}/sessions/0/39`)
+    .replace('href="/artifacts?', `href="${reader}/artifacts?`))
+})
+
+test("Markdown extraction ignores fenced links alongside a single real reference", () => {
+  const code = "```md\n[file](quoted.txt) ![picture](quoted.png)\n&copy;\n```\n"
+  expect(referenceNames(code, "text/markdown")).toEqual([])
+  expect(referenceNames(`${code}\n[file][real]\n\n[real]: file&copy;.txt?tile=1#top`, "text/markdown")).toEqual(["file©.txt"])
 })
 
 test("reconstructed formatting elements rewrite an authored attribute once", () => {

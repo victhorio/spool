@@ -19,21 +19,25 @@ export async function validatePackagedArtifactShare(stack: LocalStack, address: 
   const publicHeaders = { host: new URL(shareOrigin).host }
   const previewHeaders = { host: new URL(previewOrigin).host }
   const archive = artifactFixtures(ingress, source.token)
-  const authored = '<!doctype html><p>Packaged share 雪</p><img src="./image.png">'
+  const library = "/artifacts?view=favorites"
+  const session = "/sessions/0/39?view=timeline#top"
+  const authored = '<!doctype html><p>Packaged share 雪</p><img src="./image.png">' +
+    `<a href="${library}">Favorites</a><a href="/artifacts#top">Top of library</a>`
   const page = await archive.page(artifact, "Shared report", "text/html", authored)
   const [unbound] = await archive.upload(artifact, [
     { name: "private.txt", type: "text/plain", body: "Not referenced by the shared report." },
   ])
   assert(unbound)
-  const controls = `/api/artifacts/${artifact}/pages/${page.page_id}`
+  const pageControls = (id: string) => `/api/artifacts/${artifact}/pages/${id}`
+  const controls = pageControls(page.page_id)
   const reader = (path: string, method: string, body?: object) => fetch(ingress + path, {
     method, body: body && JSON.stringify(body),
     headers: body ? { ...readerHeaders, "content-type": "application/json" } : readerHeaders,
     signal: stack.signal,
   })
   const get = (path: string, headers?: HeadersInit, signal = stack.signal) => fetch(ingress + path, { headers, signal })
-  async function sharePage() {
-    const response = await reader(`${controls}/share`, "PUT")
+  async function sharePage(path = controls) {
+    const response = await reader(`${path}/share`, "PUT")
     assert.equal(response.status, 200, await response.clone().text())
     const { share } = await response.json() as { share: { token: string; url: string } }
     assert.equal(share.url, `${shareOrigin}/a/${share.token}`)
@@ -47,10 +51,29 @@ export async function validatePackagedArtifactShare(stack: LocalStack, address: 
   assert.equal(publicPage.headers.get("cache-control"), "no-store")
   assert.equal(publicPage.headers.get("x-frame-options"), "DENY")
   assert.match(publicPage.headers.get("content-security-policy") ?? "", /^sandbox /)
-  assert((await publicPage.text()).includes(`${shareOrigin}${publicImage}`))
+  const publicHtml = await publicPage.text()
+  assert(publicHtml.includes(`${shareOrigin}${publicImage}`))
+  assert(publicHtml.includes(`href="${readerOrigin}${library}"`))
+  assert(publicHtml.includes(`href="${readerOrigin}/artifacts#top"`))
   const embedded = await get(publicImage, publicHeaders)
   assert.equal(embedded.status, 200)
   assert.deepEqual(new Uint8Array(await embedded.arrayBuffer()), image.bytes)
+
+  const markdown = await archive.page(artifact, "Shared Markdown", "text/markdown", `[Session](${session}) [Favorites](${library})`)
+  const markdownControls = pageControls(markdown.page_id)
+  const markdownToken = await sharePage(markdownControls)
+  const sharedMarkdown = await get(`/a/${markdownToken}`, publicHeaders)
+  assert.equal(sharedMarkdown.status, 200, await sharedMarkdown.clone().text())
+  const markdownHtml = await sharedMarkdown.text()
+  assert(markdownHtml.includes(`href="${readerOrigin}${session}"`))
+  assert(markdownHtml.includes(`href="${readerOrigin}${library}"`))
+  const privateMarkdown = await reader(`${markdownControls}/render?revision=${markdown.revision}`, "GET")
+  assert.equal(privateMarkdown.status, 200, await privateMarkdown.clone().text())
+  assert((await privateMarkdown.text()).includes(`href="${session}"`))
+  const signedOutReader = await get(library)
+  assert.equal(signedOutReader.status, 403)
+  await signedOutReader.body?.cancel()
+  assert.equal((await reader(`${markdownControls}/share`, "DELETE", { token: markdownToken })).status, 200)
 
   const grant = await reader(`${controls}/preview?revision=${page.revision}`, "POST")
   assert.equal(grant.status, 201, await grant.clone().text())
@@ -60,6 +83,7 @@ export async function validatePackagedArtifactShare(stack: LocalStack, address: 
   const previewImage = preview.pathname.replace(/\/frame$/, `/attachments/${image.attachmentId}`)
   const expected404 = [
     ["/healthz", publicHeaders],
+    [library, publicHeaders],
     ["/api/artifacts", { ...readerHeaders, ...publicHeaders }],
     ["/api/artifacts", { ...readerHeaders, ...previewHeaders }],
     [manifestPath, { ...publicHeaders, authorization: `Bearer ${source.token}` }],

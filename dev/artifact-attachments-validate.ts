@@ -145,7 +145,7 @@ try {
       [shot.attachment_id, bytes.attachment_id].sort())
     assert.equal(meta.content, null)
   }
-  const markup = await render({ operation: "render_markdown", attachments: [[shot.name, "https://share.invalid/image"]] },
+  const markup = await render({ operation: "render_markdown", reader: "", attachments: [[shot.name, "https://share.invalid/image"]] },
     markdown + '\n[unsafe](javascript&colon;alert%281%29)\n\n<img src="empty.txt" onerror="alert(1)">')
   assert.match(markup, /<img src="https:\/\/share\.invalid\/image"/)
   assert.match(markup, /&lt;img/)

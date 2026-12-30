@@ -3,7 +3,7 @@ namespace spool_archive
 priv shareable service ArtifactWorker {
     fn names(media: str, text: str) -> str fails { ArchiveError, std.Malformed, std.sys.IoError }
     fn html(text: str, urls: str, reader: str, frame: bool) -> str fails { ArchiveError }
-    fn markdown(text: str, urls: str) -> str fails { ArchiveError }
+    fn markdown(text: str, urls: str, reader: str) -> str fails { ArchiveError }
 }
 
 priv layer RunArtifactWorker(command: Option<std.sys.Command>): ArtifactWorker needs { std.sys.Process } {
@@ -27,8 +27,9 @@ priv layer RunArtifactWorker(command: Option<std.sys.Command>): ArtifactWorker n
         render_artifact(command, header, text)?
     }
 
-    fn markdown(text: str, urls: str) -> str fails { ArchiveError } {
-        let header = "{\"operation\":\"render_markdown\",\"attachments\":$urls}"
+    fn markdown(text: str, urls: str, reader: str) -> str fails { ArchiveError } {
+        let origin = std.json.encode(reader)
+        let header = "{\"operation\":\"render_markdown\",\"attachments\":$urls,\"reader\":$origin}"
         render_artifact(command, header, text)?
     }
 }

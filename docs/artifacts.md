@@ -86,8 +86,7 @@ share or deleting its page invalidates the public page and attachment URLs.
 Sharing a page again after revocation creates a new URL.
 
 Shared Markdown is rendered as sanitized HTML. Active HTML and SVG can run on
-the isolated share origin. Copies of the private page link still require
-sign-in.
+the isolated share origin. Links to the private reader still require sign-in.
 
 ## Private previews and access
 

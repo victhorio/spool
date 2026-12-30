@@ -154,7 +154,7 @@ priv fn shared_page(token: str, config: ShareConfig) -> (http.ResponseHead, Down
         let output = ArtifactWorker.html(text, urls, config.reader, false)?
         return (move head, .Json([move output]))
     }
-    let output = ArtifactWorker.markdown(text, urls)?
+    let output = ArtifactWorker.markdown(text, urls, config.reader)?
     let escaped = title.replace("&", "&amp;").replace("<", "&lt;")
     let intro = """
         <!doctype html><html lang="en"><meta charset="utf-8">

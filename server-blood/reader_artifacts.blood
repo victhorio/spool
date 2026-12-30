@@ -58,7 +58,7 @@ priv fn reader_page_render(artifact: str, page: str, revision: str) -> (http.Res
         if Native.rows(result) == 0 { fail ArchiveError.Missing }
         (required_text(result, 0, 0)?, required_text(result, 0, 1)?)
     }
-    let rendered = ArtifactWorker.markdown(text, urls)?
+    let rendered = ArtifactWorker.markdown(text, urls, "")?
     (artifact_head("text/plain")?, .Json([move rendered]))
 }
 

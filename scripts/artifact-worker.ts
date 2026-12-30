@@ -4,7 +4,7 @@ type AttachmentLinks = [name: string, url: string][]
 type Request =
   | { operation: "references"; media: string }
   | { operation: "render_html"; reader: string; frame: boolean; attachments: AttachmentLinks }
-  | { operation: "render_markdown"; attachments: AttachmentLinks }
+  | { operation: "render_markdown"; reader: string; attachments: AttachmentLinks }
 
 try {
   // Each request has a JSON header line followed by the original page text.
@@ -21,7 +21,7 @@ try {
       output = renderHtml(text, new Map(header.attachments), header.reader, header.frame)
       break
     case "render_markdown":
-      output = renderMarkdown(text, new Map(header.attachments))
+      output = renderMarkdown(text, new Map(header.attachments), header.reader)
       break
     default:
       throw Error("Unknown artifact worker operation")
