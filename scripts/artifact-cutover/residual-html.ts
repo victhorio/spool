@@ -1,3 +1,4 @@
+import { decodeHTML } from "entities"
 import { html, parse, type DefaultTreeAdapterTypes } from "parse5"
 
 type Category = "comment" | "text" | "reader_anchor" | "descriptive_attribute" |
@@ -54,8 +55,15 @@ export function inspectResidualHtml(
       for (const child of node.childNodes) nodes.push({ node: child, context: childContext })
     } else if ("childNodes" in node) {
       for (const child of node.childNodes) nodes.push({ node: child, context })
-    } else if ("value" in node) account(node.sourceCodeLocation, context ?? "text")
-    else if ("data" in node) account(node.sourceCodeLocation, context ?? "comment")
+    } else if ("value" in node) {
+      const range = node.sourceCodeLocation
+      // Tree recovery can merge text across markup that it then omits. Only
+      // classify the range as inert text when all of it belongs to this node.
+      const category = context ?? (range && node.value === decodeHTML(
+        source.slice(range.startOffset, range.endOffset).replace(/\r\n?/g, "\n"),
+      ) ? "text" : "unparsed")
+      account(range, category)
+    } else if ("data" in node) account(node.sourceCodeLocation, context ?? "comment")
   }
   // Parser recovery can omit an attribute or a tag entirely. Do not infer
   // safety for a mention unless its actual source range was accounted for.
