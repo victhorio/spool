@@ -186,7 +186,7 @@ try {
     GRANT UPDATE (epoch) ON archive_revision_state TO export_reader;
     GRANT SELECT, INSERT, UPDATE, DELETE ON sessions, messages, timeline_entries, sources,
       artifacts, artifact_owner, artifact_pages, artifact_attachments, artifact_page_attachment_refs,
-       machine_presence, deliveries, device_logins, artifact_previews TO export_reader;`)
+      machine_presence, deliveries, device_logins, artifact_previews TO export_reader;`)
   assert.match(await stack.sql(`SELECT rolpassword FROM pg_authid WHERE rolname='export_reader'`), /^SCRAM-SHA-256\$/)
   const address = await stack.compose("port", "db", "5432")
   assert.match(address, /^127\.0\.0\.1:\d+$/)
@@ -257,6 +257,8 @@ try {
       SELECT id,'${legacyAgy}',next_archive_revision(0),'antigravity.v1','{}',sha256('{}'),'fixture','fixture',now(),'' FROM sources;`)
   const migrated = await applyMigrations("3", { SPOOL_MIGRATIONS_DIR: flatArtifacts })
   assert.equal(migrated.code, 0, migrated.stderr)
+  assert.equal(await migrationSql("SELECT max(version) FROM _sqlx_migrations"), "24")
+  await rejectDirectServe("3")
   assert.equal(await migrationSql("SELECT session_id FROM managed_sessions WHERE admitted"), legacyAgy)
   const registry = `SELECT session_id,ref FROM session_refs WHERE session_id<>'${legacyAgy}' ORDER BY session_id`
   const assigned = await migrationSql(registry)
@@ -274,6 +276,8 @@ try {
   assert.equal(v1.code, 0, v1.stderr)
   const repeated = await applyMigrations("3")
   assert.equal(repeated.code, 0, repeated.stderr)
+  assert.equal(await migrationSql("SELECT version,description FROM _sqlx_migrations WHERE version>=23 ORDER BY version"),
+    "23|steering\n24|managed resume\n25|artifact pages\n26|artifact discovery")
   assert.equal(await migrationSql(registry), assigned)
   const staleEpoch = await applyMigrations("2")
   assert.equal(staleEpoch.code, 1)
