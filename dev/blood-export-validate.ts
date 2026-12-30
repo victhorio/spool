@@ -175,6 +175,9 @@ try {
 `)
   await stack.compose("--file", override, "up", "--no-build", "--detach", "--wait", "db", "server")
   await stack.ready()
+  const latestMigrations = "SELECT version,description FROM _sqlx_migrations WHERE version>=23 ORDER BY version"
+  const expectedHistory = "23|steering\n24|managed resume\n25|artifact pages\n26|artifact discovery"
+  assert.equal(await stack.sql(latestMigrations), expectedHistory)
   await stack.sql(`CREATE ROLE export_reader LOGIN PASSWORD 'local-export-only';
     GRANT CREATE ON SCHEMA public TO export_reader;
     GRANT SELECT ON _sqlx_migrations, archive_revision_state, artifact_page_attachments TO export_reader;
@@ -209,12 +212,12 @@ try {
   // nor the repair of a historical parent may allocate from the backup's epoch.
   const migrations = path.resolve(import.meta.dir, "../server-blood/migrations")
   const legacy = path.join(root, "pre-refs")
-  const flatArtifacts = path.join(root, "pre-pages")
+  const prePages = path.join(root, "pre-pages")
   await mkdir(legacy)
-  await mkdir(flatArtifacts)
+  await mkdir(prePages)
   for (const file of await readdir(migrations)) {
     if (file.endsWith(".sql") && file < "0018") await copyFile(path.join(migrations, file), path.join(legacy, file))
-    if (file.endsWith(".sql") && file < "0025") await copyFile(path.join(migrations, file), path.join(flatArtifacts, file))
+    if (file.endsWith(".sql") && file < "0025") await copyFile(path.join(migrations, file), path.join(prePages, file))
   }
   const baseline = await applyMigrations("1", { SPOOL_MIGRATIONS_DIR: legacy })
   assert.equal(baseline.code, 0, baseline.stderr)
@@ -255,35 +258,50 @@ try {
       UNION ALL SELECT source_id,gen_random_uuid()::text,gen_random_uuid(),instance FROM delivery_instances;
     INSERT INTO sessions (source_id,session_id,revision,format,info,info_sha256,upstream_version,collector_version,captured_at,parent_id)
       SELECT id,'${legacyAgy}',next_archive_revision(0),'antigravity.v1','{}',sha256('{}'),'fixture','fixture',now(),'' FROM sources;`)
-  const migrated = await applyMigrations("3", { SPOOL_MIGRATIONS_DIR: flatArtifacts })
+  const migrated = await applyMigrations("3", { SPOOL_MIGRATIONS_DIR: prePages })
   assert.equal(migrated.code, 0, migrated.stderr)
   assert.equal(await migrationSql("SELECT max(version) FROM _sqlx_migrations"), "24")
   await rejectDirectServe("3")
   assert.equal(await migrationSql("SELECT session_id FROM managed_sessions WHERE admitted"), legacyAgy)
-  const registry = `SELECT session_id,ref FROM session_refs WHERE session_id<>'${legacyAgy}' ORDER BY session_id`
+  const registry = `SELECT session_id,ref FROM session_refs ORDER BY session_id COLLATE "C"`
   const assigned = await migrationSql(registry)
-  assert.deepEqual(assigned.split("\n").map(row => row.split("|")[0]), ["child", "origin", "parent", "sender", "start"])
+  assert.deepEqual(assigned.split("\n").map(row => row.split("|")[0]), [legacyAgy, "child", "origin", "parent", "sender", "start"].sort())
   for (const row of assigned.split("\n")) {
     assert.match(row, /\|3\/[1-9]\d*$/)
     assert.equal(Number(row.split("/")[1]) % 11, 0)
   }
-  // The new schema refuses legacy artifacts. Discard the one synthetic row
-  // only after checking that its session reference survived the older upgrade.
-  assert.equal((await applyMigrations("3")).code, 1)
+  async function rejectLegacyArtifacts() {
+    const upgrade = await applyMigrations("4")
+    assert.equal(upgrade.code, 1, upgrade.stderr)
+    assert.match(upgrade.stderr, /"sqlstate":"P0001"/)
+    assert.match(upgrade.stderr, /migration 25 failed/)
+    assert.equal(await migrationSql("SELECT max(version) FROM _sqlx_migrations"), "24")
+    assert.equal(await migrationSql("SELECT epoch FROM archive_revision_state"), "3")
+  }
+  // Check each kind of legacy artifact on its own, then remove the synthetic rows.
+  await rejectLegacyArtifacts()
   assert.equal(await migrationSql("SELECT id FROM expired_artifacts"), "art_123456789012")
   await migrationSql("DELETE FROM expired_artifacts WHERE id='art_123456789012'")
+  await migrationSql(`
+    INSERT INTO artifacts (id,source_id,title,media_type,revision,size,text_content)
+      SELECT 'art_123456789013',id,'Live','text/plain',1,4,'live' FROM sources;`)
+  await rejectLegacyArtifacts()
+  assert.equal(await migrationSql("SELECT id,text_content FROM artifacts"), "art_123456789013|live")
+  await migrationSql("DELETE FROM artifacts WHERE id='art_123456789013'")
   const v1 = await applyMigrations("3")
   assert.equal(v1.code, 0, v1.stderr)
   const repeated = await applyMigrations("3")
   assert.equal(repeated.code, 0, repeated.stderr)
-  assert.equal(await migrationSql("SELECT version,description FROM _sqlx_migrations WHERE version>=23 ORDER BY version"),
-    "23|steering\n24|managed resume\n25|artifact pages\n26|artifact discovery")
+  assert.equal(await migrationSql(latestMigrations), expectedHistory)
   assert.equal(await migrationSql(registry), assigned)
+  const previousSchema = await applyMigrations("3", { SPOOL_MIGRATIONS_DIR: prePages })
+  assert.equal(previousSchema.code, 1, previousSchema.stderr)
+  assert.match(previousSchema.stderr, /migration files disagree with database history/)
   const staleEpoch = await applyMigrations("2")
   assert.equal(staleEpoch.code, 1)
   assert.match(staleEpoch.stderr, /older than this archive/)
   for (const epoch of ["2", "4"]) await rejectDirectServe(epoch)
-  console.log("PASS packaged migrations can be reapplied; direct serve requires current migrations and the active epoch")
+  console.log("PASS fresh and pre-pages migration history, legacy artifact refusal, managed resume, session references, and epoch fencing")
   await validateSessionRefs(address)
   console.log("PASS concurrent first claims, long captures and uploads, and rollback across an epoch change")
 

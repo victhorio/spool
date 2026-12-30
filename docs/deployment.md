@@ -69,6 +69,19 @@ Let active turns finish before restarting each daemon. With `agy` 1.6.5,
 send a follow-up to a session from the previous boot and verify its reply
 comes from the same address.
 
+### Artifact pages compatibility
+
+Spool supports PostgreSQL 17 as its baseline. Artifact discovery requires a
+UTF-8 database with PostgreSQL's built-in
+[`pg_c_utf8` collation](https://www.postgresql.org/docs/17/collation.html).
+
+Migration 25 refuses archives with any live or expired legacy artifacts.
+Conversion of those archives is outside this release. The artifact API has
+changed, so use matching server, daemon, and plugin builds, including the
+daemon and plugin in the Yard bundle. Active OpenCode sessions must reload the
+plugin. After the schema upgrade, previous server images cannot start against
+the upgraded database.
+
 ### Switch database writers
 
 Before stopping the sole writer for a database handoff, give in-flight
@@ -202,10 +215,11 @@ works with that coverage.
 Set `PUBLIC_SHARE_ORIGIN=https://share.example.net` on the Railway service.
 Spool uses that origin for public page links and their bound attachments.
 Set `PUBLIC_SHARE_READER_ORIGIN=https://spool.example.com` to preserve
-root-relative links to the private reader in shared HTML. Those links still
-require sign-in. Keep the original `Host` header intact through the proxies
-and bypass Cloudflare caching for the share hostname so revocation takes
-effect on the next request.
+reader-relative artifact and session links in shared HTML and Markdown,
+including `/artifacts?view=favorites`. Those links still require sign-in.
+Keep the original `Host` header intact through the proxies and bypass
+Cloudflare caching for the share hostname so revocation takes effect on the
+next request.
 
 When retiring a public hostname without redirects, rotate its share tokens
 to preserve shared status while invalidating the old URLs. Removing DNS alone
