@@ -49,21 +49,69 @@ export function artifactFixtures(origin: string, token: string) {
 export async function seedArtifactWalkthrough(fixtures: ReturnType<typeof artifactFixtures>) {
   const artifact = await fixtures.create("Release walkthrough")
   await fixtures.upload(artifact, [
-    { name: "rollout.svg", type: "image/svg+xml", body: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 80" width="240" height="80">
-      <rect x="12" y="24" width="216" height="32" rx="6" fill="#dae8ed" />
-      <rect x="12" y="24" width="144" height="32" rx="6" fill="#007e93" />
-      <text x="24" y="45" fill="white" font-family="sans-serif" font-size="14">2 of 3 regions</text>
+    { name: "rollout.svg", type: "image/svg+xml", body: `<svg xmlns="http://www.w3.org/2000/svg" width="240" height="90" viewBox="0 0 240 90" role="img" aria-labelledby="title">
+      <title id="title">Export traffic on the new queue: East 100%, West 100%, Europe 0%</title>
+      <path d="M64 16h124m-124 29h124m-124 29h124" stroke="#c9cfd8" stroke-width="1.25"/>
+      <g fill="none" stroke-linecap="round">
+        <path stroke="#00B3DB" stroke-width="5" opacity=".7" d="M65 16q28-2 61 0t61-1M65 45q35 1 63 0t59 1"/>
+        <path stroke="#252830" stroke-width="1.25" d="M64 16h123M64 45h123M64 12v8m124-8v8m-124 21v8m124-8v8m-124 21v8m124-8v8"/>
+      </g>
+      <circle cx="64" cy="74" r="3.4" fill="white" stroke="#F36AA7" stroke-width="2"/>
+      <g fill="#252830" font-family="Katagami Sans, sans-serif" font-size="12" font-weight="600">
+        <text x="0" y="20">East</text><text x="0" y="49">West</text><text x="0" y="78">Europe</text>
+      </g>
+      <g fill="#252830" text-anchor="end" font-family="OpenMono, monospace" font-size="11">
+        <text x="238" y="20">100%</text><text x="238" y="49">100%</text><text x="238" y="78">0%</text>
+      </g>
     </svg>` },
-    { name: "checklist.txt", type: "text/plain", body: "Synthetic checklist\n• Compare response times\n• Verify rollback owner\n" },
-    { name: "unused.txt", type: "text/plain", body: "Synthetic file that no page references." },
+    { name: "checklist.txt", type: "text/plain", body: [
+      "Europe rollout · Friday, 14:00 UTC",
+      "[ ] Check the last 30 minutes in East and West: p95 queue wait under 250 ms and no failed exports.",
+      "[ ] Confirm who can revert the route.",
+      "[ ] Start Europe at 10%. Return it to 0% if either traffic check fails.",
+    ].join("\n") + "\n" },
+    { name: "routing-baseline.csv", type: "text/csv", body: "region,new_queue_percent\nEast,100\nWest,100\nEurope,0\n" },
   ])
   const overview = await fixtures.page(artifact, "Overview", "text/html", `<!doctype html>
-    <meta charset="utf-8"><title>Overview</title>
-    <main><h1>Release walkthrough</h1>
-    <p>Two regions are live. The third is scheduled for Friday.</p>
-    <img src="./rollout.svg" alt="Two of three regions live"></main>`)
+    <html lang="en">
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Release walkthrough</title>
+    <style>
+      body { margin:0; background:white; color:#252830; font:17px/1.5 "Katagami Sans",system-ui,sans-serif; }
+      main { box-sizing:border-box; max-width:45rem; margin:auto; padding:clamp(24px,5vw,52px) clamp(18px,5vw,40px); }
+      h1,h2 { margin:0; font-weight:650; line-height:1.25; }
+      h1 { font-size:clamp(27px,5vw,34px); letter-spacing:-.025em; }
+      h2 { font-size:22px; }
+      p { margin:9px 0 0; }
+      code { font:.88em OpenMono,ui-monospace,monospace; }
+      figure { max-width:26rem; margin:21px 0 27px; padding:7px 0 10px; border-bottom:1px solid #e4e7ec; }
+      img { display:block; width:100%; max-width:24rem; height:auto; }
+      figcaption { margin-top:6px; color:#555d68; font-size:14px; }
+    </style>
+    <main>
+      <h1>Release walkthrough</h1>
+      <p>The new export queue serves all traffic in East and West. Europe stays on the old queue until Friday’s checks pass.</p>
+      <figure>
+        <img src="./rollout.svg" alt="East and West send 100% of export traffic to the new queue. Europe sends 0%.">
+        <figcaption>Share of export traffic on the new queue</figcaption>
+      </figure>
+      <h2>Before Europe</h2>
+      <p>At <code>14:00 UTC</code> Friday, review 30 minutes of traffic in East and West. If p95 queue wait is below <code>250 ms</code> and no exports failed, start Europe at <code>10%</code>. Return it to <code>0%</code> if either check fails during the ramp.</p>
+    </main>
+    </html>`)
   const checklist = await fixtures.page(artifact, "Verification", "text/markdown",
-    "# Verification\n\n![Regional rollout](rollout.svg)\n\n[Download the checklist](checklist.txt)")
+    `# Verification
+
+Use the same 30-minute window in East and West before changing the Europe route.
+
+![Regional rollout](rollout.svg)
+
+- Confirm p95 queue wait is below \`250 ms\` in both regions and no exports failed.
+- Confirm who can revert the route before starting Europe at \`10%\`.
+- Return Europe to \`0%\` if either traffic check fails during the ramp.
+
+[Download the checklist](checklist.txt)`)
   return { artifact_id: artifact, pages: [overview, checklist] }
 }
 
