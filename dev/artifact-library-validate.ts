@@ -54,7 +54,7 @@ async function seed() {
     SELECT id,artifact_id,title,media_type,octet_length(body),body,share_token
     FROM (VALUES
       ('${id("page", "a", "a")}','${grouped}','Quartz plan','text/markdown','cache',NULL),
-      ('${id("page", "a", "b")}','${grouped}','Quartz notes','text/plain','the CACHE and literal _ characters',gen_random_uuid()),
+      ('${id("page", "a", "b")}','${grouped}','Quartz notes','text/plain','the CACHE and literal _ characters :: ...',gen_random_uuid()),
       ('${id("page", "a", "c")}','${grouped}','Verification','text/plain','Quartz cache abcKdef',NULL),
       ('${id("page", "a", "d")}','${grouped}','Evidence','text/plain','Quartz cache',gen_random_uuid()),
       ('${id("page", "b", "a")}','${titleOnly}','Summary','text/plain','Nothing relevant',NULL),
@@ -126,6 +126,8 @@ try {
   assert.deepEqual(ids((await find({ query: "é" })).artifacts), [fileOnly])
   assert.deepEqual(ids((await find({ query: "CAFÉ" })).artifacts), [fileOnly])
   assert.deepEqual(ids((await find({ query: "É kDE" })).artifacts), [fileOnly])
+  assert.deepEqual(ids((await find({ query: ":: ..." })).artifacts), [grouped])
+  assert.deepEqual(ids((await find({ query: "_c" })).artifacts), [fileOnly])
   assert.deepEqual(ids((await find({ query: "literal _" })).artifacts), [grouped])
   assert.deepEqual(ids((await find({ query: "100%" })).artifacts), [])
   assert.deepEqual(ids((await find({ query: "kde" })).artifacts), [fileOnly, titleOnly, grouped])

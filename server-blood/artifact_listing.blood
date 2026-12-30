@@ -105,16 +105,18 @@ priv fn artifact_list(pairs: [(str, str)], reader: bool) -> str
     move out
 }
 
-// A one-character substring cannot provide a trigram. A two-character one can
-// if it starts with punctuation, which can anchor the second character at a word boundary.
+// Keep patterns that might provide a trigram on the indexed path. For example,
+// a punctuation prefix can anchor the next character at a word boundary.
 priv fn artifact_search_in_recency_order(terms: [str]) -> bool {
     for term in terms {
         let count: u64 = 0
-        for _ in term.chars() {
+        let only_ascii_separators = true
+        for c in term.chars() {
             count += 1
-            if count >= 3 { return false }
+            if c >= 128 || std.text.is_ascii_alnum(c.to_u8()) { only_ascii_separators = false }
+            if count >= 3 && !only_ascii_separators { return false }
         }
-        if count == 2 && !std.text.is_ascii_alnum(term.byte(0)) { return false }
+        if count == 2 && !only_ascii_separators && !std.text.is_ascii_alnum(term.byte(0)) { return false }
     }
     !terms.is_empty()
 }
