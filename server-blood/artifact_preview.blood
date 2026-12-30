@@ -96,3 +96,13 @@ priv fn preview_settings(has_worker: bool) -> Option<PreviewConfig>
 }
 
 priv fn active_artifact(media: str) -> bool { media == "text/html" || media == "image/svg+xml" }
+
+priv fn preview_frame_error(status: u16, reader: str) -> http.Response {
+    let target = std.json.encode(reader).replace("<", "\\u003c")
+    let body = """
+        <!doctype html><meta charset="utf-8"><script>
+        parent.postMessage({type:"spool-artifact-error",path:location.pathname,status:$status}, $target);
+        </script>
+        """
+    http.Response.text(status, move body).with_content_type("text/html; charset=utf-8")
+}
