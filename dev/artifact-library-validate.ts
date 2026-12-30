@@ -20,7 +20,6 @@ type ReaderArtifact = Artifact & {
   default_page: { page_id: string; type: string }
   source_label: string
   favorite: boolean
-  has_public_link: boolean
   shared_page?: { page_id: string; title: string }
 }
 type Listing<T> = { artifacts: T[]; next_cursor: string | null }
@@ -154,8 +153,8 @@ try {
   assert.deepEqual(filtered[0]!.matching_pages, [{ page_id: id("page", "a", "e"), title: "Quartz Cache image" }])
   assert.equal(filtered[0]!.more_matching_pages, undefined)
   assert.equal(filtered[0]!.source_label, "Artifact fixture")
-  assert.equal(filtered[0]!.has_public_link, true)
   assert.deepEqual(filtered[0]!.shared_page, { page_id: id("page", "a", "b"), title: "Quartz notes" })
+  assert.ok(!("has_public_link" in filtered[0]!))
   assert.ok(!JSON.stringify(filtered).includes("share_token"))
   assert.deepEqual(ids((await browse({ view: "shared" })).artifacts), [grouped])
 
@@ -166,7 +165,6 @@ try {
   const [starred] = (await browse({ view: "favorites", q: "quartz" })).artifacts
   assert.equal(starred?.artifact_id, grouped)
   assert.equal(starred.favorite, true)
-  assert.equal(starred.has_public_link, true)
   assert.equal(starred.shared_page, undefined)
   assert.equal(starred.updated_at, summary.updated_at)
   await request(`/api/artifacts/${grouped}/open`, reader, 204, { method: "POST" })

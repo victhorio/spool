@@ -107,16 +107,17 @@ priv fn artifact_list(pairs: [(str, str)], reader: bool) -> str
 
 priv fn artifact_list_rows(request: ArtifactListRequest, terms: [str], reader: bool) -> u64
     needs { Native, Database } fails { ArchiveError, std.Malformed } {
-    let shared_pages = "FROM artifact_pages s WHERE s.artifact_id=a.id AND s.share_token IS NOT NULL"
-    let shared_columns = if request.view == "shared" { ", shared.id AS shared_id, shared.title AS shared_title" } else { "" }
     let view = match request.view {
         "recent" | "shared" => "",
         "favorites" => " AND EXISTS (SELECT 1 FROM artifact_owner o WHERE o.artifact_id=a.id AND o.favorite)",
         _ => fail ArchiveError.Malformed,
     }
+    let shared_columns = if request.view == "shared" { ", shared.page AS shared_page" } else { "" }
     let shared_join = if request.view == "shared" { """
         JOIN LATERAL (
-            SELECT s.id,s.title $shared_pages ORDER BY s.position LIMIT 1
+            SELECT jsonb_build_object('page_id',s.id,'title',s.title) AS page
+            FROM artifact_pages s WHERE s.artifact_id=a.id AND s.share_token IS NOT NULL
+            ORDER BY s.position LIMIT 1
         ) shared ON true
         """ } else { "" }
     let kind = match request.kind {
@@ -187,12 +188,10 @@ priv fn artifact_list_rows(request: ArtifactListRequest, terms: [str], reader: b
             """
     }
     let owner_columns = if reader {
-        let sharing = if request.view == "shared" {
-            "'has_public_link',true,'shared_page',jsonb_build_object('page_id',a.shared_id,'title',a.shared_title)"
-        } else { "'has_public_link',EXISTS (SELECT 1 $shared_pages)" }
+        let sharing = if request.view == "shared" { ", 'shared_page',a.shared_page" } else { "" }
         """
-        , 'source_label',src.label, 'favorite',coalesce(owner.favorite,false), $sharing,
-        'default_page',jsonb_build_object('page_id',entry.id,'type',entry.media_type)
+        , 'source_label',src.label, 'favorite',coalesce(owner.favorite,false),
+        'default_page',jsonb_build_object('page_id',entry.id,'type',entry.media_type)$sharing
         """
     } else { "" }
     let owner_joins = if reader { """
