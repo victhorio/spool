@@ -112,7 +112,7 @@ function htmlEdits(doc: DocumentRow, edges: Map<string, Edge>, images: Map<strin
       publicEdits.every((edit, index) => edit.start === approved[index]?.start && edit.end === approved[index]?.end &&
         edit.id === approved[index]?.id && edit.anchor === approved[index]?.anchor), "public_image_scope_differs")
   }
-  return approved
+  return { approved, scoped: new Set(preview.map(edit => edit.id)) }
 }
 
 // Match the old private reader's Markdown tokenizer and image destinations.
@@ -223,8 +223,8 @@ function rewriteDocument(
   for (const name of names.values()) {
     requireProof(!occupied.has(name) && !decoded.includes(name), "name_collision")
   }
-  const edits = doc.old_media_type === "text/html" ? htmlEdits(doc, edges, images, origins, legacyHtml)
-    : markdownEdits(doc, names, origins.reader)
+  const legacy = doc.old_media_type === "text/html" ? htmlEdits(doc, edges, images, origins, legacyHtml) : undefined
+  const edits = legacy?.approved ?? markdownEdits(doc, names, origins.reader)
   const touched = new Set(edits.map(edit => edit.id))
   requireProof(touched.size === names.size && [...names.keys()].every(id => touched.has(id)), "missing_destination")
   const spliceMarker = proof("converted")
@@ -232,9 +232,17 @@ function rewriteDocument(
   const hasMention = (part: string) => collectImageMentions(decodedText(part), touched).size !== 0
   if (hasMention(residual)) {
     if (doc.old_media_type === "text/markdown") countResidual("markdown")
+    const standaloneImages = new Set<string>()
+    if (reviewedScript && legacy) {
+      for (const edge of edges.values()) {
+        const image = images.get(edge.image_id)!
+        if (!edge.embedded && !legacy.scoped.has(edge.image_id) && image.source_id === doc.source_id &&
+            image.old_share_token === null && suffixes.has(image.old_media_type)) standaloneImages.add(edge.image_id)
+      }
+    }
     requireProof(doc.old_media_type === "text/html" &&
       inspectResidualHtml(residual, [origins.reader, origins.shareReader], hasMention, countResidual,
-        reviewedScript ? { reader: origins.reader, staticImages: touched, spliceMarker } : undefined), "unclassified_destination")
+        reviewedScript ? { reader: origins.reader, staticImages: touched, standaloneImages, spliceMarker } : undefined), "unclassified_destination")
   }
   const text = sourceWithEdits(doc.text, edits, id => names.get(id)!)
   requireProof(Buffer.byteLength(text) <= limit, "page_size_limit")
