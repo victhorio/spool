@@ -1,6 +1,6 @@
 # Deployment
 
-Production is one Railway service, `spool`, with Railway PostgreSQL, served at
+Production is one Railway archive service with Railway PostgreSQL, served at
 `https://spool.example.com` through Cloudflare. Railway builds
 `server-blood/Dockerfile` from GitHub `main` on every push. The service applies
 migrations at startup, then serves on `PORT` (default 8080); Railway checks
@@ -75,21 +75,125 @@ Spool supports PostgreSQL 17 as its baseline. Artifact discovery requires a
 UTF-8 database with PostgreSQL's built-in
 [`pg_c_utf8` collation](https://www.postgresql.org/docs/17/collation.html).
 
-Migration 25 refuses archives with any live or expired legacy artifacts.
-Conversion of those archives is outside this release. After the schema upgrade,
-previous server images cannot start against the upgraded database.
+**Archives with legacy artifacts are not ready to upgrade.** Migration 25
+refuses an archive with any live or expired legacy artifacts. Do not bypass
+that check or delete artifacts to pass it. Before scheduling a cutover, agree
+on the conversion and link compatibility plan, rehearse it on a restored
+copy, and confirm the exact server image and matching client revision.
 
-Pause publishing and other artifact tool use during the upgrade. Use
-[Spool's installer](client-setup.md#install-or-upgrade) to install the daemon
-and OpenCode plugin that match the new server. If you use Yard's Antigravity
-MCP adapter, run `yard apply` with Yard's Spool checkout at the same revision
-to refresh that separate bundle. Reload active OpenCode and Antigravity
-sessions. Verify that you can publish and find a test artifact from each
-updated client before resuming normal use.
+A fresh archive needs no conversion. For a fresh installation, run the
+release image against a new database, then
+[install and enroll the clients](client-setup.md#install-or-upgrade).
+Use the applicable validation checks below before opening the archive.
+
+#### Rehearse before scheduling the upgrade
+
+- Identify the Railway project, environment, archive service, and database
+  that its deployed `DATABASE_URL` actually resolves to. Match the database
+  service or endpoint and the database name. Service names and database names
+  alone are not unique. Record the current image, deployed configuration,
+  writer epoch, and recovery target privately.
+- Take a [logical backup](https://docs.railway.com/guides/postgres-backups-restores)
+  and restore it to a separate, empty PostgreSQL instance. Keep it private,
+  with no production routes or clients. Run the old image on a copy to verify
+  recovery. Once conversion is ready, rehearse it with the release image on
+  another copy. Agree on what conversion and startup changes a restore may
+  discard. Allow time for the final backup, restore, and checks.
+- Rehearse a traffic hold for the reader, API, and artifact hosts, including
+  direct access to the Railway origin. It must block normal clients, including
+  those with valid tokens or share URLs, while allowing operator checks and
+  later admission of one upgraded machine at a time.
+
+#### Drain and stop the old writer
+
+1. Freeze changes to `main` and disable Railway's
+   [GitHub autodeploy](https://docs.railway.com/deployments/github-autodeploys)
+   before pushing the upgrade to `main`. Cancel pending archive deployments.
+2. Pause normal use of Spool from the reader, CLI, OpenCode, and Antigravity.
+   Stop issuing starts, messages, and artifact writes. On both machines, let
+   active turns and managed background work finish. Wait for
+   [delivery outcomes](messages.md#online-status-and-outcomes) to settle and
+   verify the final session updates reached the old archive.
+3. On each machine, as the user who installed Spool, run
+   `launchctl bootout "gui/$(id -u)/app.spool.daemon"`. Use
+   `launchctl print "gui/$(id -u)/app.spool.daemon"` to confirm the job is no
+   longer registered. This stops both capture and delivery. Keep both machines
+   logged in and leave their Spool settings, tokens, and local state in place.
+4. Apply and verify the traffic hold. In Railway, use
+   [Remove](https://docs.railway.com/deployments/reference#remove) on the
+   **archive deployment**, leaving PostgreSQL running. Verify there is no
+   pending deployment, active or draining archive replica, or other writer.
+   An unavailable `/healthz` alone does not establish that the writer stopped.
+5. Take the final backup of the verified database. Keep it on separate
+   storage and restore it into an isolated database. Verify a pinned export
+   and the legacy records selected for the rehearsal. Run the rehearsed
+   conversion on a copy of that restore and check the result below.
+
+#### Verify the candidate and admit traffic
+
+Run these checks on the isolated candidate before starting the production
+image. Replay URLs recorded before the upgrade, keeping their paths and
+parameters and pointing them at the corresponding isolated hosts. Use
+disposable content for write checks.
+
+- Check the image revision, migration results, `/healthz`, and the pinned
+  session export. Before opening pages or making other test writes, verify
+  the first retention sweep against the agreed retention outcome, including
+  artifacts protected by legacy grace periods or inbound image references.
+- In a signed-in reader, follow the original session citations and artifact
+  reader and download URLs. Check the intended content, favorites, and
+  expired links.
+- In a signed-out browser, verify a private reader link requires sign-in and
+  the origin rejects unsigned reader requests. If sharing is enabled, follow
+  the original share and shared-image URLs. Check they reach only the intended
+  document and its bound images. Compare rendered images, download bytes,
+  and media types against the old archive. Revoke a converted test share and
+  check that its old page and image URLs stop working.
+- In a disposable macOS profile with test credentials, install the exact
+  client revision intended for both machines. Check capture, delivery,
+  and artifact publish, find, and read with the clients you use.
+
+Proceed only if the final restore passes conversion and validation. With the
+old writer stopped and the traffic hold in place, verify the resolved
+production database endpoint and name, the exact release revision, and
+`SPOOL_REVISION_EPOCH`. Then follow the rehearsed conversion and deployment
+procedure. The image migrates at startup, before `/healthz` is ready. Verify
+startup and access boundaries before admitting any clients.
+
+When ready for new writes, upgrade and check one machine at a time. The
+[Spool installer](client-setup.md#install-or-upgrade) starts the daemon
+immediately and pins the OpenCode plugin to the same published commit. Reuse
+existing source aliases and tokens. If you use Yard's Antigravity MCP adapter,
+set Yard's Spool checkout to the same revision and run `yard apply`. Reload
+OpenCode sessions and start new Antigravity client sessions to load the new
+tools. Resume normal use and re-enable autodeploy after both machines pass.
+
+#### Recover a failed cutover
+
+- Restore the pre-upgrade backup only if the traffic hold was effective and
+  the changes since backup are limited to the agreed conversion and startup
+  changes. Startup can run retention and projection before any client
+  connects. Opening reader pages can record visits. If new capture, delivery,
+  or user writes were accepted, or an untracked write path was open, preserve
+  the upgraded database and fix forward.
+- Use the previous image on the existing database only if it still supports
+  the live schema and epoch. Otherwise use
+  [the restore procedure](#restore-a-database-backup). Start the previous image
+  with the verified recovery database and epoch. Railway's image rollback
+  restores old variables and starts immediately; it cannot set the restored
+  database target and new epoch for you or undo database writes.
+- Before reopening, reinstall matching daemon, plugin, and Yard bundle if
+  they changed. If the LaunchAgent is unchanged, bring it back with
+  `launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/app.spool.daemon.plist"`.
+  Verify capture and delivery with the recovered archive.
+
+Keep the current writer epoch for a routine in-place upgrade. If recovery
+restores a backup, reserve an epoch higher than every epoch used by the
+production archive, including one used during the failed cutover.
 
 ### Switch database writers
 
-Before stopping the sole writer for a database handoff, give in-flight
+For a handoff without a breaking schema or client change, give in-flight
 deliveries time to receive an OpenCode acknowledgement. Leave the daemons
 running so they retry capture. Verify the final backup and keep a copy on
 separate storage: a dump on the database volume shares its failure risk.
