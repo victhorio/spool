@@ -30,11 +30,7 @@ priv fn artifact_index(id: str, origin: str, cursor: Option<str> = .None) -> str
     }
     let url = artifact_url(origin, id)
     let result = query("""
-        WITH entry AS (
-            SELECT id,title,source_id,session_id,created_at,updated_at,NULL::timestamptz AS expired_at FROM artifacts WHERE id=$1
-            UNION ALL
-            SELECT id,title,source_id,session_id,created_at,updated_at,expired_at FROM expired_artifacts WHERE id=$1
-        ), pages AS (
+        WITH pages AS (
             SELECT json_agg(json_build_object(
                     'page_id',p.id, 'title',p.title, 'revision',p.revision::text, 'size',p.size,
                     'type',p.media_type, 'url',$2::text || '/pages/' || p.id
@@ -67,9 +63,10 @@ priv fn artifact_index(id: str, origin: str, cursor: Option<str> = .None) -> str
                 'name',coalesce(files.last_name,$4)
             )::text,'UTF8'),'hex') END
         )::text
-        FROM entry JOIN sources src ON src.id=entry.source_id
+        FROM artifacts entry JOIN sources src ON src.id=entry.source_id
         LEFT JOIN artifact_owner owner ON owner.artifact_id=entry.id
         CROSS JOIN pages CROSS JOIN files
+        WHERE entry.id=$1
         """, [id.clone(), move url, "$position", move name])?
     defer Native.clear(result)
     if Native.rows(result) == 0 { fail ArchiveError.Missing }

@@ -71,7 +71,7 @@ try {
   await waitFor("archive timeline projections", async () =>
     await stack.sql("SELECT count(*) FROM timeline_entries WHERE items IS NULL") === "0" || undefined,
     30_000, stack.signal)
-  await stack.sql(`INSERT INTO expired_artifacts
+  await stack.sql(`INSERT INTO artifacts
     (id, source_id, session_id, title, created_at, updated_at, expired_at)
     VALUES ('art_aaaaaaaaaaaa', '${sources.laptop!.source_id}', 'ses_paged', 'Expired planning notes',
             now() - interval '3 days', now() - interval '3 days', now())`)

@@ -35,7 +35,8 @@ printf '%s' "$names"
       CASE WHEN letter='d' THEN gen_random_uuid() END
     FROM unnest(ARRAY['a','b','c','d']) letter;
     INSERT INTO artifact_owner(artifact_id,favorite,last_opened_at)
-    VALUES ('${protectedArtifacts[0]}',true,NULL),('${protectedArtifacts[1]}',false,now()-interval '59 days');
+    VALUES ('${expired}',false,now()-interval '61 days'),
+           ('${protectedArtifacts[0]}',true,NULL),('${protectedArtifacts[1]}',false,now()-interval '59 days');
     INSERT INTO artifact_previews(token_hash,page_id,revision,expires_at)
     VALUES ('\\x00','page_aaaaaaaaaaaa',1,now()+interval '1 hour');
     INSERT INTO artifact_attachments(id,artifact_id,name,media_type,size,content)
@@ -87,7 +88,15 @@ try {
   })
   assert.deepEqual(tombstone.pages, [])
   assert.deepEqual(tombstone.attachments, [])
-  assert.equal(await stack.sql(`SELECT count(*) FROM artifact_previews WHERE page_id='page_aaaaaaaaaaaa'`), "0")
+  assert.equal(await stack.sql(`SELECT
+    (SELECT count(*) FROM artifact_previews WHERE page_id='page_aaaaaaaaaaaa'),
+    (SELECT count(*) FROM artifact_owner WHERE artifact_id='${expired}')`), "0|0")
+  await responseJson(`/v1/artifacts/${expired}`, 404, json("PATCH", { title: "Cannot rename an expired artifact" }))
+  await responseJson(pageAdd(expired, "Cannot republish"), 404, document("POST", "a"))
+  await responseJson(`/v1/artifacts/${expired}/attachments`, 404, document("POST",
+    '[{"name":"new.txt","type":"text/plain","size":1}]\na', "application/vnd.spool.attachment-batch"))
+  await responseJson(pagePath("page_aaaaaaaaaaaa"), 404)
+  await responseJson("/v1/attachments/att_aaaaaaaaaaaa/content", 404)
   for (const id of protectedArtifacts) assert.equal((await responseJson(`/v1/artifacts/${id}`, 200)).expired_at, null)
   assert.deepEqual(JSON.parse(await stack.admin("artifact", "purge", expired)), { id: expired, deleted: true })
   await responseJson(`/v1/artifacts/${expired}`, 404)
@@ -225,9 +234,18 @@ try {
   await responseJson(firstRoute, 200, json("PATCH", { expected_revision: "4", delete: true }))
   assert.equal((await responseJson(artifactRoute, 200)).pages[0].page_id, second.page_id)
 
+  const expiredSibling = "art_hhhhhhhhhhhh"
+  await stack.sql(`INSERT INTO artifacts (id,source_id,session_id,title,expired_at)
+    VALUES ('${expiredSibling}','${primary.source_id}','${session}','Expired sibling',now())`)
+  await responseJson(`/v1/artifacts/${expiredSibling}`, 200)
   await stack.admin("session", "purge", primary.source_id, session)
   await responseJson(artifactRoute, 404)
+  await responseJson(`/v1/artifacts/${expiredSibling}`, 404)
   await responseJson(pagePath(second.page_id), 404)
+  const fromPurgedSession = await create("Another artifact", session)
+  await responseJson(pageAdd(fromPurgedSession, "Published after session purge"), 201, document("POST", "a"))
+  assert.equal((await responseJson(`/v1/artifacts/${fromPurgedSession}`, 200)).session, initial.session)
+  await stack.admin("artifact", "purge", fromPurgedSession)
   await stack.admin("artifact", "purge", bind)
   assert.equal(await stack.sql(`SELECT count(*) FROM artifact_attachments WHERE artifact_id='${bind}'`), "0")
 

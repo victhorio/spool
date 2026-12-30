@@ -146,7 +146,7 @@ priv fn artifact_list_rows(request: ArtifactListRequest, terms: [str], reader: b
         }
         candidates = """
             JOIN (
-                SELECT id FROM artifacts WHERE published_at IS NOT NULL$titles
+                SELECT id FROM live_artifacts WHERE published_at IS NOT NULL$titles
                 UNION
                 SELECT p.artifact_id FROM artifact_pages p WHERE true$kind$pages
                 UNION
@@ -196,7 +196,7 @@ priv fn artifact_list_rows(request: ArtifactListRequest, terms: [str], reader: b
     query("""
         WITH selected AS (
             SELECT a.id,a.title,a.source_id,a.created_at,a.updated_at
-            FROM artifacts a $candidates
+            FROM live_artifacts a $candidates
             WHERE a.published_at IS NOT NULL AND (a.updated_at,a.id)<($2::timestamptz,$3)$view$has_kind
             ORDER BY a.updated_at DESC,a.id DESC LIMIT $1::int
         )

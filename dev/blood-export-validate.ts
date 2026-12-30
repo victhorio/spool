@@ -178,6 +178,7 @@ try {
   await stack.sql(`CREATE ROLE export_reader LOGIN PASSWORD 'local-export-only';
     GRANT CREATE ON SCHEMA public TO export_reader;
     GRANT SELECT ON _sqlx_migrations, archive_revision_state, artifact_page_attachments TO export_reader;
+    GRANT SELECT, UPDATE ON live_artifacts TO export_reader;
     GRANT SELECT, INSERT ON session_refs TO export_reader;
     GRANT SELECT, INSERT ON delivery_instances, managed_sessions TO export_reader;
     GRANT UPDATE (instance, admitted) ON managed_sessions TO export_reader;
@@ -185,7 +186,7 @@ try {
     GRANT UPDATE (epoch) ON archive_revision_state TO export_reader;
     GRANT SELECT, INSERT, UPDATE, DELETE ON sessions, messages, timeline_entries, sources,
       artifacts, artifact_owner, artifact_pages, artifact_attachments, artifact_page_attachment_refs,
-      expired_artifacts, machine_presence, deliveries, device_logins, artifact_previews TO export_reader;`)
+       machine_presence, deliveries, device_logins, artifact_previews TO export_reader;`)
   assert.match(await stack.sql(`SELECT rolpassword FROM pg_authid WHERE rolname='export_reader'`), /^SCRAM-SHA-256\$/)
   const address = await stack.compose("port", "db", "5432")
   assert.match(address, /^127\.0\.0\.1:\d+$/)
@@ -1060,7 +1061,7 @@ try {
   await stack.compose("stop", "server")
   await stack.sql(`UPDATE artifacts SET published_at=now()-interval '3 days' WHERE id IN ('${expiredId}', '${documentId}')`)
   const sweep = await operator("artifact", "sweep", "--dry-run")
-  assert.deepEqual(sweep.eligible.map(({ id }: { id: string }) => id), [expiredId])
+  assert.deepEqual(sweep.eligible.map(({ artifact_id }: { artifact_id: string }) => artifact_id), [expiredId])
   const projectorLog = Bun.file(path.join(root, "blood-projector.log"))
   projectorServer = Bun.spawn(bloodCommand(["serve", "0"], pgEnv), {
     stdin: "ignore", stdout: "ignore", stderr: projectorLog,
@@ -1073,7 +1074,7 @@ try {
   assert.equal(await stack.sql(`SELECT invalid_evidence FROM timeline_entries WHERE message_id='packed'`), "f") // already published
   assert.equal(await stack.sql(`SELECT archive_title FROM sessions WHERE session_id='${laterSession}'`), "Reader snow")
   await waitFor("artifact retention", async () => {
-    const found = await stack.sql(`SELECT count(*) FROM expired_artifacts WHERE id='${expiredId}'`)
+    const found = await stack.sql(`SELECT count(*) FROM artifacts WHERE id='${expiredId}' AND expired_at IS NOT NULL`)
     return found === "1" ? true : undefined
   }, 10000, stack.signal)
   const projectorAddress = (await projectorLog.text()).match(/spool-archive listening on (127\.0\.0\.1:\d+)/)?.[1]

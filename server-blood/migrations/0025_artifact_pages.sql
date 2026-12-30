@@ -20,11 +20,21 @@ CREATE TABLE artifacts (
     title text NOT NULL CHECK (octet_length(title) BETWEEN 1 AND 256),
     created_at timestamptz NOT NULL DEFAULT statement_timestamp(),
     updated_at timestamptz NOT NULL DEFAULT statement_timestamp(),
-    published_at timestamptz
+    published_at timestamptz,
+    expired_at timestamptz
 );
 
-CREATE INDEX artifacts_recent ON artifacts (updated_at DESC, id DESC) WHERE published_at IS NOT NULL;
-CREATE INDEX artifacts_retention ON artifacts (published_at, id) WHERE published_at IS NOT NULL;
+-- Empty artifacts are live until they expire.
+CREATE VIEW live_artifacts AS
+    SELECT id, source_id, session_id, title, created_at, updated_at, published_at
+    FROM artifacts WHERE expired_at IS NULL;
+
+CREATE INDEX artifacts_recent ON artifacts (updated_at DESC, id DESC)
+    WHERE expired_at IS NULL AND published_at IS NOT NULL;
+CREATE INDEX artifacts_retention ON artifacts (published_at, id)
+    WHERE expired_at IS NULL AND published_at IS NOT NULL;
+-- Quota also counts files on unpublished artifacts.
+CREATE INDEX artifacts_live_source ON artifacts (source_id, id) WHERE expired_at IS NULL;
 CREATE INDEX artifacts_session ON artifacts (source_id, session_id);
 
 CREATE CONSTRAINT TRIGGER artifacts_reserve_session_ref AFTER INSERT ON artifacts
@@ -90,18 +100,6 @@ CREATE TABLE artifact_owner (
     favorite boolean NOT NULL DEFAULT false,
     last_opened_at timestamptz
 );
-
-CREATE TABLE expired_artifacts (
-    id text PRIMARY KEY,
-    source_id uuid NOT NULL REFERENCES sources (id),
-    session_id text,
-    title text NOT NULL,
-    created_at timestamptz NOT NULL,
-    updated_at timestamptz NOT NULL,
-    expired_at timestamptz NOT NULL
-);
-
-CREATE INDEX expired_artifacts_session ON expired_artifacts (source_id, session_id);
 
 CREATE TABLE artifact_previews (
     token_hash bytea PRIMARY KEY,

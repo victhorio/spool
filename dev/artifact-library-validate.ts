@@ -47,8 +47,8 @@ async function seed() {
       ('${fileOnly}','${owner}','File summary',now(),'${updated}'::timestamptz+interval '1 microsecond'),
       ('${splitTerms}','${owner}','Split terms',now(),'${updated}'),
       ('${empty}','${owner}','Hidden Quartz cache',NULL,'${updated}');
-    INSERT INTO expired_artifacts(id,source_id,title,created_at,updated_at,expired_at)
-    VALUES ('${expired}','${owner}','Expired Quartz cache',now(),now(),now());
+    INSERT INTO artifacts(id,source_id,title,created_at,updated_at,published_at,expired_at)
+    VALUES ('${expired}','${owner}','Expired Quartz cache',now(),now(),now(),now());
 
     INSERT INTO artifact_pages(id,artifact_id,title,media_type,size,text_content,share_token)
     SELECT id,artifact_id,title,media_type,octet_length(body),body,share_token
@@ -128,14 +128,19 @@ try {
   assert.deepEqual(ids((await find({ query: "kde" })).artifacts), [fileOnly, titleOnly, grouped])
 
   // PostgreSQL's trigram extraction can split a Unicode case variant in the C locale.
-  // Verify the normalized text is found through each index, even in this small fixture.
   const indexedSearch = `
-    SELECT id FROM artifacts WHERE published_at IS NOT NULL AND lower(title COLLATE pg_c_utf8) LIKE '%kde%'
+    SELECT id FROM live_artifacts WHERE published_at IS NOT NULL AND lower(title COLLATE pg_c_utf8) LIKE '%kde%'
     UNION ALL
     SELECT id FROM artifact_pages WHERE lower((title || ' ' || coalesce(text_content,'')) COLLATE pg_c_utf8) LIKE '%kde%'
     UNION ALL
     SELECT id FROM artifact_attachments WHERE lower(name COLLATE pg_c_utf8) LIKE '%kde%'`
-  const plan = await stack.sql(`SET enable_seqscan TO off; EXPLAIN (COSTS OFF) ${indexedSearch}`)
+  // Check GIN eligibility without the cheaper B-tree scans on this tiny fixture.
+  const plan = await stack.sql(`
+    BEGIN;
+    DROP INDEX artifacts_recent, artifacts_retention, artifacts_live_source;
+    SET LOCAL enable_seqscan TO off;
+    EXPLAIN (COSTS OFF) ${indexedSearch};
+    ROLLBACK;`)
   for (const index of ["artifacts_title_search", "artifact_pages_search", "artifact_attachments_name_search"]) {
     assert.ok(plan.includes(`Bitmap Index Scan on ${index}`), plan)
   }
@@ -153,6 +158,7 @@ try {
   assert.deepEqual(ids((await browse({ view: "shared" })).artifacts), [grouped])
 
   await favorite(expired, true, 404)
+  await request(`/api/artifacts/${expired}/open`, reader, 404, { method: "POST" })
   await favorite(grouped, true)
   await favorite(grouped, true)
   const [starred] = (await browse({ view: "favorites", q: "quartz" })).artifacts

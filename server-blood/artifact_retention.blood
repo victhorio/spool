@@ -10,13 +10,13 @@ priv fn record_artifact(id: str, favorite: Option<bool>) needs { Native, Databas
     let result = if favorite is .Some(value) {
         query("""
             INSERT INTO artifact_owner (artifact_id,favorite)
-            SELECT id,$2::bool FROM artifacts WHERE id=$1 FOR KEY SHARE
+            SELECT id,$2::bool FROM live_artifacts WHERE id=$1 FOR KEY SHARE
             ON CONFLICT (artifact_id) DO UPDATE SET favorite=excluded.favorite RETURNING artifact_id
             """, [id.clone(), "$value"])?
     } else {
         query("""
             INSERT INTO artifact_owner (artifact_id,last_opened_at)
-            SELECT id,statement_timestamp() FROM artifacts WHERE id=$1 FOR KEY SHARE
+            SELECT id,statement_timestamp() FROM live_artifacts WHERE id=$1 FOR KEY SHARE
             ON CONFLICT (artifact_id) DO UPDATE
             SET last_opened_at=greatest(artifact_owner.last_opened_at,excluded.last_opened_at) RETURNING artifact_id
             """, [id.clone()])?
@@ -26,7 +26,7 @@ priv fn record_artifact(id: str, favorite: Option<bool>) needs { Native, Databas
 }
 
 priv const RETENTION_RULE: str = """
-    FROM artifacts a
+    FROM live_artifacts a
     LEFT JOIN artifact_owner owner ON owner.artifact_id=a.id
     CROSS JOIN LATERAL (SELECT greatest(
         a.published_at+interval '48 hours',owner.last_opened_at+interval '1440 hours'
@@ -51,32 +51,33 @@ priv fn maintain_artifacts() needs { Native, Database, std.sys.Clock, std.sys.St
 priv fn maintain_artifact_batch() needs { Native, Database } fails { ArchiveError, std.Malformed } {
     let connection = Database.acquire()?
     defer Database.release(connection)
-    execute_on(connection, "BEGIN")?
-    let gate = query_on(connection, """
-        SELECT pg_try_advisory_xact_lock(187394170,10)::text
-        """, [])?
-    defer Native.clear(gate)
-    if required_text(gate, 0, 0)? != "true" { execute_on(connection, "ROLLBACK")?; return }
+    execute_on(connection, "BEGIN ISOLATION LEVEL READ COMMITTED")?
     execute_on(connection, "DELETE FROM artifact_previews WHERE expires_at<=now()")?
     let candidates = query_on(connection, """
-        SELECT a.id $RETENTION_RULE ORDER BY a.published_at,a.id LIMIT 100 FOR UPDATE OF a SKIP LOCKED
+        SELECT ARRAY(
+            SELECT a.id $RETENTION_RULE
+            ORDER BY a.published_at,a.id LIMIT 100 FOR UPDATE OF a SKIP LOCKED
+        )::text
         """, [])?
     defer Native.clear(candidates)
-    let ids: Vec<str> = []
-    for i in 0..Native.rows(candidates).to_u64() { ids.push(required_text(candidates, i.to_i32(), 0)?) }
-    if !ids.is_empty() {
-        // Recheck owner activity after the candidate row locks are held.
-        Native.clear(query_on(connection, """
-            WITH deleted AS (
-              DELETE FROM artifacts WHERE id IN (
-                SELECT a.id $RETENTION_RULE AND a.id IN (SELECT json_array_elements_text($1::json))
-              )
-              RETURNING id,source_id,session_id,title,created_at,updated_at
+    let locked_ids = required_text(candidates, 0, 0)?
+    if locked_ids != "{}" {
+        // Recheck activity and shares in a fresh snapshot after locking the candidates.
+        let marked = query_on(connection, """
+            WITH expired AS (
+                UPDATE artifacts SET expired_at=now() WHERE id IN (
+                    SELECT a.id $RETENTION_RULE AND a.id=ANY($1::text[])
+                )
+                RETURNING id
             )
-            INSERT INTO expired_artifacts
-              (id,source_id,session_id,title,created_at,updated_at,expired_at)
-            SELECT deleted.*,now() FROM deleted
-            """, [std.json.encode(ids)])?)
+            SELECT ARRAY(SELECT id FROM expired)::text
+            """, [locked_ids.clone()])?
+        defer Native.clear(marked)
+        let expired_ids = required_text(marked, 0, 0)?
+        // Page and attachment reads rely on their rows disappearing when expiry commits.
+        for table in ["artifact_pages", "artifact_attachments", "artifact_owner"] {
+            Native.clear(query_on(connection, "DELETE FROM $table WHERE artifact_id=ANY($1::text[])", [expired_ids.clone()])?)
+        }
     }
     execute_on(connection, "COMMIT")?
 }
@@ -96,7 +97,7 @@ priv fn preview_retention() -> str needs { Native, Database } fails { ArchiveErr
     for i in 0..std.num.min(count, 100) {
         let row = i.to_i32()
         out.begin_object()
-        out.field_str("id", required_text(result, row, 0)?)
+        out.field_str("artifact_id", required_text(result, row, 0)?)
         out.field_str("title", required_text(result, row, 1)?)
         out.field_str("expires_at", required_text(result, row, 2)?)
         out.end_object()

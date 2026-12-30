@@ -5,7 +5,6 @@ priv fn purge_session(source: str, session: str, epoch: u32) -> str
     let connection = Database.acquire()?
     defer Database.release(connection)
     begin_archive_write(connection, epoch)?
-    lock_artifact_lifecycle(connection)?
     cancel_deliveries(connection, source, .Some(session.clone()))?
     let pair = [source.clone(), session.clone()]
     let inserted = query_on(connection, """
@@ -21,7 +20,7 @@ priv fn purge_session(source: str, session: str, epoch: u32) -> str
         """, [source.clone(), session.clone(), "$created"])?
     defer Native.clear(locked)
     let revision = required_text(locked, 0, 0)?
-    for table in ["artifacts", "expired_artifacts", "messages"] {
+    for table in ["artifacts", "messages"] {
         Native.clear(query_on(connection, "DELETE FROM $table WHERE source_id=$1::uuid AND session_id=$2", pair)?)
     }
     Native.clear(query_on(connection, """
@@ -68,18 +67,9 @@ priv fn rebuild_timeline(source: str, session: str) -> str
 }
 
 priv fn purge_artifact(id: str) -> str needs { Native, Database } fails { ArchiveError, std.Malformed } {
-    let connection = Database.acquire()?
-    defer Database.release(connection)
-    execute_on(connection, "BEGIN")?
-    lock_artifact_lifecycle(connection)?
-    let removed = query_on(connection, """
-        WITH live AS (DELETE FROM artifacts WHERE id=$1 RETURNING id),
-        expired AS (DELETE FROM expired_artifacts WHERE id=$1 RETURNING id)
-        SELECT id FROM live UNION ALL SELECT id FROM expired
-        """, [id.clone()])?
+    let removed = query("DELETE FROM artifacts WHERE id=$1 RETURNING id", [id.clone()])?
     defer Native.clear(removed)
     if Native.rows(removed) == 0 { fail ArchiveError.Missing }
-    execute_on(connection, "COMMIT")?
     "{\"id\":\"$id\",\"deleted\":true}"
 }
 
