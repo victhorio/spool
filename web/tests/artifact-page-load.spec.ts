@@ -45,9 +45,10 @@ test("switching HTML pages retains live previews until the revision changes", as
   const id = await fixtures.create("Preview reuse")
   const first = await fixtures.page(id, "Alpha", "text/html", '<input><div style="height:3000px"></div>')
   const second = await fixtures.page(id, "Beta", "text/html", "<h1>Second</h1>")
-  await fixtures.page(id, "Gamma", "text/html", "<h1>Third</h1>")
+  const third = await fixtures.page(id, "Gamma", "text/html", "<h1>Third</h1>")
   const alpha = page.getByRole("link", { name: "Alpha", exact: true })
   const beta = page.getByRole("link", { name: "Beta", exact: true })
+  const gamma = page.getByRole("link", { name: "Gamma", exact: true })
   const frame = page.frameLocator("iframe:visible")
   const grants: string[] = []
   const frames: string[] = []
@@ -72,7 +73,9 @@ test("switching HTML pages retains live previews until the revision changes", as
     gate.resolve()
   }
   await expect(frame.getByRole("heading")).toHaveText("Second")
-  for (const [tab, entry] of [[alpha, first], [beta, second], [alpha, first]] as const) {
+  await gamma.click()
+  await expect(frame.getByRole("heading")).toHaveText("Third")
+  for (const [tab, entry] of [[alpha, first], [beta, second], [gamma, third], [alpha, first]] as const) {
     const checked = page.waitForResponse(response => response.url().endsWith(`/pages/${entry.page_id}`))
     await tab.click()
     await checked
@@ -80,8 +83,8 @@ test("switching HTML pages retains live previews until the revision changes", as
   }
   await expect(frame.locator("input")).toHaveValue("Kept")
   expect(await frame.locator("body").evaluate(() => window.scrollY)).toBe(420)
-  expect(grants).toHaveLength(2)
-  expect(frames).toHaveLength(2)
+  expect(grants).toHaveLength(3)
+  expect(frames).toHaveLength(3)
   await fixtures.replace(second, "text/html", "<h1>Updated</h1>")
   const replacement = Promise.withResolvers<void>()
   await page.route(`**/api${artifactHref(id, second.page_id)}/preview?revision=2`, async route => {
@@ -99,16 +102,35 @@ test("switching HTML pages retains live previews until the revision changes", as
   }
   await expect(frame.getByRole("heading")).toHaveText("Updated")
   await expect(share).toBeVisible()
-  expect(grants).toHaveLength(3)
-  await expect(page.locator("iframe")).toHaveCount(2)
-  await alpha.click()
-  await expect(frame.locator("input")).toHaveValue("Kept")
-  await page.getByRole("link", { name: "Gamma", exact: true }).click()
+  await gamma.click()
   await expect(frame.getByRole("heading")).toHaveText("Third")
-  await expect(page.locator("iframe")).toHaveCount(2)
   await alpha.click()
   await expect(frame.locator("input")).toHaveValue("Kept")
   expect(grants).toHaveLength(4)
+  expect(frames).toHaveLength(4)
+})
+
+test("inactive previews expire independently without interrupting the visible page", async ({ page, fixtures }) => {
+  test.skip(!previewOrigin, "Requires a preview origin")
+  const id = await fixtures.create("Independent preview lifetimes")
+  for (const title of ["Alpha", "Beta", "Gamma"]) {
+    await fixtures.page(id, title, "text/html", `<h1>${title}</h1>`)
+  }
+  await page.clock.install()
+  await page.goto(artifactHref(id))
+  const heading = page.frameLocator("iframe:visible").getByRole("heading")
+  await expect(heading).toHaveText("Alpha")
+  await page.clock.fastForward(5 * 60_000)
+  for (const title of ["Beta", "Gamma"]) {
+    await page.getByRole("link", { name: title, exact: true }).click()
+    await expect(heading).toHaveText(title)
+  }
+  await page.clock.fastForward(10 * 60_000)
+  await expect(page.locator('iframe[title="Alpha"]')).toHaveCount(0)
+  await expect(page.locator('iframe[title="Beta"]')).toHaveCount(1)
+  await page.clock.fastForward(5 * 60_000)
+  await expect(page.locator("iframe")).toHaveCount(1)
+  await expect(heading).toHaveText("Gamma")
 })
 
 test("a pending visit belongs to the artifact across page switches", async ({ page, fixtures }) => {

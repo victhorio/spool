@@ -13,41 +13,45 @@ export function pageKey(page: ArtifactPage) {
   return `${page.page_id}:${page.revision}`
 }
 
-// Moving a live iframe in the DOM reloads it. Preserve insertion order, even on
-// a cache hit. A replacement revision takes its page's place in the two-page limit.
-function retain({ entries, front }: Cache, result: PageResult): Cache {
-  const id = result.page.page_id
-  const sibling = front === id
-    ? entries.find(item => item.page.page_id !== id)
-    : entries.find(item => item.page.page_id === front)
-  return { entries: sibling ? [sibling, result] : [result], front: id }
+function expired(entry: PageResult, front: string | undefined, now: number) {
+  return entry.page.page_id !== front && entry.expiresAt !== undefined && entry.expiresAt <= now
 }
 
 export function usePageBodies(target: string | undefined, selected: ArtifactPage | undefined, unavailable?: "artifact" | "page") {
   const [cache, setCache] = useState<Cache>({ entries: [] })
-  const settle = useCallback((result: PageResult) => setCache(previous => retain(previous, result)), [])
+  const settle = useCallback((result: PageResult) => {
+    setCache(({ entries }) => {
+      // The incoming body is already last in the DOM. Moving any sibling iframe reloads it.
+      const front = result.page.page_id
+      return { entries: [...entries.filter(entry => entry.page.page_id !== front), result], front }
+    })
+  }, [])
 
   const key = selected && !unavailable ? pageKey(selected) : undefined
-  const kept = cache.entries.filter(({ page, outcome, expiresAt }) => {
-    if (unavailable === "artifact" || unavailable === "page" && page.page_id === target) return false
+  const now = Date.now()
+  const kept = cache.entries.filter(entry => {
+    if (unavailable === "artifact" || unavailable === "page" && entry.page.page_id === target) return false
     // A suspended browser can resume navigation before its eviction timer runs.
-    if (expiresAt !== undefined && page.page_id !== cache.front && expiresAt <= Date.now()) return false
-    return outcome === "ready" || pageKey(page) === key
+    if (expired(entry, cache.front, now)) return false
+    return entry.outcome === "ready" || pageKey(entry.page) === key
   })
   const cached = kept.find(entry => entry.page.page_id === target)
   const front = cached?.page.page_id ?? cache.front
   if (kept.length !== cache.entries.length || front !== cache.front) setCache({ entries: kept, front })
 
   const visible = unavailable ? undefined : kept.find(entry => entry.page.page_id === front)?.page
-  const inactive = kept.find(entry => entry.page !== visible && entry.expiresAt !== undefined)
+  let nextExpiry = Infinity
+  for (const entry of kept) {
+    if (entry.page.page_id !== front && entry.expiresAt !== undefined) nextExpiry = Math.min(nextExpiry, entry.expiresAt)
+  }
   useEffect(() => {
-    if (inactive?.expiresAt === undefined) return
+    if (nextExpiry === Infinity) return
     const timer = setTimeout(() => {
-      setCache(state => state.front === inactive.page.page_id ? state :
-        { ...state, entries: state.entries.filter(item => item !== inactive) })
-    }, Math.max(0, inactive.expiresAt - Date.now()))
+      const now = Date.now()
+      setCache(state => ({ ...state, entries: state.entries.filter(entry => !expired(entry, state.front, now)) }))
+    }, Math.max(0, nextExpiry - Date.now()))
     return () => clearTimeout(timer)
-  }, [inactive])
+  }, [nextExpiry])
 
   let status: PageStatus = "loading"
   if (unavailable) status = "unavailable"
