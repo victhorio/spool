@@ -40,6 +40,162 @@ function visits(page: Page, artifact: string) {
   return writes
 }
 
+test("switching HTML pages retains live previews until the revision changes", async ({ page, fixtures }) => {
+  test.skip(!previewOrigin, "Requires a preview origin")
+  const id = await fixtures.create("Preview reuse")
+  const first = await fixtures.page(id, "Alpha", "text/html", '<input><div style="height:3000px"></div>')
+  const second = await fixtures.page(id, "Beta", "text/html", "<h1>Second</h1>")
+  await fixtures.page(id, "Gamma", "text/html", "<h1>Third</h1>")
+  const alpha = page.getByRole("link", { name: "Alpha", exact: true })
+  const beta = page.getByRole("link", { name: "Beta", exact: true })
+  const frame = page.frameLocator("iframe:visible")
+  const grants: string[] = []
+  const frames: string[] = []
+  page.on("request", request => {
+    const url = new URL(request.url())
+    if (url.pathname.endsWith("/preview")) grants.push(url.pathname)
+    if (url.origin === previewOrigin && url.pathname.endsWith("/frame")) frames.push(url.pathname)
+  })
+  await page.goto(artifactHref(id, first.page_id))
+  await frame.locator("input").fill("Kept")
+  await frame.locator("body").evaluate(() => window.scrollTo(0, 420))
+  const gate = Promise.withResolvers<void>()
+  await page.route(`**/api${artifactHref(id, second.page_id)}/preview?*`, async route => {
+    await gate.promise
+    await route.continue()
+  })
+  try {
+    await beta.click()
+    await expect(beta).toHaveAttribute("aria-busy", "true")
+    await expect(frame.locator("input")).toHaveValue("Kept")
+  } finally {
+    gate.resolve()
+  }
+  await expect(frame.getByRole("heading")).toHaveText("Second")
+  for (const [tab, entry] of [[alpha, first], [beta, second], [alpha, first]] as const) {
+    const checked = page.waitForResponse(response => response.url().endsWith(`/pages/${entry.page_id}`))
+    await tab.click()
+    await checked
+    await expect(tab).not.toHaveAttribute("aria-busy", "true")
+  }
+  await expect(frame.locator("input")).toHaveValue("Kept")
+  expect(await frame.locator("body").evaluate(() => window.scrollY)).toBe(420)
+  expect(grants).toHaveLength(2)
+  expect(frames).toHaveLength(2)
+  await fixtures.replace(second, "text/html", "<h1>Updated</h1>")
+  const replacement = Promise.withResolvers<void>()
+  await page.route(`**/api${artifactHref(id, second.page_id)}/preview?revision=2`, async route => {
+    await replacement.promise
+    await route.continue()
+  })
+  const share = page.getByRole("button", { name: "Share", exact: true })
+  try {
+    await beta.click()
+    await expect(beta).toHaveAttribute("aria-busy", "true")
+    await expect(frame.getByRole("heading")).toHaveText("Second")
+    await expect(share).toHaveCount(0)
+  } finally {
+    replacement.resolve()
+  }
+  await expect(frame.getByRole("heading")).toHaveText("Updated")
+  await expect(share).toBeVisible()
+  expect(grants).toHaveLength(3)
+  await expect(page.locator("iframe")).toHaveCount(2)
+  await alpha.click()
+  await expect(frame.locator("input")).toHaveValue("Kept")
+  await page.getByRole("link", { name: "Gamma", exact: true }).click()
+  await expect(frame.getByRole("heading")).toHaveText("Third")
+  await expect(page.locator("iframe")).toHaveCount(2)
+  await alpha.click()
+  await expect(frame.locator("input")).toHaveValue("Kept")
+  expect(grants).toHaveLength(4)
+})
+
+test("a pending visit belongs to the artifact across page switches", async ({ page, fixtures }) => {
+  const id = await fixtures.create("One visit")
+  await fixtures.page(id, "Alpha", "text/plain", "First body")
+  await fixtures.page(id, "Beta", "text/plain", "Second body")
+  const writes = visits(page, id)
+  const gate = Promise.withResolvers<void>()
+  await page.route(`**/api${artifactHref(id)}/open`, async route => {
+    await gate.promise
+    await route.continue()
+  })
+  await page.clock.install()
+  try {
+    await page.goto(artifactHref(id))
+    await expect.poll(() => writes.length).toBe(1)
+    await page.getByRole("link", { name: "Beta", exact: true }).click()
+    await expect(page.getByText("Second body")).toBeVisible()
+    await page.clock.fastForward(1000)
+    expect(writes).toHaveLength(1)
+  } finally {
+    gate.resolve()
+  }
+})
+
+test("an expired artifact removes all live previews", async ({ page, fixtures }) => {
+  test.skip(!previewOrigin, "Requires a preview origin")
+  const id = await fixtures.create("Preview lifetime")
+  await fixtures.page(id, "Alpha", "text/html", "<h1>First</h1>")
+  await fixtures.page(id, "Beta", "text/html", "<h1>Second</h1>")
+  await page.goto(artifactHref(id))
+  const heading = page.frameLocator("iframe:visible").getByRole("heading")
+  await expect(heading).toHaveText("First")
+  await page.getByRole("link", { name: "Beta", exact: true }).click()
+  await expect(heading).toHaveText("Second")
+  await expect(page.locator("iframe")).toHaveCount(2)
+  await page.route(`**/api${artifactHref(id)}`, async route => {
+    const response = await route.fetch()
+    const detail = await response.json()
+    detail.artifact.expired_at = new Date().toISOString()
+    detail.artifact.pages = []
+    await route.fulfill({ response, json: detail })
+  })
+  await page.goBack()
+  await expect(page.getByText("This artifact expired.")).toBeVisible()
+  await expect(page.locator("iframe")).toHaveCount(0)
+})
+
+test("returning retries an unconfirmed frame and renews an old preview", async ({ page, fixtures }) => {
+  test.skip(!previewOrigin, "Requires a preview origin")
+  const id = await fixtures.create("Preview recovery")
+  await fixtures.page(id, "Alpha", "text/html", "<h1>Recovered</h1>")
+  await fixtures.page(id, "Beta", "text/plain", "Second body")
+  await page.route(`${previewOrigin}/p/*/frame`, route => route.fulfill({
+    status: 503, contentType: "text/html", body: "<h1>Temporary failure</h1>",
+  }), { times: 1 })
+  await page.clock.install()
+  await page.goto(artifactHref(id))
+  const heading = page.frameLocator("iframe:visible").getByRole("heading")
+  await expect(heading).toHaveText("Temporary failure")
+  const beta = page.getByRole("link", { name: "Beta", exact: true })
+  const alpha = page.getByRole("link", { name: "Alpha", exact: true })
+  await beta.click()
+  await expect(page.getByText("Second body")).toBeVisible()
+  await expect(page.locator("iframe")).toHaveCount(0)
+  await alpha.click()
+  await expect(heading).toHaveText("Recovered")
+  const grant = await page.locator("iframe").getAttribute("src")
+  await beta.click()
+  await expect(page.getByText("Second body")).toBeVisible()
+  await page.clock.fastForward(15 * 60_000)
+  await expect(page.locator("iframe")).toHaveCount(0)
+  await alpha.click()
+  await expect(heading).toHaveText("Recovered")
+  const renewed = await page.locator("iframe").getAttribute("src")
+  expect(renewed).not.toBe(grant)
+
+  await beta.click()
+  await expect(page.getByText("Second body")).toBeVisible()
+  // Simulate sleep: wall time advances without firing the scheduled timeout.
+  await page.clock.setSystemTime(new Date(await page.evaluate(() => Date.now()) + 20 * 60_000))
+  await expect(page.locator("iframe")).toHaveCount(1)
+  await alpha.click()
+  await expect(heading).toHaveText("Recovered")
+  await expect(page.locator("iframe")).not.toHaveAttribute("src", renewed!)
+})
+
 test("a sibling and Back fetch current page summaries instead of using cached index revisions", async ({ page, fixtures }) => {
   const id = await fixtures.create("Changing sibling revisions")
   const first = await fixtures.page(id, "First", "text/plain", "Original first body")
@@ -96,8 +252,8 @@ test("Back to the artifact root opens its new first page directly from the refre
   try {
     await page.goBack()
     await expect(page).toHaveURL(root)
-    await expect(article.getByText("Opening artifact…")).toBeVisible()
-    await expect(article.getByText("New root body")).toHaveCount(0)
+    await expect(article.getByText("Initial root body")).toBeVisible()
+    await expect(article.getByText("New root body")).toBeHidden()
     await expect(article.getByRole("link", { name: "Open in new tab" })).toHaveCount(0)
     await expect(article.getByRole("button", { name: "Share", exact: true })).toHaveCount(0)
     await expect(sibling).toBeFocused()
@@ -109,7 +265,7 @@ test("Back to the artifact root opens its new first page directly from the refre
   await expect(sibling).toBeFocused()
   await article.getByRole("button", { name: "Try again" }).click()
   await expect(page.getByText("New root body")).toBeVisible()
-  expect(requests).toEqual([expect.stringMatching(/\/pages\/page_[a-z0-9]+\/content$/)])
+  expect(requests).toEqual([])
 })
 
 test("direct page summary runs in parallel with the index, and continuation keeps the live frame", async ({ page, fixtures }) => {
@@ -180,7 +336,7 @@ test("the folder strip keeps the direct page current while its summary loads", a
   let before
   try {
     await page.goto(direct)
-    await expect(page.getByRole("status").filter({ hasText: "Opening page…" })).toBeVisible()
+    await expect(selected).toHaveAttribute("aria-busy", "true")
     await expect(nav.getByRole("link")).toHaveCount(2)
     await expect(selected).toHaveAttribute("aria-current", "page")
     await expect(selected).toHaveAttribute("href", direct)

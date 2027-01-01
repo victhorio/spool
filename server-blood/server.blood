@@ -461,7 +461,7 @@ priv fn archive_request(req: http.Request, meta: http.RequestMeta, epoch: u32, c
     }
     if meta.route_id == PREVIEW_LINK {
         let url = ArtifactPreviews.issue(route_param(req, 0)?, route_param(req, 1)?, reader_page_revision(pairs)?, true)?
-        return .Reply(json_response(201, std.json.encode(PreviewLink { url })))
+        return .Reply(json_response(201, std.json.encode(PreviewLink { url, expires_in: PREVIEW_SECONDS })))
     }
     if meta.route_id == SYNC_INVENTORY { return .Reply(json_response(200, sync_inventory(source, pairs)?)) }
     if meta.route_id == READER_SEARCH {

@@ -1,7 +1,8 @@
-import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode, type RefObject } from "react"
+import { memo, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react"
 import { ArchiveError, read, readText, request, sessionHref } from "./api"
 import { artifactHref, type Artifact, type ArtifactPage, type ArtifactSelection } from "./artifact"
 import { ArtifactHeader } from "./ArtifactHeader"
+import { pageKey, usePageBodies, type PageResult } from "./artifact-page-cache"
 import { SanitizedMarkup } from "./messages"
 import { useSectionReady } from "./sections"
 import { Topbar, type useSidebar } from "./shell"
@@ -26,7 +27,6 @@ export function ArtifactView({ selection, sidebar, load, openPage, onType, favor
 }) {
   const { id, page: pageID } = selection
   const lifetime = useRef<AbortController>(null)
-  const visited = useRef(false)
   const typeResolved = useRef(false)
   const [index, setIndex] = useState<{ attempt: number; detail: ArtifactDetail }>()
   const [error, setError] = useState("")
@@ -44,7 +44,6 @@ export function ArtifactView({ selection, sidebar, load, openPage, onType, favor
 
   if (pageRequest.pageID !== pageID) {
     setPageRequest({ pageID })
-    // Back to the root must resolve the current first page before mounting its body.
     if (!pageID) refreshIndex()
   }
 
@@ -56,7 +55,7 @@ export function ArtifactView({ selection, sidebar, load, openPage, onType, favor
   const detail = index?.detail
   const list = detail?.artifact
   const resolvedIndex = index?.attempt === attempt
-  const current = direct?.request === pageRequest ? direct : undefined
+  const current = pageRequest.pageID === pageID && direct?.request === pageRequest ? direct : undefined
   const directPage = current && "page" in current ? current.page : undefined
   const selected = pageID ? directPage : resolvedIndex ? list?.pages[0] : undefined
   const pageError = current && "error" in current ? current.error : undefined
@@ -73,7 +72,11 @@ export function ArtifactView({ selection, sidebar, load, openPage, onType, favor
   }, [list, tabPage, directPage])
   const displayed = !sidebar.mobile || !sidebar.open
   const empty = resolvedIndex && !selected && !pageID
-  useSectionReady(displayed && (!!error || !!pageError || empty || !!list?.expired_at))
+  const unavailable = empty || list?.expired_at ? "artifact" : error || pageError ? "page" : undefined
+  const target = pageID ?? list?.pages[0]?.page_id
+  const bodies = usePageBodies(target, selected, unavailable)
+  const shown = useSectionReady(displayed && bodies.status !== "loading" && bodies.status !== "checking")
+  useArtifactVisit(id, displayed && shown && bodies.status === "ready")
 
   useEffect(() => {
     const controller = new AbortController()
@@ -106,7 +109,6 @@ export function ArtifactView({ selection, sidebar, load, openPage, onType, favor
   }, [id, pageRequest])
 
   const initialType = selected?.type
-  const unavailable = !!error || !!pageError || empty || !!list?.expired_at
   useEffect(() => {
     if (typeResolved.current) return
     if (initialType) {
@@ -152,15 +154,14 @@ export function ArtifactView({ selection, sidebar, load, openPage, onType, favor
   const expired = list.expired_at
   return (
     <article className="artifact" aria-label="Artifact">
-      <ArtifactHeader artifact={list} pages={pages} selected={selected} currentPage={pageID ?? selected?.page_id}
+      <ArtifactHeader artifact={list} pages={pages} currentPage={target}
+        visible={bodies.visible} status={bodies.status}
         openPage={openPage} onFocusPage={setFocusedPage} sidebar={sidebar}
-        awaitingPage={!error && (!resolvedIndex || !!pageID && !selected && !pageError)}
         continuation={list.next_cursor && (!error || resolvedIndex)
           ? { state: resolvedIndex ? more : "loading", load: () => void loadMore() } : undefined}
         favorite={!expired && favorite(list)} favoriteError={favoriteError} sharing={detail?.sharing ?? false} onShare={onShare} />
-      {!resolvedIndex ? (
-        <PageScroll>{error ? <PageError retry={refreshIndex}>{error}</PageError>
-          : <p className="loading-note" role="status">Opening artifact…</p>}</PageScroll>
+      {error ? (
+        <PageScroll><PageError retry={refreshIndex}>{error}</PageError></PageScroll>
       ) : expired ? (
         <PageScroll>
           <div className="artifact-expired">
@@ -173,14 +174,17 @@ export function ArtifactView({ selection, sidebar, load, openPage, onType, favor
             <p>Its content was removed on <time dateTime={expired}>{dateTime.format(Date.parse(expired))}</time>.</p>
           </div>
         </PageScroll>
-      ) : selected ? (
-        <PageBody key={`${selected.page_id}:${selected.revision}`} artifact={id} page={selected}
-          previewEnabled={detail.preview} refresh={refreshPage} displayed={displayed} visited={visited} />
-      ) : (
-        <PageScroll>{pageError ? <PageError retry={refreshPage}>{pageError}</PageError>
-          : pageID ? <p className="loading-note" role="status">Opening page…</p>
-            : <p className="loading-note">This artifact has no pages.</p>}</PageScroll>
-      )}
+      ) : pageError || bodies.status === "error" ? (
+        <PageScroll><PageError retry={refreshPage}>{pageError ?? "Couldn’t load this page."}</PageError></PageScroll>
+      ) : empty ? (
+        <PageScroll><p className="loading-note">This artifact has no pages.</p></PageScroll>
+      ) : null}
+      {bodies.pages.map(page => (
+        <div key={pageKey(page)} className="artifact-body" inert={page !== bodies.visible}
+          hidden={page !== bodies.visible && page !== selected}>
+          <PageBody artifact={id} page={page} previewEnabled={detail.preview} onSettled={bodies.settle} />
+        </div>
+      ))}
     </article>
   )
 }
@@ -200,17 +204,15 @@ function PageError({ children, retry }: { children: ReactNode; retry: () => void
 
 type PageLoad =
   | { kind: "loading" }
-  | { kind: "frame"; url: string; state: "loading" | "unconfirmed" | "ready" }
+  | { kind: "frame"; url: string; expiresAt: number; state: "loading" | "unconfirmed" | "ready" }
   | { kind: "ready"; text: string }
-  | { kind: "error"; refresh: boolean }
+  | { kind: "error" }
 
-function PageBody({ artifact, page, previewEnabled, displayed, visited, refresh }: {
+const PageBody = memo(function PageBody({ artifact, page, previewEnabled, onSettled }: {
   artifact: string
   page: ArtifactPage
   previewEnabled: boolean
-  displayed: boolean
-  visited: RefObject<boolean>
-  refresh: () => void
+  onSettled: (entry: PageResult) => void
 }) {
   const path = artifactHref(artifact, page.page_id)
   const version = `?revision=${page.revision}`
@@ -221,33 +223,31 @@ function PageBody({ artifact, page, previewEnabled, displayed, visited, refresh 
     !previewEnabled && (page.type === "text/html" || page.type === "image/svg+xml")
   const large = (markdown || text) && page.size > renderLimit
   const [load, setLoad] = useState<PageLoad>({ kind: "loading" })
-  const [attempt, setAttempt] = useState(0)
   const frame = useRef<HTMLIFrameElement>(null)
   const preview = load.kind === "frame" ? load.url : undefined
-  const ready = load.kind === "ready" || load.kind === "frame" && load.state === "ready"
-  const settled = large || ready || load.kind === "error" || load.kind === "frame" && load.state === "unconfirmed"
-  const shown = useSectionReady(displayed && settled)
-  useArtifactVisit(artifact, ready, displayed && shown, visited)
+  const outcome = large ? "large" : load.kind === "frame" ? load.state : load.kind
+  const expiresAt = load.kind === "frame" ? load.expiresAt : undefined
+  useLayoutEffect(() => {
+    if (outcome !== "loading") onSettled({ page, outcome, expiresAt })
+  }, [page, outcome, expiresAt, onSettled])
 
   useEffect(() => {
     if (large || !html && !markdown && !text) return
     const controller = new AbortController()
     const signal = controller.signal
-    const response = html
-      ? request(`/api${path}/preview${version}`, { signal, method: "POST" })
-        .then(async response => ((await response.json()) as { url: string }).url)
-      : readText(markdown ? `/api${path}/render${version}` : raw, signal)
-    void response.then(
-      value => {
-        if (signal.aborted) return
-        setLoad(html ? { kind: "frame", url: value, state: "loading" } : { kind: "ready", text: value })
-      },
-      (failure: unknown) => {
-        if (!signal.aborted) setLoad({ kind: "error", refresh: failure instanceof ArchiveError && failure.status === 404 })
-      },
+    async function loadBody(): Promise<PageLoad> {
+      if (!html) return { kind: "ready", text: await readText(markdown ? `/api${path}/render${version}` : raw, signal) }
+      const start = Date.now()
+      const response = await request(`/api${path}/preview${version}`, { signal, method: "POST" })
+      const { url, expires_in = 0 } = await response.json() as { url: string; expires_in?: number }
+      return { kind: "frame", url, expiresAt: start + expires_in * 1000, state: "loading" }
+    }
+    void loadBody().then(
+      body => { if (!signal.aborted) setLoad(body) },
+      () => { if (!signal.aborted) setLoad({ kind: "error" }) },
     )
     return () => controller.abort()
-  }, [html, markdown, text, large, path, raw, version, attempt])
+  }, [html, markdown, text, large, path, raw, version])
 
   useLayoutEffect(() => {
     const node = frame.current
@@ -260,8 +260,8 @@ function PageBody({ artifact, page, previewEnabled, displayed, visited, refresh 
     }
     const loaded = (event: MessageEvent) => {
       if (event.source !== node.contentWindow || event.origin !== "null" || event.data?.path !== pathname) return
-      if (event.data.type === "spool-artifact-ready") setLoad({ kind: "frame", url: preview, state: "ready" })
-      if (event.data.type === "spool-artifact-error") setLoad({ kind: "error", refresh: event.data.status === 404 })
+      if (event.data.type === "spool-artifact-ready") setLoad(current => current.kind === "frame" ? { ...current, state: "ready" } : current)
+      if (event.data.type === "spool-artifact-error") setLoad({ kind: "error" })
     }
     node.addEventListener("load", finished)
     window.addEventListener("message", loaded)
@@ -274,32 +274,28 @@ function PageBody({ artifact, page, previewEnabled, displayed, visited, refresh 
   if (preview) return <iframe ref={frame} className="artifact-frame" title={page.title} src={preview} />
 
   let content: ReactNode
-  if (load.kind === "error") {
-    content = <PageError retry={load.refresh ? refresh : () => {
-      setLoad({ kind: "loading" })
-      setAttempt(current => current + 1)
-    }}>Couldn’t load this page.</PageError>
-  } else if (large) {
+  if (load.kind === "error") return null
+  if (large) {
     content = <p className="loading-note">This page is too large to show here. <a href={raw} target="_blank" rel="noreferrer">Open it in a new tab</a>.</p>
   } else if (text || markdown || html) {
     content = load.kind === "ready"
       ? markdown ? <SanitizedMarkup html={load.text} images /> : <pre className="artifact-text">{load.text}</pre>
-      : <p className="loading-note" role="status">Opening page…</p>
+      : null
   } else {
     content = <img className="artifact-image" src={raw} alt={page.title}
-      onLoad={() => setLoad({ kind: "ready", text: "" })} onError={() => setLoad({ kind: "error", refresh: true })} />
+      onLoad={() => setLoad({ kind: "ready", text: "" })} onError={() => setLoad({ kind: "error" })} />
   }
   return <PageScroll>{content}</PageScroll>
-}
+})
 
 const visitRetryDelays = [250, 1000, 2500]
 
-function useArtifactVisit(id: string, ready: boolean, visible: boolean, visited: RefObject<boolean>) {
+function useArtifactVisit(id: string, visible: boolean) {
   const syncVisibility = useRef<() => void>(undefined)
   const isVisible = useEffectEvent(() => visible && document.visibilityState === "visible")
 
   useEffect(() => {
-    if (!ready || visited.current || window.top !== window) return
+    if (window.top !== window) return
     const controller = new AbortController()
     let timer: number | undefined
     let pending = false
@@ -326,7 +322,6 @@ function useArtifactVisit(id: string, ready: boolean, visible: boolean, visited:
           keepalive: true,
           signal: controller.signal,
         })
-        visited.current = true
         delay = undefined
       } catch (error) {
         const transient = error instanceof TypeError ||
@@ -347,7 +342,7 @@ function useArtifactVisit(id: string, ready: boolean, visible: boolean, visited:
       document.removeEventListener("visibilitychange", synchronize)
       syncVisibility.current = undefined
     }
-  }, [id, ready, visited])
+  }, [id])
 
   useEffect(() => {
     syncVisibility.current?.()

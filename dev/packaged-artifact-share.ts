@@ -77,7 +77,11 @@ export async function validatePackagedArtifactShare(stack: LocalStack, address: 
 
   const grant = await reader(`${controls}/preview?revision=${page.revision}`, "POST")
   assert.equal(grant.status, 201, await grant.clone().text())
-  const preview = new URL((await grant.json()).url)
+  const { url, expires_in } = await grant.json()
+  const preview = new URL(url)
+  const remaining = await stack.sql(`SELECT extract(epoch FROM expires_at-now()) FROM artifact_previews
+    WHERE page_id='${page.page_id}' AND revision=${page.revision} ORDER BY expires_at DESC LIMIT 1`)
+  assert(Number(remaining) <= expires_in && Number(remaining) > expires_in - 30)
   assert.equal(preview.origin, previewOrigin)
   assert(preview.pathname.endsWith("/frame"))
   const previewImage = preview.pathname.replace(/\/frame$/, `/attachments/${image.attachmentId}`)

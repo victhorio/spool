@@ -5,6 +5,7 @@ import {
 import { sessionHref } from "./api"
 import { artifactHref, attachmentHref, type Artifact, type ArtifactPage, type Attachment } from "./artifact"
 import { ArtifactContinuation, continuationError, type Continuation } from "./ArtifactContinuation"
+import type { PageStatus } from "./artifact-page-cache"
 import { ArtifactPageTabs } from "./ArtifactPageTabs"
 import { ArtifactShare } from "./ArtifactShare"
 import { Icon } from "./icons"
@@ -19,12 +20,12 @@ type Popup = { panel: Panel; mode: Mode }
 const updated = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" })
 const pageKinds: Record<string, string> = { "text/html": "HTML", "text/markdown": "Markdown", "text/plain": "Plain text" }
 
-export function ArtifactHeader({ artifact, pages, selected, currentPage, awaitingPage, openPage, onFocusPage, sidebar, continuation, favorite, favoriteError, sharing, onShare }: {
+export function ArtifactHeader({ artifact, pages, visible, currentPage, status, openPage, onFocusPage, sidebar, continuation, favorite, favoriteError, sharing, onShare }: {
   artifact: Artifact
   pages: ArtifactPage[]
-  selected?: ArtifactPage
+  visible?: ArtifactPage
   currentPage?: string
-  awaitingPage: boolean
+  status: PageStatus
   openPage: (event: MouseEvent<HTMLAnchorElement>) => void
   onFocusPage: (page?: ArtifactPage) => void
   sidebar: ReturnType<typeof useSidebar>
@@ -38,6 +39,9 @@ export function ArtifactHeader({ artifact, pages, selected, currentPage, awaitin
   const [popup, setPopup] = useState<Popup>()
   const id = artifact.artifact_id
   const expired = !!artifact.expired_at
+  const loading = status === "loading"
+  const awaitingPage = loading || status === "checking"
+  const selected = status === "ready" || status === "large" || status === "unconfirmed" ? visible : undefined
   const mobileLibrary = sidebar.mobile && sidebar.open
   const hasPages = !expired && pages.length > 1
   const identity = useRef<HTMLDivElement>(null)
@@ -131,8 +135,11 @@ export function ArtifactHeader({ artifact, pages, selected, currentPage, awaitin
         <h1 className="artifact-title" title={artifact.title} tabIndex={-1}>{artifact.title}</h1>
         {hasPages
           ? <ArtifactPageTabs artifact={id} pages={pages} currentPage={currentPage} continuation={continuation}
+              loading={loading} visiblePage={visible?.page_id}
               indexedCount={artifact.pages.length} rememberFocus={rememberFocus} openPage={openPage} onFocusPage={onFocusPage} />
           : secondaryTitle && <span className="artifact-single-page" title={secondaryTitle}>{secondaryTitle}</span>}
+        {loading && (!hasPages || !pages.some(page => page.page_id === currentPage)) &&
+          <span className="artifact-spinner" role="status" aria-label="Loading page" />}
       </div>
     }>
       {!expired && <>
@@ -146,7 +153,7 @@ export function ArtifactHeader({ artifact, pages, selected, currentPage, awaitin
             </>
           </ArtifactDisclosure>
           {!sidebar.mobile && secondaryLinks}
-          {!sidebar.mobile && awaitingPage && <span className="icon-button artifact-action-space" />}
+          {!sidebar.mobile && awaitingPage && <span className="icon-button artifact-action-space" aria-hidden="true"><Icon name="open" /></span>}
           {favorite}
           {artifact.attachments.length > 0 && (
             <ArtifactDisclosure className="artifact-files" label="Attachments" hover {...controls("attachments")}
@@ -156,7 +163,7 @@ export function ArtifactHeader({ artifact, pages, selected, currentPage, awaitin
           )}
           {sharing && (selected
             ? <ArtifactShare key={selected.page_id} artifact={id} page={selected} onChange={onShare} rememberFocus={rememberFocus} />
-            : awaitingPage && <span className="share-control artifact-action-space"><Icon name="share" /><span>Share</span></span>)}
+            : awaitingPage && <span className="share-control artifact-action-space" aria-hidden="true"><Icon name="share" /><span>Share</span></span>)}
         </div>
         {continuation?.state === "failed" && <p className="artifact-action-error artifact-continuation-alert"
           data-in-popup={popup?.panel === "attachments" || undefined} role="alert">{continuationError}</p>}

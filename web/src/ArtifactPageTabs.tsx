@@ -18,10 +18,12 @@ function revealLink(rail: HTMLDivElement, link: HTMLAnchorElement | null) {
   }
 }
 
-export function ArtifactPageTabs({ artifact, pages, currentPage, indexedCount, continuation, openPage, onFocusPage, rememberFocus }: {
+export function ArtifactPageTabs({ artifact, pages, currentPage, loading, visiblePage, indexedCount, continuation, openPage, onFocusPage, rememberFocus }: {
   artifact: string
   pages: ArtifactPage[]
   currentPage?: string
+  loading: boolean
+  visiblePage?: string
   indexedCount: number
   continuation?: Continuation
   openPage: (event: MouseEvent<HTMLAnchorElement>) => void
@@ -162,11 +164,13 @@ export function ArtifactPageTabs({ artifact, pages, currentPage, indexedCount, c
             const numbered = index < indexedCount
             return (
               <li key={page.page_id} className="artifact-page-tab"
+                data-active={page.page_id === (visiblePage ?? currentPage) || undefined}
                 data-numbered={numbered || undefined}
                 data-short-title={elastic && elastic.natural[index]! <= compactLabelWidth || undefined}
                 data-wave={previewIndex >= 0 && Math.abs(distance) <= 2 ? distance : undefined}>
                 <a ref={rememberFocus} href={artifactHref(artifact, page.page_id)}
                   aria-current={page.page_id === currentPage ? "page" : undefined} aria-label={page.title}
+                  aria-busy={loading && page.page_id === currentPage || undefined}
                   data-page-id={page.page_id} data-tip={page.title} onClick={openPage}
                   onFocus={event => {
                     onFocusPage(page)
@@ -181,6 +185,7 @@ export function ArtifactPageTabs({ artifact, pages, currentPage, indexedCount, c
                   <span aria-hidden="true" className="artifact-tab-face" />
                   {numbered && <span className="artifact-tab-index" aria-hidden="true">{String(index + 1).padStart(2, "0")}</span>}
                   <span className="artifact-tab-title" data-tip-label><span className="artifact-tab-name">{page.title}</span></span>
+                  {loading && page.page_id === currentPage && <span className="artifact-spinner" aria-hidden="true" />}
                 </a>
               </li>
             )

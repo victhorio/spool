@@ -586,18 +586,18 @@ test("returning to a sibling waits for the current body before recording a visit
   await page.clock.install()
   await page.goto(direct)
   await expect(page.getByText("Loaded alpha")).toBeVisible()
-  for (const href of [beta, direct]) {
-    await page.route(`**${href}/content?*`, async route => {
-      await release.promise
-      await route.continue()
-    })
-  }
+  await page.route(`**/api${direct}`, async route => {
+    await release.promise
+    await route.continue()
+  })
   try {
     await page.getByRole("link", { name: "Beta", exact: true }).click()
     await expect(page).toHaveURL(beta)
     await page.goBack()
     await expect(page).toHaveURL(direct)
-    await expect(page.getByRole("status")).toContainText("Opening page…")
+    await expect(page.getByText("Loaded alpha")).toBeVisible()
+    await expect(page.getByRole("button", { name: "Share", exact: true })).toHaveCount(0)
+    await expect(page.getByRole("link", { name: "Open in new tab" })).toHaveCount(0)
     await page.evaluate(() => {
       Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true })
       document.dispatchEvent(new Event("visibilitychange"))
@@ -901,12 +901,13 @@ test("the Shared library opens a shared page beyond the first slice without chan
   await expect(loaded).toBeFocused()
   await expect(current).toHaveCount(1)
   await expect(current.locator(".artifact-tab-index")).toHaveText("18")
+  await fixtures.replace(first, "text/plain", "The updated first page")
   await page.route(`**${artifactHref(id, first.page_id)}/content?*`, route => route.fulfill({ status: 503 }), { times: 1 })
   await nav.getByRole("link", { name: first.title }).click()
   await expect(page).toHaveURL(artifactHref(id, first.page_id))
   await expect(page.getByRole("alert")).toContainText("Couldn’t load this page.")
   await page.getByRole("button", { name: "Try again" }).click()
-  await expect(page.getByText("The first page")).toBeVisible()
+  await expect(page.getByText("The updated first page")).toBeVisible()
   await expect(loaded).toBeVisible()
   await page.goBack()
   await expect(page).toHaveURL(direct)

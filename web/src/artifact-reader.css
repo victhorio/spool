@@ -34,6 +34,18 @@
   z-index: 2;
   gap: 6px;
 }
+.artifact { position: relative; }
+.artifact-body:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+.artifact-body[inert]:not([hidden]) {
+  position: absolute;
+  inset: var(--header-height) 0 0;
+  visibility: hidden;
+}
 .artifact-identity {
   position: relative;
   display: flex;
@@ -79,7 +91,10 @@
   gap: 1px;
   flex: none;
 }
-.artifact-action-space { visibility: hidden; }
+.artifact-action-space {
+  pointer-events: none;
+  opacity: .45;
+}
 .artifact-disclosure {
   display: flex;
   align-items: center;

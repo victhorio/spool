@@ -33,7 +33,7 @@ function spread(minimum: number[], natural: number[], room: number, weights = na
 
 export function tabLayout(labels: number[], viewport: number, more: boolean, mouse: boolean): TabLayout {
   const available = viewport - railPadding * 2 - (more ? continuationWidth : 0)
-  const roomy = labels.map(width => Math.min(maxTab, Math.max(67, width + (mouse ? 36 : 22))))
+  const roomy = labels.map(width => Math.min(maxTab, Math.max(67, width + (mouse ? 43 : 30))))
   if (sum(roomy) <= available) return { compact: false, scroll: false }
 
   if (!mouse) {

@@ -11,8 +11,10 @@ priv struct PreviewConfig {
     reader: str,
 }
 
+priv const PREVIEW_SECONDS: u64 = 900
+
 @derive(std.Json)
-priv struct PreviewLink { url: str }
+priv struct PreviewLink { url: str, expires_in: u64 }
 
 priv shareable service ArtifactPreviews {
     fn origin() -> Option<str>
@@ -39,7 +41,7 @@ priv layer Previews(config: Option<PreviewConfig>): ArtifactPreviews needs { Nat
             WITH grant_data AS MATERIALIZED (SELECT gen_random_uuid()::text AS token),
             inserted AS (
                 INSERT INTO artifact_previews(token_hash,page_id,revision,expires_at)
-                SELECT sha256(convert_to(token,'UTF8')),id,revision,now()+interval '15 minutes'
+                SELECT sha256(convert_to(token,'UTF8')),id,revision,now()+make_interval(secs => $4::integer)
                 FROM (
                     SELECT id,revision FROM artifact_pages
                     WHERE artifact_id=$1 AND id=$2 AND revision=$3::bigint
@@ -49,7 +51,7 @@ priv layer Previews(config: Option<PreviewConfig>): ArtifactPreviews needs { Nat
                 RETURNING token_hash
             )
             SELECT token FROM grant_data JOIN inserted ON token_hash=sha256(convert_to(token,'UTF8'))
-            """, [artifact.clone(), page.clone(), "$expected"])?
+            """, [artifact.clone(), page.clone(), "$expected", "$PREVIEW_SECONDS"])?
         defer Native.clear(result)
         if Native.rows(result) != 1 { fail ArchiveError.Missing }
         let token = required_text(result, 0, 0)?
